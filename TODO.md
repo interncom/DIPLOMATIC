@@ -18,6 +18,7 @@ ENTDB
 - split EntDB into separate package?
 - use eid index to optimize last()
 - unit test with fake indexeddb
+- potential: on one device, heads and local msgs store an eid idx. a pid is an idx into that same BytesDict. mint the raw eid at insert and append it, because creation time lives in the eid. idxs stay append-only for the life of that store. upload seal translates with get(idx). inbound apply needs the reverse map. the map can load beside first paint and must finish before msgs are processed, so the UI can render from dict-coded heads (type and tag dicts with them) and local msgs can mutate by idx first. the host, the sealed bag, and other devices keep raw eids. tags are the column that may not shrink. string hash keys are the end of the easy BytesDict wins.
 
 ERRORS
 - allow a ValStat to hold a list of Status codes, to capture the full stack (err can wrap an err(stat) return val) or is that too implementation specific? maybe better to have a location embedded within the status byte (or just more granular codes)

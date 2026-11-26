@@ -598,6 +598,26 @@ Deno.test("readVarString insufficient data for length", () => {
   assertEquals(str, undefined);
 });
 
+Deno.test("varstring maxLen is the UTF-8 payload cap", () => {
+  const enc = new Encoder();
+  assertEquals(enc.writeVarString("ab", 2), Status.Success);
+  assertEquals(enc.result(), new Uint8Array([2, 0x61, 0x62]));
+  const [got, st] = new Decoder(enc.result()).readVarString(2);
+  assertEquals(st, Status.Success);
+  assertEquals(got, "ab");
+
+  const over = new Encoder();
+  assertEquals(over.writeVarString("abc", 2), Status.VarLimitExceeded);
+  assertEquals(over.result().byteLength, 0);
+  assertEquals(new Encoder().writeVarString("é", 1), Status.VarLimitExceeded);
+
+  const fat = new Encoder();
+  assertEquals(fat.writeVarString("abc"), Status.Success);
+  const [wide, wst] = new Decoder(fat.result()).readVarString(2);
+  assertEquals(wst, Status.VarLimitExceeded);
+  assertEquals(wide, undefined);
+});
+
 Deno.test("readVarString insufficient data for string", () => {
   const enc = new Encoder();
   enc.writeVarInt(5); // Length 5

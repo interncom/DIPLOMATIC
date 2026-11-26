@@ -108,9 +108,14 @@ export class Decoder {
     return ok(typeof val === "bigint" ? Number(val) : val);
   }
 
-  readVarString(): ValStat<string> {
+  // readVarString reads one length-prefixed UTF-8 string.
+  // maxLen is the longest string in bytes. Longer is VarLimitExceeded.
+  readVarString(maxLen?: number): ValStat<string> {
     const [len, s1] = this.readVarInt();
     if (s1 !== Status.Success) return err(s1);
+    if (maxLen !== undefined && len > maxLen) {
+      return err(Status.VarLimitExceeded);
+    }
     const [bytes, s2] = this.readBytes(len);
     if (s2 !== Status.Success) return err(s2);
     const str = new TextDecoder().decode(bytes);
@@ -228,10 +233,15 @@ export class Encoder {
     return Status.Success;
   }
 
-  writeVarString(s: string): Status {
+  // writeVarString appends s as a length prefix and UTF-8 bytes.
+  // maxLen is the longest string in bytes. Longer is VarLimitExceeded.
+  writeVarString(s: string, maxLen?: number): Status {
     const bytes = new TextEncoder().encode(s);
-    const status = this.writeVarInt(bytes.length);
-    if (status !== Status.Success) return status;
+    if (maxLen !== undefined && bytes.byteLength > maxLen) {
+      return Status.VarLimitExceeded;
+    }
+    const st = this.writeVarInt(bytes.byteLength);
+    if (st !== Status.Success) return st;
     this.writeBytes(bytes);
     return Status.Success;
   }

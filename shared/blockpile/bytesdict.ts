@@ -3,12 +3,34 @@
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 
-// latin1 turns each byte into one character, for map keys.
-const latin1 = new TextDecoder("latin1");
-
-// byteKey means the map key for these bytes.
-function byteKey(b: Uint8Array): string {
-  return latin1.decode(b);
+// byteKeyAt means the map key for width bytes at off.
+// Each byte becomes one character, U+0000 through U+00FF.
+// Sixteen bytes is an eid. One fromCharCode call beats a loop there.
+function byteKeyAt(buf: Uint8Array, off: number, width: number): string {
+  if (width === 16) {
+    return String.fromCharCode(
+      buf[off],
+      buf[off + 1],
+      buf[off + 2],
+      buf[off + 3],
+      buf[off + 4],
+      buf[off + 5],
+      buf[off + 6],
+      buf[off + 7],
+      buf[off + 8],
+      buf[off + 9],
+      buf[off + 10],
+      buf[off + 11],
+      buf[off + 12],
+      buf[off + 13],
+      buf[off + 14],
+      buf[off + 15],
+    );
+  }
+  let key = "";
+  const end = off + width;
+  for (let i = off; i < end; i++) key += String.fromCharCode(buf[i]);
+  return key;
 }
 
 // BytesDict assigns each distinct byte string an index.
@@ -35,12 +57,12 @@ export class BytesDict implements Iterable<Uint8Array> {
     if (width < 1) return err(Status.InvalidParam);
     if (raw.byteLength % width !== 0) return err(Status.InvalidMessage);
 
-    // Index each entry. One latin1 string covers the whole buffer.
+    // Index each entry on its own. A single string of raw would stay
+    // alive for as long as the map holds a slice of it.
     const num = raw.byteLength / width;
-    const all = latin1.decode(raw);
     const byBytes = new Map<string, number>();
     for (let i = 0; i < num; i++) {
-      const key = all.substring(i * width, (i + 1) * width);
+      const key = byteKeyAt(raw, i * width, width);
       if (byBytes.get(key) !== undefined) return err(Status.InvalidMessage);
       byBytes.set(key, i);
     }
@@ -56,7 +78,7 @@ export class BytesDict implements Iterable<Uint8Array> {
   // A length other than width is unset.
   idx(b: Uint8Array): number | undefined {
     if (b.byteLength !== this.width) return undefined;
-    return this.#byBytes.get(byteKey(b));
+    return this.#byBytes.get(byteKeyAt(b, 0, b.length));
   }
 
   // get returns a view of the entry at index i, or undefined when i is unset.
@@ -77,7 +99,7 @@ export class BytesDict implements Iterable<Uint8Array> {
   // add returns undefined when b is not width bytes.
   add(b: Uint8Array): number | undefined {
     if (b.byteLength !== this.width) return undefined;
-    const key = byteKey(b);
+    const key = byteKeyAt(b, 0, b.length);
 
     // Return the index when b is already present.
     const hit = this.#byBytes.get(key);

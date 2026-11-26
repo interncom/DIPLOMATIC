@@ -21,8 +21,8 @@ export function bytesDictCodec(width: number): ICodecStruct<BytesDict> {
       const n = dec.remaining();
       if (n % width !== 0) return err(Status.InvalidMessage);
 
-      // Load the packed entries straight into one array.
-      const [raw, st] = dec.readBytes(n);
+      // View the packed entries. open keeps that view.
+      const [raw, st] = dec.readBytes(n, { zeroCopy: true });
       if (st !== Status.Success) return err(st);
       return BytesDict.open(width, raw);
     },

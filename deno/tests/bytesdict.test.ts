@@ -80,6 +80,7 @@ Deno.test("bytesDictCodec is the packed entries", () => {
   assertEquals(out.idx(new Uint8Array([0x0c, 0x0d])), 1);
   assertEquals(out.get(0), new Uint8Array([0x0a, 0x0b]));
   assertEquals(out.bytes(), bytes);
+  assertEquals(out.bytes().buffer === bytes.buffer, true);
 });
 
 Deno.test("bytesDictCodec round-trips an empty dict and a 16-byte id", () => {

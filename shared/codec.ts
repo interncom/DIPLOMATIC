@@ -137,15 +137,24 @@ export class Decoder {
     return ok(strs);
   }
 
-  readBytes(num: number): ValStat<Uint8Array> {
+  // readBytes reads num bytes and advances past them.
+  // The default copies. opts.zeroCopy returns a view of data.
+  // That view keeps the rest of data alive, and writing it writes data.
+  readBytes(
+    num: number,
+    opts?: { zeroCopy: boolean },
+  ): ValStat<Uint8Array> {
     if (num < 0) {
       return err(Status.InvalidParam);
     }
     if (this.pos + num > this.data.length) {
       return err(Status.OutOfBounds);
     }
-    const bytes = this.data.slice(this.pos, this.pos + num);
-    this.pos += num;
+    const end = this.pos + num;
+    const bytes = opts?.zeroCopy
+      ? this.data.subarray(this.pos, end)
+      : this.data.slice(this.pos, end);
+    this.pos = end;
     return ok(bytes);
   }
 

@@ -147,6 +147,30 @@ Deno.test("Decoder readBytes more than available", () => {
   assertEquals(bytes, undefined);
 });
 
+Deno.test("Decoder readBytes zeroCopy aliases the input", () => {
+  const data = new Uint8Array([1, 2, 3, 4, 5]);
+  const dec = new Decoder(data);
+  const [bytes, status] = dec.readBytes(3, { zeroCopy: true });
+  assertEquals(status, Status.Success);
+  if (bytes === undefined) return;
+  assertEquals(bytes, new Uint8Array([1, 2, 3]));
+  assertEquals(bytes.buffer === data.buffer, true);
+  assertEquals(bytes.byteOffset, data.byteOffset);
+  bytes[0] = 9;
+  assertEquals(data[0], 9);
+  assertEquals(dec.consumed(), 3);
+  const [rest, st] = dec.readBytes(2, { zeroCopy: true });
+  assertEquals(st, Status.Success);
+  assertEquals(rest, new Uint8Array([4, 5]));
+
+  const [over, ost] = new Decoder(data).readBytes(6, { zeroCopy: true });
+  assertEquals(ost, Status.OutOfBounds);
+  assertEquals(over, undefined);
+  const [neg, nst] = new Decoder(data).readBytes(-1, { zeroCopy: true });
+  assertEquals(nst, Status.InvalidParam);
+  assertEquals(neg, undefined);
+});
+
 Deno.test("Decoder readBytes zero", () => {
   const data = new Uint8Array([1, 2, 3]);
   const dec = new Decoder(data);

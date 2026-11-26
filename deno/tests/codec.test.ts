@@ -79,8 +79,20 @@ Deno.test("Encoder writeBytes", () => {
   const enc = new Encoder();
   const bytes = new Uint8Array([1, 2, 3]);
   enc.writeBytes(bytes);
-  const result = enc.result();
-  assertEquals(result, bytes);
+  bytes[0] = 9;
+  assertEquals(enc.result(), new Uint8Array([1, 2, 3]));
+  enc.wipe();
+  assertEquals(bytes, new Uint8Array([9, 2, 3]));
+});
+
+Deno.test("Encoder writeBytes zeroCopy aliases the input", () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const enc = new Encoder();
+  enc.writeBytes(bytes, { zeroCopy: true });
+  bytes[0] = 9;
+  assertEquals(enc.result(), new Uint8Array([9, 2, 3]));
+  enc.wipe();
+  assertEquals(bytes, new Uint8Array([0, 0, 0]));
 });
 
 Deno.test("Encoder writeBigInt", () => {

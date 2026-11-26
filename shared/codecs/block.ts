@@ -24,17 +24,17 @@ export function blockCodec(
       const sn = enc.writeVarInt(block.num, varMaxLen);
       if (sn !== Status.Success) return sn;
       for (let i = 0; i < block.num; i++) {
-        const ent = block.get(i);
-        if (ent === undefined) return Status.InvalidMessage;
-        const st = enc.writeVarInt(ent.byteLength, varMaxLen);
+        const entry = block.get(i);
+        if (entry === undefined) return Status.InvalidMessage;
+        const st = enc.writeVarInt(entry.byteLength, varMaxLen);
         if (st !== Status.Success) return st;
       }
 
       // Write each entry's bytes, in order.
       for (let i = 0; i < block.num; i++) {
-        const ent = block.get(i);
-        if (ent === undefined) return Status.InvalidMessage;
-        enc.writeBytes(ent);
+        const entry = block.get(i);
+        if (entry === undefined) return Status.InvalidMessage;
+        enc.writeBytes(entry, { zeroCopy: true });
       }
       return Status.Success;
     },

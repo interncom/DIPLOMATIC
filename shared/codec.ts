@@ -270,13 +270,10 @@ export class Encoder {
     this.parts.unshift(bytes.slice());
   }
 
-  /**
-   * Append a copy of `bytes`. Parts must not alias caller buffers — callers
-   * often zero sensitive material after encode (seed, PRF, etc.); holding a
-   * live reference would corrupt the eventual {@link result}.
-   */
-  writeBytes(bytes: Uint8Array): void {
-    this.parts.push(bytes.slice());
+  // writeBytes appends a copy of bytes, so wiping the caller buffer leaves this part intact.
+  writeBytes(bytes: Uint8Array, opts?: { zeroCopy: boolean }): void {
+    // zeroCopy keeps bytes itself. A later write changes this part, and wipe zeros it.
+    this.parts.push(opts?.zeroCopy ? bytes : bytes.slice());
   }
 
   // writeVarBytes appends bytes with a length prefix.

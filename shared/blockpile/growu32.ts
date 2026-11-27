@@ -3,7 +3,12 @@
 // GrowU32 stores uint32 values and grows by doubling.
 export class GrowU32 {
   // buf is the storage. Spare slots past the last write are 0.
-  #buf = new Uint32Array(0);
+  #buf: Uint32Array;
+
+  // constructor allocates size slots. The default is 128.
+  constructor(size: number = 128) {
+    this.#buf = new Uint32Array(size);
+  }
 
   // length is how many slots are allocated.
   get length(): number {

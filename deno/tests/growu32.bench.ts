@@ -12,8 +12,15 @@ function keep(n: number) {
   sink = (sink + n) | 0;
 }
 
-Deno.bench(`GrowU32.set ${million}`, millionOpts, () => {
+Deno.bench(`GrowU32.set ${million} default`, millionOpts, () => {
   const buf = new GrowU32();
+  for (let i = 0; i < million; i++) buf.set(i, i);
+  const last = buf.at(million - 1);
+  if (last !== undefined) keep(last);
+});
+
+Deno.bench(`GrowU32.set ${million} sized`, millionOpts, () => {
+  const buf = new GrowU32(million);
   for (let i = 0; i < million; i++) buf.set(i, i);
   const last = buf.at(million - 1);
   if (last !== undefined) keep(last);

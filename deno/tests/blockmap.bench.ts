@@ -58,3 +58,13 @@ Deno.bench(`BlockMap.load ${million}`, millionOpts, () => {
   }
   keep(n);
 });
+
+Deno.bench(`BlockMap.load ${million} sized`, millionOpts, () => {
+  const map = new BlockMap(1024 * 1024 * 2);
+  let n = 0;
+  for (const lengths of chunks) {
+    const block = map.load(lengths);
+    if (block !== undefined) n += block;
+  }
+  keep(n);
+});

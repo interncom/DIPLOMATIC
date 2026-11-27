@@ -1,4 +1,4 @@
-// Benchmarks one StrDict op on a 1mm dict, and the varstring codec for all 1mm.
+// Benchmarks one StrDict op on a 1mm dict, and the directory codec for all 1mm.
 
 import { StrDict } from "../../../shared/blockpile/strdict.ts";
 import { Decoder, encodeStruct } from "../../../shared/codec.ts";

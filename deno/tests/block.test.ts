@@ -62,6 +62,12 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   assertEquals(block.get(4)?.byteLength, 1);
 
   assertEquals(new Block().soft, blockSoftMaxLen);
+  assertEquals(new Block().maxEntries, blockEntryMaxNum);
+
+  const short = new Block(10, 2);
+  assertEquals(short.append(new Uint8Array(0)), 0);
+  assertEquals(short.append(new Uint8Array(0)), 1);
+  assertEquals(short.append(new Uint8Array(0)), undefined);
 });
 
 Deno.test("Block open views each entry at the running offset", () => {
@@ -96,6 +102,9 @@ Deno.test("Block open views each entry at the running offset", () => {
   const [cap, cst] = Block.open(many, new Uint8Array(0));
   assertEquals(cst, Status.VarLimitExceeded);
   assertEquals(cap, undefined);
+  const [small, smallSt] = Block.open([0, 0, 0], new Uint8Array(0), 10, 2);
+  assertEquals(smallSt, Status.VarLimitExceeded);
+  assertEquals(small, undefined);
 
   const full = must(
     Block.open(new Array<number>(blockEntryMaxNum).fill(0), new Uint8Array(0)),
@@ -152,4 +161,9 @@ Deno.test("blockCodec is a length directory then the entry bytes", () => {
     .readStruct(codec);
   assertEquals(hugeNSt, Status.VarLimitExceeded);
   assertEquals(hugeN, undefined);
+  const [few, fewSt] = new Decoder(new Uint8Array([0x03])).readStruct(
+    blockCodec(10, 2),
+  );
+  assertEquals(fewSt, Status.VarLimitExceeded);
+  assertEquals(few, undefined);
 });

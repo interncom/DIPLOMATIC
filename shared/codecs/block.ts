@@ -13,12 +13,16 @@ import { err } from "../valstat.ts";
 const varMaxLen = 8;
 
 // blockCodec reads and writes one Block.
+// maxEntries caps how many entries the directory may list.
 export function blockCodec(
   soft: number = blockSoftMaxLen,
+  maxEntries: number = blockEntryMaxNum,
 ): ICodecStruct<Block> {
   return {
     encode(enc, block) {
-      if (block.num > blockEntryMaxNum) return Status.VarLimitExceeded;
+      if (block.num > block.maxEntries || block.num > maxEntries) {
+        return Status.VarLimitExceeded;
+      }
 
       // Write the directory: a count, then each length.
       const sn = enc.writeVarInt(block.num, varMaxLen);
@@ -46,7 +50,7 @@ export function blockCodec(
       if (num === undefined || !Number.isInteger(num) || num < 0) {
         return err(Status.InvalidMessage);
       }
-      if (num > blockEntryMaxNum) return err(Status.VarLimitExceeded);
+      if (num > maxEntries) return err(Status.VarLimitExceeded);
 
       // Read the directory and sum the entry lengths.
       const lengths: number[] = [];
@@ -65,7 +69,7 @@ export function blockCodec(
       const [raw, st] = dec.readBytes(sum, { zeroCopy: true });
       if (st !== Status.Success) return err(st);
       if (raw === undefined) return err(Status.InvalidMessage);
-      return Block.open(lengths, raw, soft);
+      return Block.open(lengths, raw, soft, maxEntries);
     },
   };
 }

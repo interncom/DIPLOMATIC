@@ -34,7 +34,7 @@ Deno.test("StrDict add assigns the next index and keeps a repeat", () => {
   assertEquals([...new StrDict()], []);
 });
 
-Deno.test("strDictCodec is a sequence of varstrings", () => {
+Deno.test("strDictCodec is a length directory then the string bytes", () => {
   const dict = new StrDict();
   dict.add("note");
   dict.add("task");
@@ -42,12 +42,13 @@ Deno.test("strDictCodec is a sequence of varstrings", () => {
   assertEquals(
     bytes,
     new Uint8Array([
+      0x02,
+      0x04,
       0x04,
       0x6e,
       0x6f,
       0x74,
       0x65,
-      0x04,
       0x74,
       0x61,
       0x73,
@@ -64,7 +65,7 @@ Deno.test("strDictCodec is a sequence of varstrings", () => {
 
 Deno.test("strDictCodec round-trips an empty dict and an empty string", () => {
   const none = must(encodeStruct(strDictCodec, new StrDict()));
-  assertEquals(none, new Uint8Array(0));
+  assertEquals(none, new Uint8Array([0x00]));
   const back = must(new Decoder(none).readStruct(strDictCodec));
   assertEquals(back.get(0), undefined);
 
@@ -72,7 +73,7 @@ Deno.test("strDictCodec round-trips an empty dict and an empty string", () => {
   dict.add("");
   dict.add("a");
   const bytes = must(encodeStruct(strDictCodec, dict));
-  assertEquals(bytes, new Uint8Array([0x00, 0x01, 0x61]));
+  assertEquals(bytes, new Uint8Array([0x02, 0x00, 0x01, 0x61]));
   const out = must(new Decoder(bytes).readStruct(strDictCodec));
   assertEquals(out.get(0), "");
   assertEquals(out.get(1), "a");
@@ -84,7 +85,7 @@ Deno.test("strDictCodec pins a multibyte string", () => {
   const bytes = must(encodeStruct(strDictCodec, dict));
   assertEquals(
     bytes,
-    new Uint8Array([0x06, 0xe7, 0xac, 0x94, 0xe8, 0xae, 0xb0]),
+    new Uint8Array([0x01, 0x06, 0xe7, 0xac, 0x94, 0xe8, 0xae, 0xb0]),
   );
   const out = must(new Decoder(bytes).readStruct(strDictCodec));
   assertEquals(out.get(0), "笔记");
@@ -94,15 +95,15 @@ Deno.test("strDictCodec measures the cap in UTF-8 bytes", () => {
   const mid = new StrDict();
   mid.add("a".repeat(128));
   const midBytes = must(encodeStruct(strDictCodec, mid));
-  assertEquals(midBytes.subarray(0, 2), new Uint8Array([0x80, 0x01]));
-  assertEquals(midBytes.byteLength, 130);
+  assertEquals(midBytes.subarray(0, 3), new Uint8Array([0x01, 0x80, 0x01]));
+  assertEquals(midBytes.byteLength, 131);
 
   const fit = new StrDict();
   fit.add("a".repeat(strDictStrMaxLen));
   const bytes = must(encodeStruct(strDictCodec, fit));
-  // strDictStrMaxLen encodes as 90 4e.
-  assertEquals(bytes.subarray(0, 2), new Uint8Array([0x90, 0x4e]));
-  assertEquals(bytes.byteLength, strDictStrMaxLen + 2);
+  // Count 1, then strDictStrMaxLen as 90 4e.
+  assertEquals(bytes.subarray(0, 3), new Uint8Array([0x01, 0x90, 0x4e]));
+  assertEquals(bytes.byteLength, strDictStrMaxLen + 3);
   const out = must(new Decoder(bytes).readStruct(strDictCodec));
   assertEquals(out.get(0), "a".repeat(strDictStrMaxLen));
 
@@ -119,20 +120,23 @@ Deno.test("strDictCodec measures the cap in UTF-8 bytes", () => {
   assertEquals(lst, Status.VarLimitExceeded);
   assertEquals(long, undefined);
 
-  // Length 10001 still fits in two bytes, and it is past the payload cap.
-  const past = new Uint8Array([0x91, 0x4e]);
+  // Count 1, length 10001 (91 4e), then that many bytes. Past the string cap.
+  const past = new Uint8Array(strDictStrMaxLen + 4);
+  past[0] = 0x01;
+  past[1] = 0x91;
+  past[2] = 0x4e;
   const [p, pst] = new Decoder(past).readStruct(strDictCodec);
   assertEquals(pst, Status.VarLimitExceeded);
   assertEquals(p, undefined);
 });
 
-Deno.test("strDictCodec rejects a broken sequence", () => {
-  const dup = new Uint8Array([0x01, 0x61, 0x01, 0x61]);
+Deno.test("strDictCodec rejects a broken directory", () => {
+  const dup = new Uint8Array([0x02, 0x01, 0x01, 0x61, 0x61]);
   const [d, dst] = new Decoder(dup).readStruct(strDictCodec);
   assertEquals(dst, Status.InvalidMessage);
   assertEquals(d, undefined);
 
-  const trunc = new Uint8Array([0x02, 0x61]);
+  const trunc = new Uint8Array([0x01, 0x02, 0x61]);
   const [t, tst] = new Decoder(trunc).readStruct(strDictCodec);
   assertEquals(tst, Status.OutOfBounds);
   assertEquals(t, undefined);

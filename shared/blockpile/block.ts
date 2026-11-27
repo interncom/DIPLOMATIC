@@ -16,8 +16,11 @@ export class Block {
   // len is the sum of entry byte lengths.
   #len = 0;
 
-  // constructor sets soft, the soft cap on entry bytes.
-  constructor(readonly soft: number = blockSoftMaxLen) {}
+  // constructor sets soft, the soft cap on entry bytes, and maxEntries, the most entries.
+  constructor(
+    readonly soft: number = blockSoftMaxLen,
+    readonly maxEntries: number = blockEntryMaxNum,
+  ) {}
 
   // num is how many entries the block holds.
   get num(): number {
@@ -25,12 +28,14 @@ export class Block {
   }
 
   // open views each entry in raw. lengths is each entry's byte length, in order.
+  // open returns VarLimitExceeded when lengths is longer than maxEntries.
   static open(
     lengths: readonly number[],
     raw: Uint8Array,
     soft: number = blockSoftMaxLen,
+    maxEntries: number = blockEntryMaxNum,
   ): ValStat<Block> {
-    if (lengths.length > blockEntryMaxNum) return err(Status.VarLimitExceeded);
+    if (lengths.length > maxEntries) return err(Status.VarLimitExceeded);
 
     // Walk lengths and view each entry at the running offset.
     const entries: Uint8Array[] = [];
@@ -49,7 +54,7 @@ export class Block {
     }
     if (off !== raw.length) return err(Status.InvalidMessage);
 
-    const block = new Block(soft);
+    const block = new Block(soft, maxEntries);
     block.#entries = entries;
     block.#len = off;
     return ok(block);
@@ -64,8 +69,9 @@ export class Block {
   }
 
   // append stores bytes at the end and returns its index.
+  // append returns undefined when the block already holds maxEntries entries.
   append(bytes: Uint8Array): number | undefined {
-    if (this.#entries.length >= blockEntryMaxNum) return undefined;
+    if (this.#entries.length >= this.maxEntries) return undefined;
 
     // bytes stays as given. A later write shows through.
     const i = this.#entries.length;

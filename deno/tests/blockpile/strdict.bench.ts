@@ -1,4 +1,4 @@
-// Benchmarks one StrDict op on a 1mm dict, and the block codec for all 1mm.
+// Benchmarks one StrDict op on a 1mm dict, and open plus the block codec for all 1mm.
 
 import { blockSoftMaxLen } from "../../../shared/blockpile/block.ts";
 import { StrDict, strDictMaxNum } from "../../../shared/blockpile/strdict.ts";
@@ -33,6 +33,25 @@ function fill(strs: string[], maxEntries: number): StrDict {
   return dict;
 }
 
+// pack joins block entries into the lengths and raw that open takes.
+function pack(src: StrDict): { lengths: number[]; raw: Uint8Array } {
+  const lengths: number[] = [];
+  const parts: Uint8Array[] = [];
+  let sum = 0;
+  for (const entry of src.block) {
+    lengths.push(entry.byteLength);
+    parts.push(entry);
+    sum += entry.byteLength;
+  }
+  const raw = new Uint8Array(sum);
+  let off = 0;
+  for (const part of parts) {
+    raw.set(part, off);
+    off += part.byteLength;
+  }
+  return { lengths, raw };
+}
+
 const codec = blockCodec(blockSoftMaxLen, strDictMaxNum);
 const present = strings(million, "s");
 // add new repeats for about 500ms, so the block needs room past the loaded strings.
@@ -44,6 +63,7 @@ const [bytes, st] = encodeStruct(codec, dict.block);
 if (st !== Status.Success || bytes === undefined) {
   throw new Error("strdict bench setup");
 }
+const packed = pack(dict);
 
 Deno.bench("StrDict.get", () => {
   const s = dict.get(at);
@@ -78,6 +98,14 @@ Deno.bench(`blockCodec.decode ${million} strs`, bulkOpts, () => {
   const [out, ost] = new Decoder(bytes).readStruct(codec);
   if (ost !== Status.Success || out === undefined) throw new Error("decode");
   keep(out.num);
+});
+
+Deno.bench(`StrDict.open ${million}`, bulkOpts, () => {
+  const [out, ost] = StrDict.open(packed.lengths, packed.raw);
+  if (ost !== Status.Success || out === undefined) throw new Error("open");
+  const i = out.idx(hit);
+  if (i === undefined) throw new Error("open idx");
+  keep(i);
 });
 
 // add new runs last. Each call builds one string and inserts it.

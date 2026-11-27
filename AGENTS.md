@@ -28,11 +28,11 @@ Do not abbreviate `notif` as `notf`.
 
 ## Function Documentation
 
-Introduce each new function or method with a brief comment explaining in one line, what this function does in general and (if not obvious) in what situations you would use it. Use a grammatical sentence, but it's ok to elide bits that are implicit. Begin the comment with the function or variable name, Go-style. You can explain special cases on a follow-up line. For instance:
+Introduce each new function or method with a brief comment explaining in one line, what this function does in general and (if not obvious) in what situations you would use it. Use a grammatical sentence, but it's ok to elide bits that are implicit. Begin the comment with the function or variable name, Go-style. Keep that comment to one line. Do not restate the body. A special case goes in a one-line comment inside the function. For instance:
 
 // gcd finds the greatest common divisor of two numbers.
-// gcd returns undefined if a or b is not a number.
 function gcd(a, b) {
+// A non-number has no divisor.
 // ... implementation
 }
 

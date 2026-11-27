@@ -3,6 +3,7 @@
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { Block, blockSoftMaxLen } from "./block.ts";
+import { decodeFast } from "./strs.ts";
 
 // strDictStrMaxLen is the limit on one string, in UTF-8 bytes.
 export const strDictStrMaxLen = 10_000;
@@ -11,7 +12,6 @@ export const strDictStrMaxLen = 10_000;
 export const strDictMaxNum = 1_048_576;
 
 const utf8 = new TextEncoder();
-const text = new TextDecoder();
 
 // StrDict assigns each distinct string an index.
 // The first string is 0. A repeat keeps its index.
@@ -70,7 +70,7 @@ export class StrDict implements Iterable<string> {
   get(i: number): string | undefined {
     const entry = this.#block.get(i);
     if (entry === undefined) return undefined;
-    return text.decode(entry);
+    return decodeFast(entry);
   }
 
   // add inserts s and returns its index.
@@ -92,6 +92,6 @@ export class StrDict implements Iterable<string> {
 
   // [Symbol.iterator] yields each string in index order.
   *[Symbol.iterator](): IterableIterator<string> {
-    for (const entry of this.#block) yield text.decode(entry);
+    for (const entry of this.#block) yield decodeFast(entry);
   }
 }

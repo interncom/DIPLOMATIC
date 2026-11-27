@@ -1,10 +1,11 @@
-// Benchmarks BlockMap get and load at 1mm ents.
+// Benchmarks one BlockMap get on a 1mm map, and a load of all 1mm entries.
 
-import { blockEntryMaxNum } from "../../shared/blockpile/block.ts";
-import { BlockMap } from "../../shared/blockpile/blockmap.ts";
+import { blockEntryMaxNum } from "../../../shared/blockpile/block.ts";
+import { BlockMap } from "../../../shared/blockpile/blockmap.ts";
 
 const million = 1_000_000;
-const millionOpts = { n: 5, warmup: 1 };
+const bulkOpts = { n: 5, warmup: 1 };
+const at = 123_456;
 
 let sink = 0;
 
@@ -15,10 +16,10 @@ function keep(n: number) {
 
 // chunks is one length directory per block, each entry one byte.
 const chunks: number[][] = [];
-for (let at = 0; at < million;) {
-  const count = Math.min(blockEntryMaxNum, million - at);
+for (let i = 0; i < million;) {
+  const count = Math.min(blockEntryMaxNum, million - i);
   chunks.push(new Array<number>(count).fill(1));
-  at += count;
+  i += count;
 }
 
 // fill loads every chunk.
@@ -32,24 +33,18 @@ function fill(): BlockMap {
 
 const ones = fill();
 
-Deno.bench(`BlockMap.get ${million}`, millionOpts, () => {
-  let n = 0;
-  for (let i = 0; i < million; i++) {
-    const hit = ones.get(i);
-    if (hit !== undefined) n += hit[0];
-  }
-  keep(n);
+Deno.bench("BlockMap.get", () => {
+  const hit = ones.get(at);
+  if (hit === undefined) throw new Error("get");
+  keep(hit[0]);
 });
 
-Deno.bench(`BlockMap.get ${million} miss`, millionOpts, () => {
-  let n = 0;
-  for (let i = 0; i < million; i++) {
-    if (ones.get(million) === undefined) n++;
-  }
-  keep(n);
+Deno.bench("BlockMap.get miss", () => {
+  if (ones.get(million) !== undefined) throw new Error("miss");
+  keep(1);
 });
 
-Deno.bench(`BlockMap.load ${million}`, millionOpts, () => {
+Deno.bench(`BlockMap.load ${million}`, bulkOpts, () => {
   const map = new BlockMap();
   let n = 0;
   for (const lengths of chunks) {
@@ -59,7 +54,7 @@ Deno.bench(`BlockMap.load ${million}`, millionOpts, () => {
   keep(n);
 });
 
-Deno.bench(`BlockMap.load ${million} sized`, millionOpts, () => {
+Deno.bench(`BlockMap.load ${million} sized`, bulkOpts, () => {
   const map = new BlockMap(1024 * 1024 * 2);
   let n = 0;
   for (const lengths of chunks) {

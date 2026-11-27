@@ -3,7 +3,7 @@
 import { varU32MaxBytes } from "../blockpile/bytes.ts";
 import { tagMapEntMaxNum, tagMapTagsMaxNum } from "../blockpile/consts.ts";
 import { TagMap } from "../blockpile/tagmap.ts";
-import { EntIndex, TagCode } from "../blockpile/types.ts";
+import { EntIndex } from "../blockpile/types.ts";
 import { ICodecStruct } from "../codec.ts";
 import { Status } from "../consts.ts";
 import { err } from "../valstat.ts";
@@ -28,9 +28,8 @@ export function tagMapCodec(
       const sn = enc.writeVarInt(map.num, varMaxLen);
       if (sn !== Status.Success) return sn;
       for (let i: EntIndex = 0; i < map.num; i++) {
-        const codes: Set<TagCode> | undefined = map.getTags(i);
-        if (codes === undefined) return Status.InvalidMessage;
-        const n = codes.size;
+        const n = map.count(i);
+        if (n === undefined) return Status.InvalidMessage;
         if (n > map.maxTags || n > maxTags) return Status.VarLimitExceeded;
         const st = enc.writeVarInt(n, varMaxLen);
         if (st !== Status.Success) return st;

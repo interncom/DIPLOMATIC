@@ -56,7 +56,7 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(map.setTags(3, [1, 2]), 3);
   assertEquals(map.num, 4);
   assertEquals(codesOf(map, 0), [1, 2]);
-  assertEquals(codesOf(map, 1), []);
+  assertEquals(codesOf(map, 1), undefined);
   assertEquals(map.count(1), 0);
   assertEquals(codesOf(map, 2), [2, 0xffffffff]);
   assertEquals(map.getTags(4), undefined);
@@ -104,7 +104,7 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(entsOf(map, 1), [0, 3]);
   assertEquals(map.getEnts(9), undefined);
   assertEquals(map.setTags(0, []), 0);
-  assertEquals(codesOf(map, 0), []);
+  assertEquals(codesOf(map, 0), undefined);
   assertEquals(entsOf(map, 1), [3]);
   assertEquals(entsOf(map, 2), [2]);
   assertEquals(map.setTags(2, [2, 7, 7]), 2);
@@ -127,7 +127,7 @@ Deno.test("TagMap open decodes varints and indexes a shared tag once per ent", (
   assertEquals(map.count(0), 2);
   assertEquals(map.count(1), 0);
   assertEquals(codesOf(map, 0), [5, 7]);
-  assertEquals(codesOf(map, 1), []);
+  assertEquals(map.getTags(1), undefined);
   assertEquals(codesOf(map, 2), [5]);
   assertEquals(codesOf(map, 3), [7, 5]);
   assertEquals(entsOf(map, 5), [0, 2, 3]);
@@ -209,7 +209,7 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
 
   // Clearing the middle ent leaves the others.
   assertEquals(map.setTags(1, []), 1);
-  assertEquals(codesOf(map, 1), []);
+  assertEquals(map.getTags(1), undefined);
   assertEquals(codesOf(map, 2), [8]);
   assertEquals(map.getEnts(3), undefined);
   assertEquals(entsOf(map, 8), [2]);
@@ -254,7 +254,7 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   assertEquals(out.num, 3);
   assertEquals(out.maxEnts, tagMapEntMaxNum);
   assertEquals(codesOf(out, 0), [1, 2]);
-  assertEquals(codesOf(out, 1), []);
+  assertEquals(out.getTags(1), undefined);
   assertEquals(codesOf(out, 2), [0x01020304]);
   assertEquals(entsOf(out, 1), [0]);
   assertEquals(entsOf(out, 2), [0]);

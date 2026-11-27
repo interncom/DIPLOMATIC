@@ -74,7 +74,7 @@ function benches(
   }
   const hit = map.getEnts(0);
   const head = hit?.values().next().value;
-  if (hit === undefined || hit.size !== hitLen || head !== 0) {
+  if (hit === undefined || hit.length !== hitLen || head !== 0) {
     throw new Error("tagmap ents setup");
   }
   const codes = map.getTags(ent);
@@ -111,7 +111,7 @@ function benches(
   Deno.bench(`TagMap.getEnts hit${label}`, () => {
     const list = map.getEnts(0);
     if (list === undefined) throw new Error("ents");
-    keep(list.size);
+    keep(list.length);
   });
 
   Deno.bench(`TagMap.getEnts miss${label}`, () => {

@@ -8,8 +8,10 @@ import { EntIndex, TagCode } from "./types.ts";
 
 // TagMap holds each ent's tag codes and the ents that carry each code.
 export class TagMap {
-  #byEnt = new Map<EntIndex, Set<TagCode>>();
-  #byTag = new Map<TagCode, Set<EntIndex>>();
+  // byEnt is the tag codes on each ent.
+  #byEnt = new Map<EntIndex, TagCode[]>();
+  // byTag is the ents that carry each tag code.
+  #byTag = new Map<TagCode, EntIndex[]>();
   #numEnts = 0;
 
   // constructor sets maxEnts and maxTags, the caps open and setTags enforce.
@@ -51,14 +53,15 @@ export class TagMap {
     return ok(map);
   }
 
-  // getTags returns the tag codes stored for ent i, or undefined when i is unset.
-  getTags(i: EntIndex): Set<TagCode> | undefined {
+  // getTags returns the tag codes stored for ent i, or undefined when i has none.
+  getTags(i: EntIndex): TagCode[] | undefined {
     return this.#byEnt.get(i);
   }
 
-  // count returns how many tag codes ent i has, or undefined when i is unset.
+  // count returns ent i's tag count, 0 when i has none, or undefined when i is unset.
   count(i: EntIndex): number | undefined {
-    return this.getTags(i)?.size;
+    if (!Number.isInteger(i) || i < 0 || i >= this.#numEnts) return undefined;
+    return this.#byEnt.get(i)?.length ?? 0;
   }
 
   // bytes returns every ent's codes as unsigned varints, in ent order.
@@ -78,8 +81,8 @@ export class TagMap {
   }
 
   // getEnts returns the ents that carry tag code t, or undefined when none do.
-  // The set is the map's. A later setTags changes it.
-  getEnts(t: TagCode): Set<EntIndex> | undefined {
+  // The list is the map's. A later setTags changes it.
+  getEnts(t: TagCode): EntIndex[] | undefined {
     return this.#byTag.get(t);
   }
 
@@ -88,8 +91,10 @@ export class TagMap {
     if (!Number.isInteger(e) || e < 0 || e > this.#numEnts) return undefined;
     if (e === this.#numEnts && this.#numEnts >= this.maxEnts) return undefined;
     if (t.length > this.maxTags) return undefined;
-    const next = new Set<TagCode>();
-    for (const c of t) next.add(c);
+    const next: TagCode[] = [];
+    for (const c of t) {
+      if (next.indexOf(c) < 0) next.push(c);
+    }
     if (e === this.#numEnts) this.#numEnts = e + 1;
 
     // Drop e from its current tags.
@@ -97,16 +102,22 @@ export class TagMap {
     for (const c of cur ?? []) {
       const ents = this.#byTag.get(c);
       if (ents === undefined) continue;
-      ents.delete(e);
-      if (ents.size === 0) this.#byTag.delete(c);
+      const at = ents.indexOf(e);
+      if (at >= 0) ents.splice(at, 1);
+      if (ents.length === 0) this.#byTag.delete(c);
     }
 
     // Store the new codes and record e on each one.
-    this.#byEnt.set(e, next);
+    // An ent with no codes has no map entry.
+    if (next.length === 0) this.#byEnt.delete(e);
+    else this.#byEnt.set(e, next);
     for (const c of next) {
-      const ents = this.#byTag.get(c) ?? new Set<EntIndex>();
-      ents.add(e);
-      this.#byTag.set(c, ents);
+      let ents = this.#byTag.get(c);
+      if (ents === undefined) {
+        ents = [];
+        this.#byTag.set(c, ents);
+      }
+      ents.push(e);
     }
     return e;
   }

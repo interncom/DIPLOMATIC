@@ -1,4 +1,4 @@
-// bytes reads and writes unsigned varints.
+// bytes reads and writes unsigned varints and compares fixed-width runs.
 
 // varU32MaxBytes is the longest unsigned varint a u32 takes.
 export const varU32MaxBytes = 5;
@@ -54,4 +54,39 @@ export function readN(
     out[i] = Number(v);
   }
   return p;
+}
+
+// eqAt reports whether v matches the bytes at off.
+export function eqAt(buf: Uint8Array, off: number, v: Uint8Array): boolean {
+  const n = v.length;
+  for (let i = 0; i < n; i++) {
+    if (buf[off + i] !== v[i]) return false;
+  }
+  return true;
+}
+
+// word4 is v as one word, in the same order as a Uint32Array load.
+export function word4(v: Uint8Array): number {
+  const tmp = new Uint8Array(4);
+  tmp.set(v);
+  const word = new Uint32Array(tmp.buffer)[0];
+  if (word === undefined) return 0;
+  return word;
+}
+
+// words4 views the first num slots as 4-byte words.
+// words4 returns undefined when buf is not 4-byte aligned.
+export function words4(buf: Uint8Array, num: number): Uint32Array | undefined {
+  if (buf.byteOffset % 4 !== 0) return undefined;
+  return new Uint32Array(buf.buffer, buf.byteOffset, num);
+}
+
+// scanWords returns each index whose word equals needle.
+export function scanWords(words: Uint32Array, needle: number): number[] {
+  const hits: number[] = [];
+  const n = words.length;
+  for (let i = 0; i < n; i++) {
+    if (words[i] === needle) hits.push(i);
+  }
+  return hits;
 }

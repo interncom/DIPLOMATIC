@@ -1,8 +1,9 @@
-// Benchmarks one StrDict op on a 1mm dict, and the directory codec for all 1mm.
+// Benchmarks one StrDict op on a 1mm dict, and the block codec for all 1mm.
 
-import { StrDict } from "../../../shared/blockpile/strdict.ts";
+import { blockSoftMaxLen } from "../../../shared/blockpile/block.ts";
+import { StrDict, strDictMaxNum } from "../../../shared/blockpile/strdict.ts";
 import { Decoder, encodeStruct } from "../../../shared/codec.ts";
-import { strDictCodec } from "../../../shared/codecs/strdict.ts";
+import { blockCodec } from "../../../shared/codecs/block.ts";
 import { Status } from "../../../shared/consts.ts";
 
 const million = 1_000_000;
@@ -24,18 +25,22 @@ function strings(num: number, prefix: string): string[] {
 }
 
 // fill inserts each string and returns the dict.
-function fill(strs: string[]): StrDict {
-  const dict = new StrDict();
-  for (const s of strs) dict.add(s);
+function fill(strs: string[], maxEntries: number): StrDict {
+  const dict = new StrDict(blockSoftMaxLen, maxEntries);
+  for (const s of strs) {
+    if (dict.add(s) === undefined) throw new Error("fill");
+  }
   return dict;
 }
 
+const codec = blockCodec(blockSoftMaxLen, strDictMaxNum);
 const present = strings(million, "s");
-const dict = fill(present);
+// add new repeats for about 500ms, so the block needs room past the loaded strings.
+const dict = fill(present, million * 4);
 const hit = present[at];
 if (hit === undefined) throw new Error("strdict setup");
 const miss = "missing";
-const [bytes, st] = encodeStruct(strDictCodec, dict);
+const [bytes, st] = encodeStruct(codec, dict.block);
 if (st !== Status.Success || bytes === undefined) {
   throw new Error("strdict bench setup");
 }
@@ -58,24 +63,28 @@ Deno.bench("StrDict.idx miss", () => {
 });
 
 Deno.bench("StrDict.add hit", () => {
-  keep(dict.add(hit));
+  const i = dict.add(hit);
+  if (i === undefined) throw new Error("add");
+  keep(i);
 });
 
-Deno.bench(`strDictCodec.encode ${million}`, bulkOpts, () => {
-  const [enc, est] = encodeStruct(strDictCodec, dict);
+Deno.bench(`blockCodec.encode ${million} strs`, bulkOpts, () => {
+  const [enc, est] = encodeStruct(codec, dict.block);
   if (est !== Status.Success || enc === undefined) throw new Error("encode");
   keep(enc.byteLength);
 });
 
-Deno.bench(`strDictCodec.decode ${million}`, bulkOpts, () => {
-  const [out, ost] = new Decoder(bytes).readStruct(strDictCodec);
+Deno.bench(`blockCodec.decode ${million} strs`, bulkOpts, () => {
+  const [out, ost] = new Decoder(bytes).readStruct(codec);
   if (ost !== Status.Success || out === undefined) throw new Error("decode");
-  keep(out.idx(hit) ?? -1);
+  keep(out.num);
 });
 
 // add new runs last. Each call builds one string and inserts it.
 let freshN = 0;
 Deno.bench("StrDict.add new", () => {
-  keep(dict.add("n" + freshN));
+  const i = dict.add("n" + freshN);
+  if (i === undefined) throw new Error("add");
+  keep(i);
   freshN++;
 });

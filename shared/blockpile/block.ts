@@ -68,6 +68,11 @@ export class Block {
     return this.#entries[i];
   }
 
+  // [Symbol.iterator] yields each entry in index order.
+  *[Symbol.iterator](): IterableIterator<Uint8Array> {
+    yield* this.#entries;
+  }
+
   // append stores bytes at the end and returns its index.
   // append returns undefined when the block already holds maxEntries entries.
   append(bytes: Uint8Array): number | undefined {

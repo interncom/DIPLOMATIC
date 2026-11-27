@@ -77,6 +77,11 @@ Deno.test("Block open views each entry at the running offset", () => {
   assertEquals(block.get(0), new Uint8Array([0x0a, 0x0b]));
   assertEquals(block.get(1)?.byteLength, 0);
   assertEquals(block.get(2), new Uint8Array([0x0c]));
+  assertEquals([...block], [
+    new Uint8Array([0x0a, 0x0b]),
+    new Uint8Array(0),
+    new Uint8Array([0x0c]),
+  ]);
   assertEquals(block.full(), false);
 
   const view = block.get(0);

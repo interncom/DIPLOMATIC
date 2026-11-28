@@ -4,62 +4,120 @@
 import { err, ok, ValStat } from "./valstat.ts";
 import { Status } from "./consts.ts";
 
-export function encodeVarInt(n: number | bigint): ValStat<Uint8Array> {
+// safeVarLen returns the varint width of a non-negative safe integer.
+function safeVarLen(n: number): number {
+  if (n < 0x80) return 1;
+  if (n < 0x4000) return 2;
+  if (n < 0x200000) return 3;
+  if (n < 0x10000000) return 4;
+  if (n < 0x800000000) return 5;
+  if (n < 0x40000000000) return 6;
+  if (n < 0x2000000000000) return 7;
+  return 8;
+}
+
+// encodeVarIntInBuf writes n at off and returns a view of those bytes.
+export function encodeVarIntInBuf(
+  buf: Uint8Array,
+  off: number,
+  n: number | bigint,
+): ValStat<Uint8Array> {
+  if (!Number.isInteger(off) || off < 0) return err(Status.OutOfBounds);
+
+  // A safe integer stays on the number path.
+  if (typeof n === "number" && n >= 0 && Number.isSafeInteger(n)) {
+    const len = safeVarLen(n);
+    if (len > buf.length - off) return err(Status.OutOfBounds);
+    let p = off;
+    let v = n;
+    while (v >= 0x80) {
+      buf[p] = (v & 0x7f) | 0x80;
+      p++;
+      v = Math.floor(v / 128);
+    }
+    buf[p] = v;
+    return ok(buf.subarray(off, off + len));
+  }
+
   if (n < 0) {
     console.info("N", n);
     console.trace();
   }
   if (typeof n !== "bigint") n = BigInt(n);
   if (n < 0n) return err(Status.InvalidParam);
-  const bytes: number[] = [];
-  while (n > 0n) {
-    const byte = Number(n & 0x7fn);
-    n >>= 7n;
-    if (n > 0n) {
-      bytes.push(byte | 0x80);
-    } else {
-      bytes.push(byte);
-    }
+
+  // Count first so a value past 8 bytes writes nothing.
+  let len = 1;
+  let probe = n;
+  while (probe >= 0x80n) {
+    len++;
+    if (len > 8) return err(Status.VarLimitExceeded);
+    probe >>= 7n;
   }
-  if (bytes.length === 0) {
-    return ok(new Uint8Array([0]));
+  if (len > buf.length - off) return err(Status.OutOfBounds);
+  let p = off;
+  let v = n;
+  while (v >= 0x80n) {
+    buf[p] = Number(v & 0x7fn) | 0x80;
+    p++;
+    v >>= 7n;
   }
-  if (bytes.length > 8) {
-    return err(Status.VarLimitExceeded);
-  }
-  return ok(new Uint8Array(bytes));
+  buf[p] = Number(v);
+  return ok(buf.subarray(off, off + len));
+}
+
+export function encodeVarInt(n: number | bigint): ValStat<Uint8Array> {
+  // A safe integer fills this buffer. A shorter bigint is copied out.
+  const cap = typeof n === "number" && n >= 0 && Number.isSafeInteger(n)
+    ? safeVarLen(n)
+    : 8;
+  const buf = new Uint8Array(cap);
+  const [view, st] = encodeVarIntInBuf(buf, 0, n);
+  if (st !== Status.Success) return err(st);
+  if (view === undefined) return err(Status.VarLimitExceeded);
+  if (view.byteLength === buf.byteLength) return ok(buf);
+  const out = new Uint8Array(view.byteLength);
+  out.set(view);
+  return ok(out);
 }
 
 export function decodeVarInt(
   bytes: Uint8Array,
   offset: number = 0,
 ): ValStat<{ value: number | bigint; bytesRead: number }> {
-  let result = 0n;
-  let shift = 0;
+  let result = 0;
+  let mul = 1;
   let i = offset;
-  while (true) {
-    if (i >= bytes.length) {
-      return err(Status.InvalidMessage);
-    }
-    const byte = bytes[i++];
-    if (byte === undefined) {
-      return err(Status.InvalidMessage);
-    }
-    result |= BigInt(byte & 0x7f) << BigInt(shift);
+  const end = bytes.length;
+
+  // Seven groups stay inside a safe integer. The eighth may not.
+  for (let k = 0; k < 7; k++) {
+    if (i >= end) return err(Status.InvalidMessage);
+    const byte = bytes[i];
+    if (byte === undefined) return err(Status.InvalidMessage);
+    i++;
+    result += (byte & 0x7f) * mul;
     if ((byte & 0x80) === 0) {
-      if (i - offset > 8) {
-        return err(Status.VarLimitExceeded);
-      }
-      return ok({
-        value: result > 0x1fffffffffffffn ? result : Number(result),
-        bytesRead: i - offset,
-      });
+      return ok({ value: result, bytesRead: i - offset });
     }
-    shift += 7;
-    if (shift >= 56) {
-      return err(Status.VarLimitExceeded);
-    }
+    mul *= 128;
   }
+
+  if (i >= end) return err(Status.InvalidMessage);
+  const last = bytes[i];
+  if (last === undefined) return err(Status.InvalidMessage);
+  i++;
+  if ((last & 0x80) !== 0) return err(Status.VarLimitExceeded);
+  const limb = last & 0x7f;
+
+  // A limb above 15 makes the value bigger than a safe integer.
+  if (limb > 15) {
+    return ok({
+      value: BigInt(result) + (BigInt(limb) << 49n),
+      bytesRead: i - offset,
+    });
+  }
+  return ok({ value: result + limb * mul, bytesRead: i - offset });
 }
 
 export class Decoder {

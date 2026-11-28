@@ -1,6 +1,10 @@
-// Benchmarks encodeVarInt and decodeVarInt on 1mm values.
+// Benchmarks encodeVarInt, encodeVarIntInBuf, and decodeVarInt on 1mm values.
 
-import { decodeVarInt, encodeVarInt } from "../../shared/codec.ts";
+import {
+  decodeVarInt,
+  encodeVarInt,
+  encodeVarIntInBuf,
+} from "../../shared/codec.ts";
 import { Status } from "../../shared/consts.ts";
 
 const n = 1_000_000;
@@ -64,6 +68,44 @@ Deno.bench("encodeVarInt 8 byte", heavy, () => {
   for (let i = 0; i < n; i++) {
     const [bytes, st] = encodeVarInt(big);
     if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    keep(bytes[0] ?? 0);
+  }
+});
+
+Deno.bench("encodeVarIntInBuf 1 byte", heavy, () => {
+  const buf = new Uint8Array(n);
+  let off = 0;
+  for (let i = 0; i < n; i++) {
+    const v = small[i];
+    if (v === undefined) throw new Error("v");
+    const [bytes, st] = encodeVarIntInBuf(buf, off, v);
+    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    off += bytes.length;
+    keep(bytes[0] ?? 0);
+  }
+  if (off !== n) throw new Error("len");
+});
+
+Deno.bench("encodeVarIntInBuf timestamp", heavy, () => {
+  const buf = new Uint8Array(n * 8);
+  let off = 0;
+  for (let i = 0; i < n; i++) {
+    const v = times[i];
+    if (v === undefined) throw new Error("v");
+    const [bytes, st] = encodeVarIntInBuf(buf, off, v);
+    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    off += bytes.length;
+    keep(bytes[0] ?? 0);
+  }
+});
+
+Deno.bench("encodeVarIntInBuf 8 byte", heavy, () => {
+  const buf = new Uint8Array(n * 8);
+  let off = 0;
+  for (let i = 0; i < n; i++) {
+    const [bytes, st] = encodeVarIntInBuf(buf, off, big);
+    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    off += bytes.length;
     keep(bytes[0] ?? 0);
   }
 });

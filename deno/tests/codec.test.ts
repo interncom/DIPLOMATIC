@@ -3,7 +3,12 @@ import {
   assertEquals,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { concat } from "../../shared/binary.ts";
-import { Decoder, decodeVarInt, encodeVarInt } from "../../shared/codec.ts";
+import {
+  Decoder,
+  decodeVarInt,
+  encodeVarInt,
+  encodeVarIntInBuf,
+} from "../../shared/codec.ts";
 import { Status } from "../../shared/consts.ts";
 
 Deno.test("Decoder readBytes", () => {
@@ -317,6 +322,22 @@ Deno.test("Decoder readBytes at exact end", () => {
   const [bytes2, status2] = dec.readBytes(1);
   assertEquals(status2, Status.OutOfBounds);
   assertEquals(bytes2, undefined);
+});
+
+Deno.test("encodeVarIntInBuf returns a view of buf", () => {
+  const buf = new Uint8Array(8);
+  const [view, st] = encodeVarIntInBuf(buf, 1, 1000);
+  assertEquals(st, Status.Success);
+  if (view === undefined) return;
+  assertEquals(view, new Uint8Array([0xe8, 0x07]));
+  assertEquals(buf[1], 0xe8);
+  assertEquals(buf[2], 0x07);
+  const [again, againSt] = encodeVarInt(1000);
+  assertEquals(againSt, Status.Success);
+  assertEquals(again, view);
+  const [miss, missSt] = encodeVarIntInBuf(new Uint8Array(1), 0, 1000);
+  assertEquals(miss, undefined);
+  assertEquals(missSt, Status.OutOfBounds);
 });
 
 Deno.test("encode_varint 0", () => {

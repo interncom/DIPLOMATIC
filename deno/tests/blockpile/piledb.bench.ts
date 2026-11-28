@@ -1,4 +1,4 @@
-// Benchmarks one PileDB apply, getEnt, getRow, and getEntities.
+// Benchmarks one PileDB apply, getEnt, getRow, and getEntities on 1mm ents.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
@@ -138,31 +138,32 @@ Deno.bench("PileDB.getRow bare", async () => {
   keep(st);
 });
 
-const listN = 4096;
+const listN = 1_000_000;
 const list = new PileDB();
-const listEid: EntityID[] = [];
-for (let i = 0; i < listN; i++) listEid.push(eidAt(1_000 + i));
-const listParent = listEid[0];
-if (listParent === undefined) throw new Error("parent");
-const listOps = [];
-for (let i = 0; i < listN; i++) {
-  const eid = listEid[i];
-  if (eid === undefined) throw new Error("eid");
-  listOps.push({
-    eid,
-    off: i,
-    ctr: 1,
-    type: i % 5 === 0 ? "task" : "note",
-    body,
-    ...(i % 16 === 0 ? { tags: ["hot"] } : {}),
-    ...(i % 32 === 1 ? { pid: listParent } : {}),
-  });
-}
-const listed = await list.apply(listOps);
-if (listed.stats.some((s) => s !== Status.Success)) throw new Error("list");
+let listParent: EntityID | undefined;
+let tombList: EntityID | undefined;
 const tombAt = 2;
-const tombList = listEid[tombAt];
-if (tombList === undefined) throw new Error("tomb");
+for (let base = 0; base < listN; base += 8192) {
+  const ops = [];
+  const end = Math.min(listN, base + 8192);
+  for (let i = base; i < end; i++) {
+    const eid = eidAt(1_000 + i);
+    if (i === 0) listParent = eid;
+    if (i === tombAt) tombList = eid;
+    ops.push({
+      eid,
+      off: i,
+      ctr: 1,
+      type: i % 5 === 0 ? "task" : "note",
+      body,
+      ...(i % 16 === 0 ? { tags: ["hot"] } : {}),
+      ...(i % 32 === 1 && listParent !== undefined ? { pid: listParent } : {}),
+    });
+  }
+  const listed = await list.apply(ops);
+  if (listed.stats.some((s) => s !== Status.Success)) throw new Error("list");
+}
+if (listParent === undefined || tombList === undefined) throw new Error("seed");
 const listKilled = await list.apply([{ eid: tombList, off: listN, ctr: 2 }]);
 if (listKilled.stats[0] !== Status.Success) throw new Error("list tomb");
 let noteN = 0;
@@ -175,8 +176,9 @@ for (let i = 0; i < listN; i++) {
   if (i % 32 === 1) kidN++;
 }
 const when = new Date(created.getTime() + 7);
+const heavy = { warmup: 1, n: 3 };
 
-Deno.bench("PileDB.getEntities type", async () => {
+Deno.bench("PileDB.getEntities type", heavy, async () => {
   const [ents, st] = await list.getEntities({ type: "note" });
   if (st !== Status.Success || ents === undefined || ents.length !== noteN) {
     throw new Error("type");
@@ -184,7 +186,7 @@ Deno.bench("PileDB.getEntities type", async () => {
   keep(ents[0]?.body[0] ?? 0);
 });
 
-Deno.bench("PileDB.getEntities tag", async () => {
+Deno.bench("PileDB.getEntities tag", heavy, async () => {
   const [ents, st] = await list.getEntities({ type: "note", tag: "hot" });
   if (st !== Status.Success || ents === undefined || ents.length !== hotN) {
     throw new Error("tag");
@@ -192,7 +194,7 @@ Deno.bench("PileDB.getEntities tag", async () => {
   keep(ents.length);
 });
 
-Deno.bench("PileDB.getEntities pid", async () => {
+Deno.bench("PileDB.getEntities pid", heavy, async () => {
   const [ents, st] = await list.getEntities({ type: "note", pid: listParent });
   if (st !== Status.Success || ents === undefined || ents.length !== kidN) {
     throw new Error("pid");

@@ -1,13 +1,18 @@
-// saveBlock and loadBlock round-trip one body block through a filepath.
+// Block and column files round-trip through a filepath.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Block } from "../../shared/blockpile/block.ts";
+import { Column } from "../../shared/blockpile/column.ts";
 import { tagMapEntMaxNum } from "../../shared/blockpile/consts.ts";
 import {
   IPileStorage,
   loadBlock,
   saveBlock,
 } from "../../shared/blockpile/storage/block.ts";
+import {
+  loadColumn,
+  saveColumn,
+} from "../../shared/blockpile/storage/column.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
@@ -106,5 +111,97 @@ Deno.test("saveBlock and loadBlock reject a bad index or file", async () => {
   assertEquals(
     await loadBlock(store, "block00000003.blk"),
     [undefined, Status.ExtraBodyContent],
+  );
+});
+
+Deno.test("saveColumn and loadColumn round-trip a column file", async () => {
+  const store = new MemPileStorage();
+  const pids = new Column(4, 0xffffffff);
+  assertEquals(pids.setNum(1, 5), [1, Status.Success]);
+  const crds = new Column(8);
+  assertEquals(crds.setNum(0, 1_000), [0, Status.Success]);
+
+  assertEquals(
+    await saveColumn(store, "pids", pids),
+    [undefined, Status.Success],
+  );
+  assertEquals(
+    await saveColumn(store, "crds", crds),
+    [undefined, Status.Success],
+  );
+  assertEquals([...store.files.keys()].sort(), [
+    "column-crds.col",
+    "column-pids.col",
+  ]);
+  assertEquals(store.files.get("column-pids.col")?.byteLength, 8);
+
+  // The file keeps the slots from save time.
+  assertEquals(pids.setNum(1, 9), [1, Status.Success]);
+  assertEquals(pids.getNum(1), 9);
+
+  const [loadedCrds, crdsSt] = await loadColumn(store, "crds", 8);
+  assertEquals(crdsSt, Status.Success);
+  if (loadedCrds === undefined) throw new Error("column");
+  assertEquals(loadedCrds.width, 8);
+  assertEquals(loadedCrds.num, 1);
+  assertEquals(loadedCrds.getNum(0), 1_000);
+
+  const [loadedPids, pidsSt] = await loadColumn(
+    store,
+    "pids",
+    4,
+    0xffffffff,
+  );
+  assertEquals(pidsSt, Status.Success);
+  if (loadedPids === undefined) throw new Error("column");
+  assertEquals(loadedPids === pids, false);
+  assertEquals(loadedPids.blank, 0xffffffff);
+  assertEquals(loadedPids.num, 2);
+  assertEquals(loadedPids.getNum(0), 0xffffffff);
+  assertEquals(loadedPids.getNum(1), 5);
+});
+
+Deno.test("saveColumn and loadColumn reject a bad name or file", async () => {
+  const store = new MemPileStorage();
+  const original = new Column(4);
+  assertEquals(
+    await saveColumn(store, "", original),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await saveColumn(store, "Pids", original),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await saveColumn(store, "pi/ds", original),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await saveColumn(store, "p".repeat(33), original),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await saveColumn(store, "pids", original),
+    [undefined, Status.Success],
+  );
+
+  const [empty, emptySt] = await loadColumn(store, "pids", 4);
+  assertEquals(emptySt, Status.Success);
+  if (empty === undefined) throw new Error("column");
+  assertEquals(empty === original, false);
+  assertEquals(empty.num, 0);
+
+  assertEquals(
+    await loadColumn(store, "typs", 4),
+    [undefined, Status.NotFound],
+  );
+  assertEquals(
+    await loadColumn(store, "pids", 0),
+    [undefined, Status.InvalidParam],
+  );
+  store.files.set("column-upds.col", new Uint8Array([0, 1]));
+  assertEquals(
+    await loadColumn(store, "upds", 4),
+    [undefined, Status.InvalidMessage],
   );
 });

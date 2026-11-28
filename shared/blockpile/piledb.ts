@@ -394,16 +394,17 @@ export class PileDB {
     const stored = block.get(entryIdx);
     if (stored === undefined && blen !== 0) return err(Status.DatabaseError);
     const body = stored ?? new Uint8Array(0);
-    return ok({
+    const ent: Ent = {
       eid,
-      ...(pid !== undefined ? { pid } : {}),
-      ...(tags !== undefined ? { tags } : {}),
       type,
       createdAt: new Date(created),
       updatedAt: new Date(updated),
       ctr,
       body,
-    });
+    };
+    if (pid !== undefined) ent.pid = pid;
+    if (tags !== undefined) ent.tags = tags;
+    return ok(ent);
   }
 
   // applyOne stores op and records a changed type and the eid when it applies.

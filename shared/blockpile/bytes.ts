@@ -31,6 +31,32 @@ export function writeVarU32(buf: Uint8Array, off: number, n: number): number {
   return p - off + 1;
 }
 
+// uvar is the value from the last readUvar that succeeded.
+export const uvar = [0];
+
+// readUvar reads an unsigned varint at off into uvar. It returns -1 when bad.
+export function readUvar(bytes: Uint8Array, off: number): number {
+  let result = 0;
+  let mul = 1;
+  let i = off;
+  const end = bytes.length;
+
+  // Eight bytes is the longest varint. A ninth is over the limit.
+  for (let k = 0; k < 8; k++) {
+    if (i >= end) return -1;
+    const b = bytes[i];
+    if (b === undefined) return -1;
+    i++;
+    result += (b & 0x7f) * mul;
+    if ((b & 0x80) === 0) {
+      uvar[0] = result;
+      return i;
+    }
+    mul *= 128;
+  }
+  return -1;
+}
+
 // putU32 writes n at off as a little-endian u32.
 export function putU32(buf: Uint8Array, off: number, n: number) {
   buf[off] = n & 0xff;

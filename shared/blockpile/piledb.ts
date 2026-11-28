@@ -1,11 +1,10 @@
 // PileDB stores ent heads, the dicts those columns index, and the body blocks.
 
-import { decodeVarInt } from "../codec.ts";
 import { eidCreated } from "../codecs/eid.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, IOp, isMutateOp } from "../types.ts";
 import { err, ok, ValStat } from "../valstat.ts";
-import { putU32 } from "./bytes.ts";
+import { putU32, readUvar, uvar } from "./bytes.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
@@ -79,17 +78,13 @@ function tagIn(tag: string, spec: TagSpec): boolean {
 
 // wholeEid means bytes are one eid and nothing follows it.
 function wholeEid(bytes: Uint8Array): bytes is EntityID {
-  const [lenAt, lenSt] = decodeVarInt(bytes, 0);
-  if (lenSt !== Status.Success) return false;
-  const len = typeof lenAt.value === "bigint"
-    ? Number(lenAt.value)
-    : lenAt.value;
+  const lenEnd = readUvar(bytes, 0);
+  if (lenEnd < 0) return false;
+  const len = uvar[0];
   if (!Number.isSafeInteger(len) || len < 0) return false;
-  const timeAt = lenAt.bytesRead + len;
+  const timeAt = lenEnd + len;
   if (!Number.isSafeInteger(timeAt) || timeAt > bytes.length) return false;
-  const [msAt, msSt] = decodeVarInt(bytes, timeAt);
-  if (msSt !== Status.Success) return false;
-  return timeAt + msAt.bytesRead === bytes.length;
+  return readUvar(bytes, timeAt) === bytes.length;
 }
 
 // ApplyResult is one status per op, the types that changed, and the eids that applied.

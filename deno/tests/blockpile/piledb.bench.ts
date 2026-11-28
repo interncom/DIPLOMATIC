@@ -1,4 +1,4 @@
-// Benchmarks one PileDB apply, getEnt, getRow, and getEntities on 1mm ents.
+// Benchmarks PileDB apply, getEnt, getRow, getEntities, and idxs on 1mm ents.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
@@ -178,12 +178,28 @@ for (let i = 0; i < listN; i++) {
 const when = new Date(created.getTime() + 7);
 const heavy = { warmup: 1, n: 3 };
 
+Deno.bench("PileDB.idxs type", heavy, () => {
+  const [idxs, st] = list.idxs({ type: "note" });
+  if (st !== Status.Success || idxs === undefined || idxs.length !== noteN) {
+    throw new Error("type scan");
+  }
+  keep(idxs.length);
+});
+
 Deno.bench("PileDB.getEntities type", heavy, async () => {
   const [ents, st] = await list.getEntities({ type: "note" });
   if (st !== Status.Success || ents === undefined || ents.length !== noteN) {
     throw new Error("type");
   }
   keep(ents[0]?.body[0] ?? 0);
+});
+
+Deno.bench("PileDB.idxs tag", heavy, () => {
+  const [idxs, st] = list.idxs({ type: "note", tag: "hot" });
+  if (st !== Status.Success || idxs === undefined || idxs.length !== hotN) {
+    throw new Error("tag scan");
+  }
+  keep(idxs.length);
 });
 
 Deno.bench("PileDB.getEntities tag", heavy, async () => {
@@ -194,6 +210,14 @@ Deno.bench("PileDB.getEntities tag", heavy, async () => {
   keep(ents.length);
 });
 
+Deno.bench("PileDB.idxs pid", heavy, () => {
+  const [idxs, st] = list.idxs({ type: "note", pid: listParent });
+  if (st !== Status.Success || idxs === undefined || idxs.length !== kidN) {
+    throw new Error("pid scan");
+  }
+  keep(idxs.length);
+});
+
 Deno.bench("PileDB.getEntities pid", heavy, async () => {
   const [ents, st] = await list.getEntities({ type: "note", pid: listParent });
   if (st !== Status.Success || ents === undefined || ents.length !== kidN) {
@@ -202,12 +226,28 @@ Deno.bench("PileDB.getEntities pid", heavy, async () => {
   keep(ents.length);
 });
 
+Deno.bench("PileDB.idxs time", () => {
+  const [idxs, st] = list.idxs({ type: "note", updatedAt: when });
+  if (st !== Status.Success || idxs === undefined || idxs.length !== 1) {
+    throw new Error("time scan");
+  }
+  keep(idxs.length);
+});
+
 Deno.bench("PileDB.getEntities time", async () => {
   const [ents, st] = await list.getEntities({ type: "note", updatedAt: when });
   if (st !== Status.Success || ents === undefined || ents.length !== 1) {
     throw new Error("time");
   }
   keep(ents[0]?.ctr ?? 0);
+});
+
+Deno.bench("PileDB.idxs miss", () => {
+  const [idxs, st] = list.idxs({ type: "missing" });
+  if (st !== Status.Success || idxs === undefined || idxs.length !== 0) {
+    throw new Error("miss scan");
+  }
+  keep(idxs.length);
 });
 
 Deno.bench("PileDB.getEntities miss", async () => {

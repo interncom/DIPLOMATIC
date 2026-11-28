@@ -354,6 +354,9 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   const [empty, emptySt] = await db.getEntities({ type: "note" });
   assertEquals(emptySt, Status.Success);
   assertEquals(empty, []);
+  const [emptyN, emptyNSt] = await db.countEntities({ type: "note" });
+  assertEquals(emptyNSt, Status.Success);
+  assertEquals(emptyN, 0);
 
   const parent = eidAt(5, 5_000);
   const a = eidAt(1, 1_000);
@@ -390,6 +393,12 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   const [notes, noteSt] = await db.getEntities({ type: "note" });
   assertEquals(noteSt, Status.Success);
   assertEquals(ids(notes), [parent, a, b, d]);
+  const [noteN, noteNSt] = await db.countEntities({ type: "note" });
+  assertEquals(noteNSt, Status.Success);
+  assertEquals(noteN, 4);
+  const [taskN, taskNSt] = await db.countEntities({ type: "task" });
+  assertEquals(taskNSt, Status.Success);
+  assertEquals(taskN, 1);
   assertEquals(notes?.[1]?.tags, ["hot", "hat"]);
   assertEquals(bytesEqual(notes?.[1]?.pid ?? new Uint8Array(), parent), true);
   assertStrictEquals(notes?.[1]?.body, bodyAt(db, db.eids.idx(a) ?? -1));
@@ -399,6 +408,12 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   const [live, liveSt] = await db.getEntities({ type: "note" });
   assertEquals(liveSt, Status.Success);
   assertEquals(ids(live), [parent, a, b]);
+  const [liveN, liveNSt] = await db.countEntities({ type: "note" });
+  assertEquals(liveNSt, Status.Success);
+  assertEquals(liveN, 3);
+  const [missN, missNSt] = await db.countEntities({ type: "missing" });
+  assertEquals(missNSt, Status.Success);
+  assertEquals(missN, 0);
 
   const [kids, kidSt] = await db.getEntities({ type: "note", pid: parent });
   assertEquals(kidSt, Status.Success);
@@ -476,4 +491,7 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   const [broke, brokeSt] = await db.getEntities({ type: "note" });
   assertEquals(broke, undefined);
   assertEquals(brokeSt, Status.DatabaseError);
+  const [stillN, stillNSt] = await db.countEntities({ type: "note" });
+  assertEquals(stillNSt, Status.Success);
+  assertEquals(stillN, 3);
 });

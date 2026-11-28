@@ -210,6 +210,25 @@ export class PileDB {
 
   // getEntities lists live ents of a type, narrowed by pid, tag, or updatedAt.
   async getEntities(query: EntitiesQuery): Promise<ValStat<Ent[]>> {
+    const [idxs, st] = this.idxs(query);
+    if (st !== Status.Success) return err(st);
+    if (idxs === undefined || idxs.length === 0) return ok([]);
+
+    // Pass the type index so live skips the type decode.
+    const tidx = this.typDict.idx(query.type);
+    if (tidx === undefined) return err(Status.DatabaseError);
+    return this.#live(idxs, tidx, query.type);
+  }
+
+  // countEntities returns how many live ents have this type.
+  async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
+    const [idxs, st] = this.idxs({ type });
+    if (st !== Status.Success) return err(st);
+    return ok(idxs?.length ?? 0);
+  }
+
+  // idxs returns the ent indexes query selects. It does not read bodies.
+  idxs(query: EntitiesQuery): ValStat<number[]> {
     // Reject a spec that cannot match before touching the columns.
     if ("tag" in query) {
       const [may, st] = tagMay(query.tag);
@@ -224,24 +243,11 @@ export class PileDB {
     const tidx = this.typDict.idx(query.type);
     if (tidx === undefined) return ok([]);
 
-    // Pick the index that narrows the type, then read those ents.
-    let idxs: number[];
-    if ("pid" in query) {
-      const [got, st] = this.#pidIdx(tidx, query.pid);
-      if (st !== Status.Success) return err(st);
-      idxs = got ?? [];
-    } else if ("tag" in query) {
-      const [got, st] = this.#tagIdx(tidx, query.tag);
-      if (st !== Status.Success) return err(st);
-      idxs = got ?? [];
-    } else if ("updatedAt" in query) {
-      const [got, st] = this.#timeIdx(tidx, query.updatedAt);
-      if (st !== Status.Success) return err(st);
-      idxs = got ?? [];
-    } else {
-      idxs = this.typs.scan(idx4(tidx));
-    }
-    return this.#live(idxs, tidx, query.type);
+    // Pick the index that narrows the type.
+    if ("pid" in query) return this.#pidIdx(tidx, query.pid);
+    if ("tag" in query) return this.#tagIdx(tidx, query.tag);
+    if ("updatedAt" in query) return this.#timeIdx(tidx, query.updatedAt);
+    return ok(this.typs.scan(idx4(tidx)));
   }
 
   // pidIdx returns ents of type tidx whose parent is pid.

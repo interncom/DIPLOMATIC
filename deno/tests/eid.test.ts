@@ -1,7 +1,16 @@
 import { assert, assertEquals } from "https://deno.land/std/testing/asserts.ts";
 import { Decoder, Encoder } from "../../shared/codec.ts";
-import { eidCodec, makeEID } from "../../shared/codecs/eid.ts";
+import { eidCodec, eidCreated, makeEID } from "../../shared/codecs/eid.ts";
 import { Status } from "../../shared/consts.ts";
+
+// sameTime checks eidCreated against a full decode of eid.
+function sameTime(eid: Uint8Array) {
+  const [decoded, decSt] = new Decoder(eid).readStruct(eidCodec);
+  const [ms, gotSt] = eidCreated(eid);
+  assertEquals(gotSt, decSt);
+  if (decSt !== Status.Success || gotSt !== Status.Success) return;
+  assertEquals(ms, decoded.ts.getTime());
+}
 
 Deno.test("eid roundtrip", async () => {
   const eidObj = {
@@ -46,6 +55,31 @@ Deno.test("makeEID success", () => {
   assertEquals(status, Status.Success);
   if (status !== Status.Success) return;
   assert(eid.length > 16); // varbytes length + id + date varint
+});
+
+Deno.test("eidCreated matches a decoded eid", () => {
+  const times = [
+    0,
+    1,
+    987654321000,
+    1_700_000_000_000,
+    8_640_000_000_000_000,
+  ];
+  const lengths = [0, 1, 8, 16, 128];
+  for (const ms of times) {
+    for (const n of lengths) {
+      const id = new Uint8Array(n);
+      id[0] = 0x5a;
+      const enc = new Encoder();
+      const st = enc.writeStruct(eidCodec, { id, ts: new Date(ms) });
+      assertEquals(st, Status.Success);
+      const eid = enc.result();
+      sameTime(eid);
+
+      // A short prefix fails the same way as a full decode.
+      for (let i = 0; i < eid.length; i++) sameTime(eid.subarray(0, i));
+    }
+  }
 });
 
 Deno.test("makeEID with empty id", () => {

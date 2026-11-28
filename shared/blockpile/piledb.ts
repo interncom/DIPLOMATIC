@@ -1,7 +1,6 @@
 // PileDB stores ent heads, the dicts those columns index, and the body blocks.
 
-import { Decoder } from "../codec.ts";
-import { eidCodec } from "../codecs/eid.ts";
+import { eidCreated } from "../codecs/eid.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, IOp, isMutateOp } from "../types.ts";
 import { Block } from "./block.ts";
@@ -79,13 +78,9 @@ export class PileDB {
 
   // applyOne stores op and records a changed type and the eid when it applies.
   #applyOne(op: IOp, types: Set<string>, applied: EntityID[]): Status {
-    // Parse EID.
-    const dec = new Decoder(op.eid);
-    const [parsed, stEid] = dec.readStruct(eidCodec);
+    // Read the created time from the eid.
+    const [created, stEid] = eidCreated(op.eid);
     if (stEid !== Status.Success) return stEid;
-
-    // Extract created at from EID.
-    const created = parsed.ts.getTime();
     if (intInvalid(created, 0)) return Status.InvalidParam;
 
     // Compute updated at using offset from created at.

@@ -241,7 +241,7 @@ export class PileDB {
     } else {
       idxs = this.typs.scan(idx4(tidx));
     }
-    return this.#live(idxs);
+    return this.#live(idxs, tidx, query.type);
   }
 
   // pidIdx returns ents of type tidx whose parent is pid.
@@ -304,12 +304,12 @@ export class PileDB {
   }
 
   // live reads each index as a live ent. A missing head is DatabaseError.
-  #live(idxs: number[]): ValStat<Ent[]> {
+  #live(idxs: number[], tidx: number, type: string): ValStat<Ent[]> {
     const out: Ent[] = [];
     for (const e of idxs) {
       const raw = this.eids.get(e);
       if (raw === undefined || !wholeEid(raw)) return err(Status.DatabaseError);
-      const [row, st] = this.#at(e, raw);
+      const [row, st] = this.#at(e, raw, tidx, type);
       if (st !== Status.Success) return err(st);
       if (row === undefined || !("type" in row)) {
         return err(Status.DatabaseError);
@@ -328,7 +328,12 @@ export class PileDB {
   }
 
   // at reads the ent or tombstone at eidx. eid is that row's entity id.
-  #at(eidx: number, eid: EntityID): ValStat<EntRow | undefined> {
+  #at(
+    eidx: number,
+    eid: EntityID,
+    tidx?: number,
+    typeName?: string,
+  ): ValStat<EntRow | undefined> {
     // A body slot means a head was stored. A bare pid has none.
     const coords = this.blockMap.get(eidx);
     if (coords === undefined) return ok(undefined);
@@ -346,14 +351,15 @@ export class PileDB {
       return err(Status.DatabaseError);
     }
 
-    // A delete keeps the slot and clears the type.
-    if (typIdx === noneIdx) {
+    // A delete clears the type. A list passes tidx and skips the decode.
+    if (tidx === undefined && typIdx === noneIdx) {
       if (blen !== 0) return err(Status.DatabaseError);
       return ok({ eid, updatedAt: new Date(updated), ctr });
     }
+    if (tidx !== undefined && typIdx !== tidx) return err(Status.DatabaseError);
 
     // Read the type and created time.
-    const type = this.typDict.get(typIdx);
+    const type = typeName ?? this.typDict.get(typIdx);
     const created = this.crds.getNum(eidx);
     if (type === undefined || created === undefined) {
       return err(Status.DatabaseError);

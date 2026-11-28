@@ -1,11 +1,11 @@
 // Block files for a pile, one file per body block.
 
-import { Decoder, encodeStruct } from "../codec.ts";
-import { blockCodec } from "../codecs/block.ts";
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { Block } from "./block.ts";
-import { tagMapEntMaxNum } from "./consts.ts";
+import { Decoder, encodeStruct } from "../../codec.ts";
+import { blockCodec } from "../../codecs/block.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { Block } from "../block.ts";
+import { tagMapEntMaxNum } from "../consts.ts";
 
 // IPileStorage reads and writes pile bytes at a filepath.
 export interface IPileStorage {

@@ -7,7 +7,7 @@ import {
   IPileStorage,
   loadBlock,
   saveBlock,
-} from "../../shared/blockpile/storage.ts";
+} from "../../shared/blockpile/storage/block.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 

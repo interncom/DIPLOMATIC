@@ -99,28 +99,16 @@ export class TagMap {
     return this.#byTag.get(t);
   }
 
-  // grow sets num to at least n. A gap has no tags, and n past maxEnts is VarLimitExceeded.
-  grow(n: number): Status {
-    if (!Number.isInteger(n) || n < 0) return Status.InvalidParam;
-    if (n > this.maxEnts) return Status.VarLimitExceeded;
-    if (n > this.#numEnts) this.#numEnts = n;
-    return Status.Success;
-  }
-
-  // setTags stores the codes on ent e, appending when e is num. A bad e is OutOfBounds, and past a cap is VarLimitExceeded.
+  // setTags stores the codes on ent e, extending through e. The gap has no tags. A bad e is OutOfBounds, and past a cap is VarLimitExceeded.
   setTags(e: EntIndex, t: TagCode[]): ValStat<EntIndex> {
-    if (!Number.isInteger(e) || e < 0 || e > this.#numEnts) {
-      return err(Status.OutOfBounds);
-    }
-    if (e === this.#numEnts && this.#numEnts >= this.maxEnts) {
-      return err(Status.VarLimitExceeded);
-    }
+    if (!Number.isInteger(e) || e < 0) return err(Status.OutOfBounds);
+    if (e >= this.maxEnts) return err(Status.VarLimitExceeded);
     if (t.length > this.maxTags) return err(Status.VarLimitExceeded);
     const next: TagCode[] = [];
     for (const c of t) {
       if (next.indexOf(c) < 0) next.push(c);
     }
-    if (e === this.#numEnts) this.#numEnts = e + 1;
+    if (e >= this.#numEnts) this.#numEnts = e + 1;
 
     // Drop e from its current tags.
     const cur = this.#byEnt.get(e);

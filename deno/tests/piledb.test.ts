@@ -1,0 +1,254 @@
+// PileDB apply stores heads in columns and bodies in blocks.
+
+import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
+import { PileDB } from "../../shared/blockpile/piledb.ts";
+import { makeEID } from "../../shared/codecs/eid.ts";
+import { clkBytes, Status } from "../../shared/consts.ts";
+import { EntityID, IOp } from "../../shared/types.ts";
+
+// noneIdx is the pids or typs slot that means the field is absent.
+const noneIdx = 0xffffffff;
+
+// eidAt builds an eid whose id ends with n and whose created time is ms.
+function eidAt(n: number, ms: number): EntityID {
+  const id = new Uint8Array(8);
+  id[0] = n & 0xff;
+  id[1] = (n >>> 8) & 0xff;
+  const [eid, st] = makeEID({ id, ts: new Date(ms) });
+  if (st !== Status.Success || eid === undefined) throw new Error("eid");
+  return eid;
+}
+
+// bodyAt returns the bytes blockMap stores for eid index i.
+function bodyAt(db: PileDB, i: number): Uint8Array | undefined {
+  const coords = db.blockMap.get(i);
+  if (coords === undefined) return undefined;
+  return db.blocks[coords[0]]?.get(coords[1]);
+}
+
+Deno.test("PileDB starts with empty heads, dicts, and body blocks", () => {
+  const db = new PileDB();
+  assertEquals(db.crds.width, clkBytes);
+  assertEquals(db.upds.width, clkBytes);
+  assertEquals(db.pids.width, 4);
+  assertEquals(db.typs.width, 4);
+  assertEquals(db.ctrs.width, 4);
+  assertEquals(db.crds.bytes().byteLength, 0);
+  assertEquals(db.upds.bytes().byteLength, 0);
+  assertEquals(db.eids.num, 0);
+  assertEquals(db.blocks.length, 0);
+  assertEquals(db.blockMap.get(0), undefined);
+});
+
+Deno.test("PileDB apply stores a head, then updates it in place", async () => {
+  const db = new PileDB();
+  const eid = eidAt(1, 1_000);
+  const body = new Uint8Array([1, 2, 3]);
+  const next = new Uint8Array([9]);
+  const op: IOp = {
+    eid,
+    off: 5,
+    ctr: 1,
+    type: "note",
+    tags: ["a", "", "b", "a"],
+    body,
+  };
+  const applied = await db.apply([op]);
+  assertEquals(applied.stats, [Status.Success]);
+  assertEquals(applied.eids.length, 1);
+  assertEquals([...applied.types], ["note"]);
+  assertEquals(db.eids.idx(eid), 0);
+  assertEquals(db.crds.getNum(0), 1_000);
+  assertEquals(db.upds.getNum(0), 1_005);
+  assertEquals(db.pids.getNum(0), noneIdx);
+  assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
+  assertEquals(db.ctrs.getNum(0), 1);
+  assertEquals(db.tags.getTags(0)?.map((c) => db.tagDict.get(c)), ["a", "b"]);
+  assertEquals(db.blockMap.get(0), [0, 0]);
+  assertEquals(bodyAt(db, 0), body);
+
+  // The stored body is a copy.
+  body[0] = 7;
+  assertEquals(bodyAt(db, 0)?.[0], 1);
+
+  const again = await db.apply([{
+    eid,
+    off: 5,
+    ctr: 1,
+    type: "note",
+    body: next,
+  }]);
+  assertEquals(again.stats, [Status.NoChange]);
+  assertEquals(again.eids, []);
+  assertEquals(db.ctrs.getNum(0), 1);
+  assertEquals(bodyAt(db, 0)?.[0], 1);
+
+  // The same time with a greater counter wins.
+  const tied = await db.apply([{
+    eid,
+    off: 5,
+    ctr: 2,
+    type: "note",
+    body: next,
+  }]);
+  assertEquals(tied.stats, [Status.Success]);
+  assertEquals(db.upds.getNum(0), 1_005);
+  assertEquals(db.ctrs.getNum(0), 2);
+  assertEquals(bodyAt(db, 0), next);
+
+  const updated = await db.apply([{
+    eid,
+    off: 6,
+    ctr: 3,
+    type: "task",
+    body: next,
+  }]);
+  assertEquals(updated.stats, [Status.Success]);
+  assertEquals([...updated.types].sort(), ["note", "task"]);
+  assertEquals(db.upds.getNum(0), 1_006);
+  assertEquals(db.ctrs.getNum(0), 3);
+  assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "task");
+  assertEquals(db.tags.getTags(0), undefined);
+  assertEquals(db.blocks.length, 1);
+  assertEquals(db.blocks[0]?.num, 1);
+  assertEquals(bodyAt(db, 0), next);
+});
+
+Deno.test("PileDB apply keeps a tombstone and drops a stale mutate", async () => {
+  const db = new PileDB();
+  const eid = eidAt(2, 2_000);
+  const body = new Uint8Array([4]);
+  await db.apply([{ eid, off: 0, ctr: 1, type: "note", body }]);
+  const deleted = await db.apply([{ eid, off: 10, ctr: 2 }]);
+  assertEquals(deleted.stats, [Status.Success]);
+  assertEquals([...deleted.types], ["note"]);
+  assertEquals(db.typs.getNum(0), noneIdx);
+  assertEquals(db.pids.getNum(0), noneIdx);
+  assertEquals(db.crds.getNum(0), 2_000);
+  assertEquals(db.upds.getNum(0), 2_010);
+  assertEquals(db.ctrs.getNum(0), 2);
+  assertEquals(bodyAt(db, 0), undefined);
+  assertEquals(db.blocks[0]?.len(0), 0);
+  assertEquals(db.blocks[0]?.num, 1);
+
+  const stale = await db.apply([{
+    eid,
+    off: 10,
+    ctr: 2,
+    type: "note",
+    body,
+  }]);
+  assertEquals(stale.stats, [Status.NoChange]);
+  assertEquals(db.typs.getNum(0), noneIdx);
+
+  // A greater counter at that time revives the ent.
+  const tied = await db.apply([{
+    eid,
+    off: 10,
+    ctr: 3,
+    type: "note",
+    body,
+  }]);
+  assertEquals(tied.stats, [Status.Success]);
+  assertEquals(db.upds.getNum(0), 2_010);
+  assertEquals(db.ctrs.getNum(0), 3);
+  assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
+  assertEquals(bodyAt(db, 0), body);
+
+  const back = new Uint8Array([5]);
+  const revived = await db.apply([{
+    eid,
+    off: 11,
+    ctr: 4,
+    type: "note",
+    body: back,
+  }]);
+  assertEquals(revived.stats, [Status.Success]);
+  assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
+  assertEquals(bodyAt(db, 0), back);
+
+  // A live body of length 0 keeps the type and stores no bytes.
+  const cleared = await db.apply([{
+    eid,
+    off: 12,
+    ctr: 5,
+    type: "note",
+    body: new Uint8Array(0),
+  }]);
+  assertEquals(cleared.stats, [Status.Success]);
+  assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
+  assertEquals(bodyAt(db, 0), undefined);
+  assertEquals(db.blocks[0]?.len(0), 0);
+  assertEquals(db.blocks[0]?.num, 1);
+});
+
+Deno.test("PileDB apply interns a new pid and spills a full block", async () => {
+  const db = new PileDB();
+  const child = eidAt(3, 3_000);
+  const parent = eidAt(4, 4_000);
+  const body = new Uint8Array([8]);
+  const first = await db.apply([{
+    eid: child,
+    off: 0,
+    ctr: 1,
+    type: "note",
+    pid: parent,
+    body,
+  }]);
+  assertEquals(first.stats, [Status.Success]);
+  assertEquals(db.eids.idx(child), 0);
+  assertEquals(db.eids.idx(parent), 1);
+  assertEquals(db.pids.getNum(0), 1);
+  assertEquals(db.blockMap.get(1), undefined);
+  assertEquals(db.typs.getNum(1), undefined);
+  assertEquals(db.crds.getNum(1), undefined);
+  assertEquals(db.ctrs.getNum(1), undefined);
+  assertEquals(db.tags.getTags(1), undefined);
+  assertEquals(db.blocks[0]?.num, 1);
+  assertEquals(db.crds.num, 1);
+
+  const parentBody = new Uint8Array([9]);
+  const second = await db.apply([{
+    eid: parent,
+    off: 0,
+    ctr: 1,
+    type: "note",
+    body: parentBody,
+  }]);
+  assertEquals(second.stats, [Status.Success]);
+  assertEquals(db.crds.num, 2);
+  assertEquals(db.blockMap.get(1), [0, 1]);
+  assertEquals(bodyAt(db, 1), parentBody);
+
+  const big = new Uint8Array(blockSoftMaxLen);
+  const wide = eidAt(5, 5_000);
+  const last = eidAt(6, 6_000);
+  const spilled = await db.apply([
+    { eid: wide, off: 0, ctr: 1, type: "note", body: big },
+    { eid: last, off: 0, ctr: 1, type: "note", body },
+  ]);
+  assertEquals(spilled.stats, [Status.Success, Status.Success]);
+  assertEquals(db.blocks.length, 2);
+  assertEquals(db.blockMap.get(db.eids.idx(wide) ?? -1), [0, 2]);
+  assertEquals(db.blockMap.get(db.eids.idx(last) ?? -1), [1, 0]);
+});
+
+Deno.test("PileDB apply rejects a bad time and a counter past u32", async () => {
+  const db = new PileDB();
+  const eid = eidAt(7, 7_000);
+  const body = new Uint8Array([1]);
+  const bad = await db.apply([
+    { eid, off: -1, ctr: 1, type: "note", body },
+    { eid, off: 1.5, ctr: 1, type: "note", body },
+    { eid, off: 0, ctr: 0x100000000, type: "note", body },
+  ]);
+  assertEquals(bad.stats, [
+    Status.InvalidParam,
+    Status.InvalidParam,
+    Status.InvalidParam,
+  ]);
+  assertEquals(bad.eids, []);
+  assertEquals(db.eids.num, 0);
+  assertEquals(db.blocks.length, 0);
+});

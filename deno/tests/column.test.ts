@@ -167,36 +167,35 @@ Deno.test("columnCodec rejects a broken packing", () => {
   assertEquals(w, undefined);
 });
 
-Deno.test("Column grow writes blank and setNum overwrites one slot", () => {
+Deno.test("Column setNum extends through i and leaves the gap blank", () => {
   const col = new Column(4, 0xffffffff);
-  assertEquals(col.grow(2), Status.Success);
+  assertEquals(must(col.setNum(1, 7)), 1);
   assertEquals(col.num, 2);
   assertEquals(col.getNum(0), 0xffffffff);
-  assertEquals(col.getNum(1), 0xffffffff);
-  assertEquals(col.get(1), new Uint8Array([0xff, 0xff, 0xff, 0xff]));
-  assertEquals(must(col.setNum(1, 7)), 1);
+  assertEquals(col.get(0), new Uint8Array([0xff, 0xff, 0xff, 0xff]));
   assertEquals(col.getNum(1), 7);
-  assertEquals(col.getNum(0), 0xffffffff);
-  assertEquals(col.grow(2), Status.Success);
-  assertEquals(col.grow(-1), Status.InvalidParam);
-  assertEquals(col.setNum(4, 1), [undefined, Status.OutOfBounds]);
+  assertEquals(col.setNum(-1, 1), [undefined, Status.OutOfBounds]);
+  assertEquals(col.setNum(0.5, 1), [undefined, Status.OutOfBounds]);
   assertEquals(col.setNum(0, -1), [undefined, Status.InvalidParam]);
   assertEquals(col.setNum(0, 0.5), [undefined, Status.InvalidParam]);
-  assertEquals(new Column(2, 1).grow(1), Status.InvalidParam);
+  assertEquals(col.getNum(0), 0xffffffff);
+  assertEquals(new Column(2).setNum(0, 1), [undefined, Status.InvalidParam]);
 
   const times = new Column(8);
-  assertEquals(times.grow(1), Status.Success);
-  assertEquals(times.getNum(0), 0);
   assertEquals(must(times.setNum(0, 1_700_000_000_000)), 0);
   assertEquals(times.getNum(0), 1_700_000_000_000);
   assertEquals(must(times.setNum(0, Number.MAX_SAFE_INTEGER)), 0);
   assertEquals(times.getNum(0), Number.MAX_SAFE_INTEGER);
+  assertEquals(must(times.setNum(2, 5)), 2);
+  assertEquals(times.num, 3);
+  assertEquals(times.getNum(1), 0);
   assertEquals(times.setNum(0, -1), [undefined, Status.InvalidParam]);
-  assertEquals(times.setNum(0, Number.MAX_SAFE_INTEGER + 1), [
+  assertEquals(times.setNum(4, Number.MAX_SAFE_INTEGER + 1), [
     undefined,
     Status.InvalidParam,
   ]);
-  assertEquals(times.getNum(1), undefined);
+  assertEquals(times.num, 3);
+  assertEquals(times.getNum(3), undefined);
 
   const bytes = new Column(2);
   assertEquals(must(bytes.add(new Uint8Array([1, 2]))), 0);

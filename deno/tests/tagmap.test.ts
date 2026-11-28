@@ -118,7 +118,6 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(entsOf(map, 7), [2]);
   assertEquals(codesOf(map, 4), [4, 5]);
 
-  assertEquals(map.setTags(9, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(map.setTags(-1, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(map.setTags(0.5, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(codesOf(map, 4), [4, 5]);
@@ -148,18 +147,20 @@ Deno.test("TagMap internTags drops blanks and maps names to codes", () => {
   assertEquals(full.idx("b"), undefined);
 });
 
-Deno.test("TagMap grow covers a hole that has no tags", () => {
+Deno.test("TagMap setTags extends through a gap that has no tags", () => {
   const map = new TagMap();
-  assertEquals(map.grow(2), Status.Success);
-  assertEquals(map.num, 2);
+  assertEquals(must(map.setTags(2, [3])), 2);
+  assertEquals(map.num, 3);
+  assertEquals(map.count(0), 0);
   assertEquals(map.count(1), 0);
-  assertEquals(map.getTags(1), undefined);
-  assertEquals(must(map.setTags(1, [3])), 1);
-  assertEquals(codesOf(map, 1), [3]);
-  assertEquals(map.grow(2), Status.Success);
-  assertEquals(map.grow(-1), Status.InvalidParam);
-  assertEquals(map.grow(map.maxEnts + 1), Status.VarLimitExceeded);
-  assertEquals(map.num, 2);
+  assertEquals(map.getTags(0), undefined);
+  assertEquals(codesOf(map, 2), [3]);
+  assertEquals(map.setTags(-1, [1]), [undefined, Status.OutOfBounds]);
+  assertEquals(map.setTags(map.maxEnts, [1]), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
+  assertEquals(map.num, 3);
 });
 
 Deno.test("TagMap open decodes varints and indexes a shared tag once per ent", () => {

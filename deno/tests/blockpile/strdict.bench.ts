@@ -39,10 +39,14 @@ function pack(src: StrDict): { lengths: number[]; raw: Uint8Array } {
   const lengths: number[] = [];
   const parts: Uint8Array[] = [];
   let sum = 0;
-  for (const entry of src.block) {
-    lengths.push(entry.byteLength);
+  for (let i = 0; i < src.block.num; i++) {
+    const n = src.block.len(i);
+    if (n === undefined) throw new Error("pack");
+    lengths.push(n);
+    const entry = src.block.get(i);
+    if (entry === undefined) continue;
     parts.push(entry);
-    sum += entry.byteLength;
+    sum += n;
   }
   const raw = new Uint8Array(sum);
   let off = 0;

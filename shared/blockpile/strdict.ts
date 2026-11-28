@@ -67,7 +67,11 @@ export class StrDict implements Iterable<string> {
   }
 
   // get returns the string at index i, or undefined when i is unset.
-  get(i: number): string | undefined {
+  get(i: number | undefined): string | undefined {
+    if (i === undefined) return undefined;
+    const n = this.#block.len(i);
+    if (n === undefined) return undefined;
+    if (n === 0) return "";
     const entry = this.#block.get(i);
     if (entry === undefined) return undefined;
     return decodeFast(entry);
@@ -92,6 +96,9 @@ export class StrDict implements Iterable<string> {
 
   // [Symbol.iterator] yields each string in index order.
   *[Symbol.iterator](): IterableIterator<string> {
-    for (const entry of this.#block) yield decodeFast(entry);
+    for (let i = 0; i < this.#block.num; i++) {
+      const entry = this.#block.get(i);
+      yield entry === undefined ? "" : decodeFast(entry);
+    }
   }
 }

@@ -27,14 +27,20 @@ const codec = blockCodec(blockSoftMaxLen, strDictMaxNum);
 function reload(bytes: Uint8Array): StrDict {
   const block = must(new Decoder(bytes).readStruct(codec));
   const lengths: number[] = [];
+  const parts: Uint8Array[] = [];
   let sum = 0;
-  for (const entry of block) {
-    lengths.push(entry.byteLength);
-    sum += entry.byteLength;
+  for (let i = 0; i < block.num; i++) {
+    const n = block.len(i);
+    if (n === undefined) throw new Error("reload");
+    lengths.push(n);
+    const entry = block.get(i);
+    if (entry === undefined) continue;
+    parts.push(entry);
+    sum += n;
   }
   const raw = new Uint8Array(sum);
   let off = 0;
-  for (const entry of block) {
+  for (const entry of parts) {
     raw.set(entry, off);
     off += entry.byteLength;
   }

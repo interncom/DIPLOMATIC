@@ -16,7 +16,7 @@ import {
 // Column holds one slot per eid index.
 // Slot i belongs to eid index i. Slots may repeat.
 // width is the byte length of one slot.
-// blank is the number grow writes into a new slot. Zero leaves the bytes unset.
+// blank is the number a gap slot holds when setNum extends the column. Zero leaves the bytes unset.
 // The saved form is the packed slots.
 export class Column {
   // buf holds the packed slots. Spare bytes past num are unused.
@@ -75,9 +75,8 @@ export class Column {
     return ok(i);
   }
 
-  // grow makes the column hold at least n slots, writing blank into each new one.
-  grow(n: number): Status {
-    if (!Number.isInteger(n) || n < 0) return Status.InvalidParam;
+  // cover extends the column to n slots, writing blank into each new one.
+  #cover(n: number): Status {
     if (n <= this.#num) return Status.Success;
 
     // Zero blank is already the spare bytes. Any other blank is written per slot.
@@ -101,7 +100,8 @@ export class Column {
   }
 
   // getNum reads the number at i, or undefined when i is unset or width is not 4 or 8.
-  getNum(i: number): number | undefined {
+  getNum(i: number | undefined): number | undefined {
+    if (i === undefined) return undefined;
     if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
     const off = i * this.width;
     if (this.width === 4) return readU32(this.#buf, off);
@@ -109,25 +109,26 @@ export class Column {
     return undefined;
   }
 
-  // setNum writes n at i. Width 4 takes a u32, width 8 a safe integer, and a missing i is OutOfBounds.
+  // setNum writes n at i, extending through i. The gap is blank. A bad i is OutOfBounds.
   setNum(i: number, n: number): ValStat<number> {
-    if (!Number.isInteger(i) || i < 0 || i >= this.#num) {
-      return err(Status.OutOfBounds);
-    }
-    const off = i * this.width;
+    if (!Number.isInteger(i) || i < 0) return err(Status.OutOfBounds);
     if (this.width === 4) {
       if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
         return err(Status.InvalidParam);
       }
-      putU32(this.#buf, off, n);
-      return ok(i);
-    }
-    if (this.width === 8) {
+    } else if (this.width === 8) {
       if (!Number.isSafeInteger(n) || n < 0) return err(Status.InvalidParam);
-      putU64(this.#buf, off, n);
-      return ok(i);
+    } else {
+      return err(Status.InvalidParam);
     }
-    return err(Status.InvalidParam);
+
+    // Extend through i, then write n over that slot.
+    const st = this.#cover(i + 1);
+    if (st !== Status.Success) return err(st);
+    const off = i * this.width;
+    if (this.width === 4) putU32(this.#buf, off, n);
+    else putU64(this.#buf, off, n);
+    return ok(i);
   }
 
   // set writes a copy of v over the slot at i.

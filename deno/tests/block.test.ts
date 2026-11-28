@@ -30,7 +30,8 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   assertEquals(block.num, 3);
   assertEquals(block.full(), false);
   assertEquals(block.get(0), ab);
-  assertEquals(block.get(2)?.byteLength, 0);
+  assertEquals(block.len(2), 0);
+  assertEquals(block.get(2), undefined);
   assertEquals(block.get(3), undefined);
   assertEquals(block.get(-1), undefined);
   assertEquals(block.get(0.5), undefined);
@@ -40,8 +41,9 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   assertEquals(block.get(0), new Uint8Array([0xff, 0x0b]));
 
   assertEquals(must(block.modify(1, new Uint8Array(0))), 1);
-  assertEquals(block.get(1)?.byteLength, 0);
-  assertEquals(block.get(2)?.byteLength, 0);
+  assertEquals(block.len(1), 0);
+  assertEquals(block.get(1), undefined);
+  assertEquals(block.len(2), 0);
   assertEquals(block.modify(3, cd), [undefined, Status.OutOfBounds]);
   assertEquals(block.modify(-1, cd), [undefined, Status.OutOfBounds]);
   assertEquals(block.modify(0.5, cd), [undefined, Status.OutOfBounds]);
@@ -78,11 +80,12 @@ Deno.test("Block open views each entry at the running offset", () => {
   const block = must(Block.open([2, 0, 1], raw, 10));
   assertEquals(block.num, 3);
   assertEquals(block.get(0), new Uint8Array([0x0a, 0x0b]));
-  assertEquals(block.get(1)?.byteLength, 0);
+  assertEquals(block.len(1), 0);
+  assertEquals(block.get(1), undefined);
   assertEquals(block.get(2), new Uint8Array([0x0c]));
   assertEquals([...block], [
     new Uint8Array([0x0a, 0x0b]),
-    new Uint8Array(0),
+    undefined,
     new Uint8Array([0x0c]),
   ]);
   assertEquals(block.full(), false);
@@ -139,7 +142,8 @@ Deno.test("blockCodec is a length directory then the entry bytes", () => {
   assertEquals(out.num, 3);
   assertEquals(out.soft, 10);
   assertEquals(out.get(0), new Uint8Array([0x0a, 0x0b]));
-  assertEquals(out.get(1)?.byteLength, 0);
+  assertEquals(out.len(1), 0);
+  assertEquals(out.get(1), undefined);
   assertEquals(out.get(2), new Uint8Array([0x0c]));
   assertEquals(out.full(), false);
   const view = out.get(0);

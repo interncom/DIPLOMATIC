@@ -28,14 +28,16 @@ export function blockCodec(
       const sn = enc.writeVarInt(block.num, varMaxLen);
       if (sn !== Status.Success) return sn;
       for (let i = 0; i < block.num; i++) {
-        const entry = block.get(i);
-        if (entry === undefined) return Status.InvalidMessage;
-        const st = enc.writeVarInt(entry.byteLength, varMaxLen);
+        const n = block.len(i);
+        if (n === undefined) return Status.InvalidMessage;
+        const st = enc.writeVarInt(n, varMaxLen);
         if (st !== Status.Success) return st;
       }
 
-      // Write each entry's bytes, in order.
+      // Write each entry's bytes, in order. A 0-length entry has none.
       for (let i = 0; i < block.num; i++) {
+        const n = block.len(i);
+        if (n === undefined || n === 0) continue;
         const entry = block.get(i);
         if (entry === undefined) return Status.InvalidMessage;
         enc.writeBytes(entry, { zeroCopy: true });

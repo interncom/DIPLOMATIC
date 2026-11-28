@@ -4,7 +4,7 @@ import { eidCreated } from "../codecs/eid.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, IOp, isMutateOp } from "../types.ts";
 import { err, ok, ValStat } from "../valstat.ts";
-import { putU32, readUvar, uvar } from "./bytes.ts";
+import { putU32, readUvar, uvar, word4, words4 } from "./bytes.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
@@ -40,13 +40,18 @@ function dateMay(spec: DateSpec): ValStat<boolean> {
   return ok(true);
 }
 
-// msIn reports whether ms satisfies an exact time or a range.
-function msIn(ms: number, spec: DateSpec): boolean {
-  if (spec instanceof Date) return ms === spec.getTime();
-  const start = spec.range.start.getTime();
-  const end = spec.range.end.getTime();
-  const ge = spec.range.excludeStart ? ms > start : ms >= start;
-  const le = spec.range.excludeEnd ? ms < end : ms <= end;
+// msHit reports whether ms satisfies exact, or else the range bounds.
+function msHit(
+  ms: number,
+  exact: number | undefined,
+  start: number,
+  end: number,
+  exStart: boolean,
+  exEnd: boolean,
+): boolean {
+  if (exact !== undefined) return ms === exact;
+  const ge = exStart ? ms > start : ms >= start;
+  const le = exEnd ? ms < end : ms <= end;
   return ge && le;
 }
 
@@ -299,12 +304,43 @@ export class PileDB {
 
   // timeIdx returns ents of type tidx whose updated time satisfies spec.
   #timeIdx(tidx: number, spec: DateSpec): ValStat<number[]> {
-    const hits = this.typs.scan(idx4(tidx));
+    // Hoist the time test. The walk below uses it for every type hit.
+    let exact: number | undefined;
+    let start = 0;
+    let end = 0;
+    let exStart = false;
+    let exEnd = false;
+    if (spec instanceof Date) exact = spec.getTime();
+    else {
+      start = spec.range.start.getTime();
+      end = spec.range.end.getTime();
+      exStart = spec.range.excludeStart === true;
+      exEnd = spec.range.excludeEnd === true;
+    }
+
+    const n = this.typs.num;
+    const typW = words4(this.typs.bytes(), n);
+    const updN = this.upds.num;
+    const updW = words4(this.upds.bytes(), updN * 2);
+    const needle = word4(idx4(tidx));
     const idxs: number[] = [];
-    for (const e of hits) {
+
+    // Walk type and updated time together. Keep an index when both match.
+    if (typW !== undefined && updW !== undefined) {
+      for (let i = 0; i < n; i++) {
+        if (typW[i] !== needle) continue;
+        if (i >= updN) return err(Status.DatabaseError);
+        const ms = updW[i * 2 + 1] * 4294967296 + updW[i * 2];
+        if (msHit(ms, exact, start, end, exStart, exEnd)) idxs.push(i);
+      }
+      return ok(idxs);
+    }
+
+    // Unaligned columns. Same test, one slot at a time.
+    for (const e of this.typs.scan(idx4(tidx))) {
       const ms = this.upds.getNum(e);
       if (ms === undefined) return err(Status.DatabaseError);
-      if (msIn(ms, spec)) idxs.push(e);
+      if (msHit(ms, exact, start, end, exStart, exEnd)) idxs.push(e);
     }
     return ok(idxs);
   }

@@ -1,4 +1,4 @@
-// Benchmarks one PileDB apply of a new ent, and one apply that updates it.
+// Benchmarks one PileDB apply, getEnt, and getRow.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
@@ -71,4 +71,69 @@ Deno.bench("PileDB.apply update", async () => {
   const st = res.stats[0];
   if (st !== Status.Success) throw new Error("apply");
   keep(off);
+});
+
+const read = new PileDB();
+const parent = eidAt(10);
+const child = eidAt(11);
+const tombEid = eidAt(12);
+const miss = eidAt(13);
+const bare = eidAt(14);
+const link = eidAt(15);
+const seededRead = await read.apply([
+  { eid: parent, off: 0, ctr: 1, type: "note", body },
+  {
+    eid: child,
+    off: 4,
+    ctr: 2,
+    type: "note",
+    pid: parent,
+    tags: ["a", "b"],
+    body,
+  },
+  { eid: tombEid, off: 0, ctr: 1, type: "note", body },
+  { eid: link, off: 0, ctr: 1, type: "note", pid: bare, body },
+]);
+if (seededRead.stats.some((s) => s !== Status.Success)) {
+  throw new Error("seed");
+}
+const killed = await read.apply([{ eid: tombEid, off: 3, ctr: 2 }]);
+if (killed.stats[0] !== Status.Success) throw new Error("tomb");
+
+Deno.bench("PileDB.getEnt hit", async () => {
+  const [ent, st] = await read.getEnt(child);
+  if (st !== Status.Success || ent === undefined) throw new Error("getEnt");
+  keep(ent.body[0] + ent.ctr + ent.type.length + (ent.tags?.length ?? 0));
+});
+
+Deno.bench("PileDB.getEnt plain", async () => {
+  const [ent, st] = await read.getEnt(parent);
+  if (st !== Status.Success || ent === undefined) throw new Error("getEnt");
+  keep(ent.body[0] + ent.ctr);
+});
+
+Deno.bench("PileDB.getEnt miss", async () => {
+  const [ent, st] = await read.getEnt(miss);
+  if (st !== Status.Success || ent !== undefined) throw new Error("miss");
+  keep(st);
+});
+
+Deno.bench("PileDB.getEnt tomb", async () => {
+  const [ent, st] = await read.getEnt(tombEid);
+  if (st !== Status.Success || ent !== undefined) throw new Error("tomb ent");
+  keep(st);
+});
+
+Deno.bench("PileDB.getRow tomb", async () => {
+  const [row, st] = await read.getRow(tombEid);
+  if (st !== Status.Success || row === undefined || "type" in row) {
+    throw new Error("tomb");
+  }
+  keep(row.ctr);
+});
+
+Deno.bench("PileDB.getRow bare", async () => {
+  const [row, st] = await read.getRow(bare);
+  if (st !== Status.Success || row !== undefined) throw new Error("bare");
+  keep(st);
 });

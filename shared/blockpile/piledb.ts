@@ -1,8 +1,10 @@
 // PileDB stores ent heads, the dicts those columns index, and the body blocks.
 
+import { decodeVarInt } from "../codec.ts";
 import { eidCreated } from "../codecs/eid.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, IOp, isMutateOp } from "../types.ts";
+import { err, ok, ValStat } from "../valstat.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
@@ -12,8 +14,10 @@ import { StrDict } from "./strdict.ts";
 import { TagMap } from "./tagmap.ts";
 
 // u32Max is the largest value a four-byte column holds.
-// u32Max in pids or typs means that field is absent.
 const u32Max = 0xffffffff;
+
+// noneIdx means a pid or typ slot is absent.
+export const noneIdx = u32Max;
 
 function intInvalid(x: number, min?: number, max?: number): boolean {
   if (!Number.isSafeInteger(x)) return true;
@@ -22,12 +26,49 @@ function intInvalid(x: number, min?: number, max?: number): boolean {
   return false;
 }
 
+// wholeEid means bytes are one eid and nothing follows it.
+function wholeEid(bytes: Uint8Array): bytes is EntityID {
+  const [lenAt, lenSt] = decodeVarInt(bytes, 0);
+  if (lenSt !== Status.Success) return false;
+  const len = typeof lenAt.value === "bigint"
+    ? Number(lenAt.value)
+    : lenAt.value;
+  if (!Number.isSafeInteger(len) || len < 0) return false;
+  const timeAt = lenAt.bytesRead + len;
+  if (!Number.isSafeInteger(timeAt) || timeAt > bytes.length) return false;
+  const [msAt, msSt] = decodeVarInt(bytes, timeAt);
+  if (msSt !== Status.Success) return false;
+  return timeAt + msAt.bytesRead === bytes.length;
+}
+
 // ApplyResult is one status per op, the types that changed, and the eids that applied.
 export type ApplyResult = {
   stats: Status[];
   types: Set<string>;
   eids: EntityID[];
 };
+
+// Ent is a live ent matching IEntity<Uint8Array>. The pile stores no rlm.
+export type Ent = {
+  eid: EntityID;
+  pid?: EntityID;
+  tags?: string[];
+  type: string;
+  createdAt: Date;
+  updatedAt: Date;
+  ctr: number;
+  body: Uint8Array;
+};
+
+// Tombstone is a deleted eid's frontier: eid, updatedAt, and ctr.
+export type Tombstone = {
+  eid: EntityID;
+  updatedAt: Date;
+  ctr: number;
+};
+
+// EntRow is a live ent or a tombstone.
+export type EntRow = Ent | Tombstone;
 
 // PileDB keeps one slot per eid index.
 // Slot i of each column belongs to eids index i.
@@ -57,9 +98,9 @@ export class PileDB {
   // upds holds each ent's updated time, eight bytes, milliseconds. A new slot is 0.
   readonly upds = new Column(clkBytes);
   // pids holds each ent's parent (if any), as an index into eids. A new slot is absent.
-  readonly pids = new Column(4, u32Max);
+  readonly pids = new Column(4, noneIdx);
   // typs holds each ent's type, as an index into typDict. A new slot is absent.
-  readonly typs = new Column(4, u32Max);
+  readonly typs = new Column(4, noneIdx);
   // ctrs holds each ent's message counter, four bytes. A new slot is 0.
   readonly ctrs = new Column(4);
   // tags holds each ent's tag codes. A code is an index into tagDict.
@@ -74,6 +115,96 @@ export class PileDB {
     const eids: EntityID[] = [];
     for (const op of ops) stats.push(this.#applyOne(op, types, eids));
     return { stats, types, eids };
+  }
+
+  // getEnt returns the live ent, or undefined when eid is missing or deleted.
+  async getEnt(eid: EntityID): Promise<ValStat<Ent | undefined>> {
+    const [row, st] = this.#row(eid);
+    if (st !== Status.Success) return err(st);
+    if (row === undefined || !("type" in row)) return ok(undefined);
+    return ok(row);
+  }
+
+  // getRow returns the ent or tombstone, or undefined when eid has no head.
+  async getRow(eid: EntityID): Promise<ValStat<EntRow | undefined>> {
+    return this.#row(eid);
+  }
+
+  // row reads the ent or tombstone stored for eid.
+  #row(eid: EntityID): ValStat<EntRow | undefined> {
+    // Resolve the eid. An unknown eid has no row.
+    const eidx = this.eids.idx(eid);
+    if (eidx === undefined) return ok(undefined);
+
+    // A body slot means a head was stored. A bare pid has none.
+    const coords = this.blockMap.get(eidx);
+    if (coords === undefined) return ok(undefined);
+    const [blockIdx, entryIdx] = coords;
+    const block = this.blocks[blockIdx];
+    if (block === undefined) return err(Status.DatabaseError);
+    const blen = block.len(entryIdx);
+    if (blen === undefined) return err(Status.DatabaseError);
+
+    // Read the head. Updated at is written last, so a placed body has it.
+    const updated = this.upds.getNum(eidx);
+    const ctr = this.ctrs.getNum(eidx);
+    const typIdx = this.typs.getNum(eidx);
+    if (updated === undefined || ctr === undefined || typIdx === undefined) {
+      return err(Status.DatabaseError);
+    }
+
+    // A delete keeps the slot and clears the type.
+    if (typIdx === noneIdx) {
+      if (blen !== 0) return err(Status.DatabaseError);
+      return ok({ eid, updatedAt: new Date(updated), ctr });
+    }
+
+    // Read the type and created time.
+    const type = this.typDict.get(typIdx);
+    const created = this.crds.getNum(eidx);
+    if (type === undefined || created === undefined) {
+      return err(Status.DatabaseError);
+    }
+
+    // Read the parent eid. noneIdx means the parent is absent.
+    const pidx = this.pids.getNum(eidx);
+    if (pidx === undefined) return err(Status.DatabaseError);
+    let pid: EntityID | undefined;
+    if (pidx !== noneIdx) {
+      const raw = this.eids.get(pidx);
+      if (raw === undefined || !wholeEid(raw)) {
+        return err(Status.DatabaseError);
+      }
+      pid = raw;
+    }
+
+    // Read tag names. No codes means no tags.
+    const codes = this.tags.getTags(eidx);
+    let tags: string[] | undefined;
+    if (codes !== undefined && codes.length > 0) {
+      const names: string[] = [];
+      for (const code of codes) {
+        const name = this.tagDict.get(code);
+        if (name === undefined) return err(Status.DatabaseError);
+        names.push(name);
+      }
+      tags = names;
+    }
+
+    // A stored body aliases the block. An empty body is a new 0-length array.
+    const stored = block.get(entryIdx);
+    if (stored === undefined && blen !== 0) return err(Status.DatabaseError);
+    const body = stored ?? new Uint8Array(0);
+    return ok({
+      eid,
+      ...(pid !== undefined ? { pid } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+      type,
+      createdAt: new Date(created),
+      updatedAt: new Date(updated),
+      ctr,
+      body,
+    });
   }
 
   // applyOne stores op and records a changed type and the eid when it applies.
@@ -139,7 +270,7 @@ export class PileDB {
       // Clear the live body, type, and tags. The type slot stays absent.
       const bst = this.#storeBody(eidx, undefined);
       if (bst !== Status.Success) return bst;
-      const [, typSt] = this.typs.setNum(eidx, u32Max);
+      const [, typSt] = this.typs.setNum(eidx, noneIdx);
       if (typSt !== Status.Success) return typSt;
       const [, tagSt] = this.tags.setTags(eidx, []);
       if (tagSt !== Status.Success) return tagSt;
@@ -152,7 +283,7 @@ export class PileDB {
       const [, pidSt] = this.pids.setNum(eidx, pidx);
       if (pidSt !== Status.Success) return pidSt;
     } else {
-      const [, pidSt] = this.pids.setNum(eidx, u32Max);
+      const [, pidSt] = this.pids.setNum(eidx, noneIdx);
       if (pidSt !== Status.Success) return pidSt;
     }
 
@@ -191,7 +322,7 @@ export class PileDB {
     const coords = this.blockMap.get(eidx);
     if (coords !== undefined) {
       const block = this.blocks[coords[0]];
-      if (block === undefined) return Status.InternalError;
+      if (block === undefined) return Status.DatabaseError;
       const [, modSt] = block.modify(coords[1], stored);
       if (modSt !== Status.Success) return modSt;
       return Status.Success;

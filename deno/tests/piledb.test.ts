@@ -1,14 +1,15 @@
 // PileDB apply stores heads in columns and bodies in blocks.
 
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import {
+  assertEquals,
+  assertStrictEquals,
+} from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
-import { PileDB } from "../../shared/blockpile/piledb.ts";
+import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
 import { clkBytes, Status } from "../../shared/consts.ts";
 import { EntityID, IOp } from "../../shared/types.ts";
-
-// noneIdx is the pids or typs slot that means the field is absent.
-const noneIdx = 0xffffffff;
 
 // eidAt builds an eid whose id ends with n and whose created time is ms.
 function eidAt(n: number, ms: number): EntityID {
@@ -251,4 +252,99 @@ Deno.test("PileDB apply rejects a bad time and a counter past u32", async () => 
   assertEquals(bad.eids, []);
   assertEquals(db.eids.num, 0);
   assertEquals(db.blocks.length, 0);
+});
+
+Deno.test("PileDB getEnt returns a live ent and getRow keeps a tombstone", async () => {
+  const db = new PileDB();
+  const missing = eidAt(8, 8_000);
+  const [none, noneSt] = await db.getEnt(missing);
+  const [noneRow, noneRowSt] = await db.getRow(missing);
+  assertEquals(noneSt, Status.Success);
+  assertEquals(none, undefined);
+  assertEquals(noneRowSt, Status.Success);
+  assertEquals(noneRow, undefined);
+
+  const child = eidAt(3, 3_000);
+  const parent = eidAt(4, 4_000);
+  const extra = eidAt(5, 5_000);
+  const body = new Uint8Array([8, 9]);
+  const stored = await db.apply([
+    {
+      eid: child,
+      off: 1,
+      ctr: 1,
+      type: "note",
+      pid: parent,
+      tags: ["a", "", "b", "a"],
+      body,
+    },
+    { eid: extra, off: 0, ctr: 1, type: "task", body },
+  ]);
+  assertEquals(stored.stats, [Status.Success, Status.Success]);
+
+  // The parent was only interned, then a later row covered its columns.
+  const [bare, bareSt] = await db.getRow(parent);
+  const [bareEnt, bareEntSt] = await db.getEnt(parent);
+  assertEquals(bareSt, Status.Success);
+  assertEquals(bare, undefined);
+  assertEquals(bareEntSt, Status.Success);
+  assertEquals(bareEnt, undefined);
+
+  const [ent, entSt] = await db.getEnt(child);
+  const [row, rowSt] = await db.getRow(child);
+  assertEquals(entSt, Status.Success);
+  assertEquals(rowSt, Status.Success);
+  if (ent === undefined || row === undefined || !("type" in row)) {
+    throw new Error("ent");
+  }
+  assertEquals(ent, row);
+  assertEquals(bytesEqual(ent.eid, child), true);
+  assertEquals(bytesEqual(ent.pid ?? new Uint8Array(), parent), true);
+  assertStrictEquals(ent.pid?.buffer, db.eids.bytes().buffer);
+  assertEquals(ent.tags, ["a", "b"]);
+  assertEquals(ent.type, "note");
+  assertEquals(ent.createdAt, new Date(3_000));
+  assertEquals(ent.updatedAt, new Date(3_001));
+  assertEquals(ent.ctr, 1);
+  assertStrictEquals(ent.body, bodyAt(db, 0));
+  assertEquals(ent.body, body);
+
+  const cleared = await db.apply([{
+    eid: child,
+    off: 2,
+    ctr: 2,
+    type: "note",
+    body: new Uint8Array(0),
+  }]);
+  assertEquals(cleared.stats, [Status.Success]);
+  const [empty, emptySt] = await db.getEnt(child);
+  assertEquals(emptySt, Status.Success);
+  if (empty === undefined) throw new Error("empty");
+  assertEquals(empty.type, "note");
+  assertEquals(empty.tags, undefined);
+  assertEquals(empty.pid, undefined);
+  assertEquals(empty.body.byteLength, 0);
+  assertEquals(empty.updatedAt, new Date(3_002));
+  assertEquals(empty.ctr, 2);
+
+  const deleted = await db.apply([{ eid: child, off: 3, ctr: 3 }]);
+  assertEquals(deleted.stats, [Status.Success]);
+  const [gone, goneSt] = await db.getEnt(child);
+  const [tomb, tombSt] = await db.getRow(child);
+  assertEquals(goneSt, Status.Success);
+  assertEquals(gone, undefined);
+  assertEquals(tombSt, Status.Success);
+  assertEquals(tomb, {
+    eid: child,
+    updatedAt: new Date(3_003),
+    ctr: 3,
+  });
+
+  db.blocks.pop();
+  const [bad, badSt] = await db.getEnt(extra);
+  const [badRow, badRowSt] = await db.getRow(extra);
+  assertEquals(bad, undefined);
+  assertEquals(badSt, Status.DatabaseError);
+  assertEquals(badRow, undefined);
+  assertEquals(badRowSt, Status.DatabaseError);
 });

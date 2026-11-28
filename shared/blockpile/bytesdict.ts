@@ -8,8 +8,27 @@ const u32Max = 0xffffffff;
 
 // byteKeyAt means the map key for len bytes at off.
 // Each byte becomes one character, U+0000 through U+00FF.
-// Sixteen bytes is an eid. One fromCharCode call beats a loop there.
+// Fifteen and sixteen bytes use one fromCharCode call.
 function byteKeyAt(buf: Uint8Array, off: number, len: number): string {
+  if (len === 15) {
+    return String.fromCharCode(
+      buf[off],
+      buf[off + 1],
+      buf[off + 2],
+      buf[off + 3],
+      buf[off + 4],
+      buf[off + 5],
+      buf[off + 6],
+      buf[off + 7],
+      buf[off + 8],
+      buf[off + 9],
+      buf[off + 10],
+      buf[off + 11],
+      buf[off + 12],
+      buf[off + 13],
+      buf[off + 14],
+    );
+  }
   if (len === 16) {
     return String.fromCharCode(
       buf[off],

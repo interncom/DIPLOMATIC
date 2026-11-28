@@ -1,8 +1,10 @@
 // PileDB stores ent heads, the dicts those columns index, and the body blocks.
 
+import { encodeVarIntInBuf } from "../codec.ts";
 import { eidCreated } from "../codecs/eid.ts";
+import { checksumSet } from "../checksum.ts";
 import { clkBytes, Status } from "../consts.ts";
-import { EntityID, IOp, isMutateOp } from "../types.ts";
+import { EntityID, Hash, ICrypto, IOp, isMutateOp } from "../types.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { putU32, readUvar, uvar, word4, words4 } from "./bytes.ts";
 import { Block } from "./block.ts";
@@ -230,6 +232,80 @@ export class PileDB {
     const [idxs, st] = this.idxs({ type });
     if (st !== Status.Success) return err(st);
     return ok(idxs?.length ?? 0);
+  }
+
+  // checksum returns the frontier digest of every head, live or tombstone.
+  async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
+    // One buffer holds every encoded rev. starts[r] is where rev r begins.
+    const n = this.eids.num;
+    let buf = new Uint8Array(64);
+    let len = 0;
+    const starts = new Uint32Array(n);
+    let rows = 0;
+
+    // A bare pid is interned and has no head, so it is not a row.
+    for (let i = 0; i < n; i++) {
+      if (this.blockMap.get(i) === undefined) continue;
+      const raw = this.eids.get(i);
+      const ms = this.upds.getNum(i);
+      const ctr = this.ctrs.getNum(i);
+
+      // A placed head with a broken eid or column is corrupt.
+      if (
+        raw === undefined || !wholeEid(raw) || ms === undefined ||
+        ctr === undefined
+      ) {
+        return err(Status.DatabaseError);
+      }
+
+      // Grow so this rev fits. Three varints are at most 24 bytes.
+      const need = raw.length + 24;
+      if (len + need > buf.length) {
+        let cap = buf.length;
+        while (cap < len + need) cap *= 2;
+        const next = new Uint8Array(cap);
+        next.set(buf.subarray(0, len));
+        buf = next;
+      }
+
+      // Write length.
+      starts[rows] = len;
+      const [pre, preSt] = encodeVarIntInBuf(buf, len, raw.length);
+      if (preSt !== Status.Success) return err(preSt);
+      if (pre === undefined) return err(Status.DatabaseError);
+      len += pre.length;
+
+      // Write EID bytes.
+      buf.set(raw, len);
+      len += raw.length;
+
+      // Write updated time.
+      const [time, timeSt] = encodeVarIntInBuf(buf, len, ms);
+      if (timeSt !== Status.Success) return err(timeSt);
+      if (time === undefined) return err(Status.DatabaseError);
+      len += time.length;
+
+      // Write counter.
+      const [ctrB, ctrSt] = encodeVarIntInBuf(buf, len, ctr);
+      if (ctrSt !== Status.Success) return err(ctrSt);
+      if (ctrB === undefined) return err(Status.DatabaseError);
+      len += ctrB.length;
+
+      rows++;
+    }
+
+    // Each view is one rev in the finished buffer.
+    const recs: Uint8Array[] = new Array(rows);
+    for (let r = 0; r < rows; r++) {
+      const a = starts[r];
+      if (a === undefined) return err(Status.DatabaseError);
+      const b = r + 1 < rows ? starts[r + 1] : len;
+      if (b === undefined) return err(Status.DatabaseError);
+      recs[r] = buf.subarray(a, b);
+    }
+
+    // Sort those revs, concatenate them, and blake3 the result.
+    return ok(await checksumSet(recs, crypto));
   }
 
   // idxs returns the ent indexes query selects. It does not read bodies.

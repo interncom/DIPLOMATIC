@@ -1,9 +1,10 @@
-// Benchmarks PileDB apply, getEnt, getRow, getEntities, and idxs on 1mm ents.
+// Benchmarks PileDB apply, reads, idxs, and checksum on 1mm ents.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
+import crypto from "../../src/crypto.ts";
 
 let sink = 0;
 
@@ -256,4 +257,12 @@ Deno.bench("PileDB.getEntities miss", async () => {
     throw new Error("miss");
   }
   keep(st);
+});
+
+Deno.bench("PileDB.checksum", heavy, async () => {
+  const [sum, st] = await list.checksum(crypto);
+  if (st !== Status.Success || sum === undefined || sum.length !== 32) {
+    throw new Error("sum");
+  }
+  keep(sum[0] ?? 0);
 });

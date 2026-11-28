@@ -8,8 +8,10 @@ import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
+import { checksumEntRevs } from "../../shared/checksum.ts";
 import { clkBytes, Status } from "../../shared/consts.ts";
 import { EntityID, IOp } from "../../shared/types.ts";
+import crypto from "../src/crypto.ts";
 
 // eidAt builds an eid whose id ends with n and whose created time is ms.
 function eidAt(n: number, ms: number): EntityID {
@@ -494,4 +496,65 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   const [stillN, stillNSt] = await db.countEntities({ type: "note" });
   assertEquals(stillNSt, Status.Success);
   assertEquals(stillN, 3);
+});
+
+Deno.test("PileDB checksum covers live rows and tombstones", async () => {
+  const db = new PileDB();
+  const [empty, emptySt] = await db.checksum(crypto);
+  assertEquals(emptySt, Status.Success);
+  const blank = await crypto.blake3(new Uint8Array(0));
+  if (empty === undefined) throw new Error("empty");
+  assertEquals(bytesEqual(empty, blank), true);
+
+  const note = eidAt(1, 1_000);
+  const task = eidAt(2, 2_000);
+  const bare = eidAt(3, 3_000);
+  const body = new Uint8Array([7]);
+  const stored = await db.apply([
+    { eid: note, off: 10, ctr: 1, type: "note", body },
+    {
+      eid: task,
+      off: 20,
+      ctr: 4,
+      type: "task",
+      pid: bare,
+      tags: ["hot"],
+      body,
+    },
+  ]);
+  assertEquals(stored.stats, [Status.Success, Status.Success]);
+  const bareIdx = db.eids.idx(bare);
+  assertEquals(bareIdx !== undefined, true);
+  assertEquals(db.blockMap.get(bareIdx ?? -1), undefined);
+
+  // Expected revs are reversed, so the digest does not depend on row order.
+  const [live, liveSt] = await db.checksum(crypto);
+  const [expectLive, liveEx] = await checksumEntRevs([
+    { eid: task, updatedAt: new Date(2_020), ctr: 4 },
+    { eid: note, updatedAt: new Date(1_010), ctr: 1 },
+  ], crypto);
+  assertEquals(liveSt, Status.Success);
+  assertEquals(liveEx, Status.Success);
+  if (live === undefined || expectLive === undefined) throw new Error("live");
+  assertEquals(bytesEqual(live, expectLive), true);
+
+  const killed = await db.apply([{ eid: note, off: 30, ctr: 2 }]);
+  assertEquals(killed.stats, [Status.Success]);
+  const [tomb, tombSt] = await db.checksum(crypto);
+  const [expectTomb, tombEx] = await checksumEntRevs([
+    { eid: note, updatedAt: new Date(1_030), ctr: 2 },
+    { eid: task, updatedAt: new Date(2_020), ctr: 4 },
+  ], crypto);
+  assertEquals(tombSt, Status.Success);
+  assertEquals(tombEx, Status.Success);
+  if (tomb === undefined || expectTomb === undefined) throw new Error("tomb");
+  assertEquals(bytesEqual(tomb, expectTomb), true);
+  assertEquals(bytesEqual(tomb, live), false);
+
+  // A missing body does not change the digest. Checksum reads heads only.
+  db.blocks.pop();
+  const [headOnly, headSt] = await db.checksum(crypto);
+  assertEquals(headSt, Status.Success);
+  if (headOnly === undefined) throw new Error("head");
+  assertEquals(bytesEqual(headOnly, tomb), true);
 });

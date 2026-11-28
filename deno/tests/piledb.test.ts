@@ -348,3 +348,132 @@ Deno.test("PileDB getEnt returns a live ent and getRow keeps a tombstone", async
   assertEquals(badRow, undefined);
   assertEquals(badRowSt, Status.DatabaseError);
 });
+
+Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", async () => {
+  const db = new PileDB();
+  const [empty, emptySt] = await db.getEntities({ type: "note" });
+  assertEquals(emptySt, Status.Success);
+  assertEquals(empty, []);
+
+  const parent = eidAt(5, 5_000);
+  const a = eidAt(1, 1_000);
+  const b = eidAt(2, 2_000);
+  const c = eidAt(3, 3_000);
+  const d = eidAt(4, 4_000);
+  const body = new Uint8Array([1]);
+  const stored = await db.apply([
+    { eid: parent, off: 0, ctr: 1, type: "note", body },
+    {
+      eid: a,
+      off: 0,
+      ctr: 1,
+      type: "note",
+      pid: parent,
+      tags: ["hot", "hat"],
+      body,
+    },
+    { eid: b, off: 0, ctr: 1, type: "note", tags: ["hot"], body },
+    { eid: c, off: 0, ctr: 1, type: "task", pid: parent, tags: ["hot"], body },
+    { eid: d, off: 0, ctr: 1, type: "note", tags: ["cup"], body },
+  ]);
+  assertEquals(stored.stats, [
+    Status.Success,
+    Status.Success,
+    Status.Success,
+    Status.Success,
+    Status.Success,
+  ]);
+
+  const ids = (ents: { eid: EntityID }[] | undefined) =>
+    ents?.map((ent) => ent.eid);
+
+  const [notes, noteSt] = await db.getEntities({ type: "note" });
+  assertEquals(noteSt, Status.Success);
+  assertEquals(ids(notes), [parent, a, b, d]);
+  assertEquals(notes?.[1]?.tags, ["hot", "hat"]);
+  assertEquals(bytesEqual(notes?.[1]?.pid ?? new Uint8Array(), parent), true);
+  assertStrictEquals(notes?.[1]?.body, bodyAt(db, db.eids.idx(a) ?? -1));
+
+  const deleted = await db.apply([{ eid: d, off: 1, ctr: 2 }]);
+  assertEquals(deleted.stats, [Status.Success]);
+  const [live, liveSt] = await db.getEntities({ type: "note" });
+  assertEquals(liveSt, Status.Success);
+  assertEquals(ids(live), [parent, a, b]);
+
+  const [kids, kidSt] = await db.getEntities({ type: "note", pid: parent });
+  assertEquals(kidSt, Status.Success);
+  assertEquals(ids(kids), [a]);
+  const [tasks, taskSt] = await db.getEntities({ type: "task", pid: parent });
+  assertEquals(taskSt, Status.Success);
+  assertEquals(ids(tasks), [c]);
+  const [noPid, noPidSt] = await db.getEntities({
+    type: "note",
+    pid: eidAt(9, 9_000),
+  });
+  assertEquals(noPidSt, Status.Success);
+  assertEquals(noPid, []);
+
+  const [hot, hotSt] = await db.getEntities({ type: "note", tag: "hot" });
+  assertEquals(hotSt, Status.Success);
+  assertEquals(ids(hot), [a, b]);
+  const [pref, prefSt] = await db.getEntities({
+    type: "note",
+    tag: { prefix: "h" },
+  });
+  assertEquals(prefSt, Status.Success);
+  assertEquals(ids(pref), [a, b]);
+  const [span, spanSt] = await db.getEntities({
+    type: "note",
+    tag: { range: { start: "hat", end: "hot", excludeEnd: true } },
+  });
+  assertEquals(spanSt, Status.Success);
+  assertEquals(ids(span), [a]);
+  const [badTag, badTagSt] = await db.getEntities({
+    type: "missing",
+    tag: { range: { start: "z", end: "a" } },
+  });
+  assertEquals(badTag, undefined);
+  assertEquals(badTagSt, Status.InvalidParam);
+  const [blank, blankSt] = await db.getEntities({ type: "note", tag: "" });
+  assertEquals(blankSt, Status.Success);
+  assertEquals(blank, []);
+  const [blankPre, blankPreSt] = await db.getEntities({
+    type: "note",
+    tag: { prefix: "" },
+  });
+  assertEquals(blankPreSt, Status.Success);
+  assertEquals(blankPre, []);
+
+  const [at, atSt] = await db.getEntities({
+    type: "note",
+    updatedAt: new Date(2_000),
+  });
+  assertEquals(atSt, Status.Success);
+  assertEquals(ids(at), [b]);
+  const [times, timeSt] = await db.getEntities({
+    type: "note",
+    updatedAt: {
+      range: {
+        start: new Date(1_000),
+        end: new Date(2_000),
+        excludeStart: true,
+      },
+    },
+  });
+  assertEquals(timeSt, Status.Success);
+  assertEquals(ids(times), [b]);
+  const [badTime, badTimeSt] = await db.getEntities({
+    type: "note",
+    updatedAt: { range: { start: new Date(3), end: new Date(1) } },
+  });
+  assertEquals(badTime, undefined);
+  assertEquals(badTimeSt, Status.InvalidParam);
+  const [miss, missSt] = await db.getEntities({ type: "missing" });
+  assertEquals(missSt, Status.Success);
+  assertEquals(miss, []);
+
+  db.blocks.pop();
+  const [broke, brokeSt] = await db.getEntities({ type: "note" });
+  assertEquals(broke, undefined);
+  assertEquals(brokeSt, Status.DatabaseError);
+});

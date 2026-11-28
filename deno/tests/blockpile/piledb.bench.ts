@@ -1,4 +1,4 @@
-// Benchmarks one PileDB apply, getEnt, and getRow.
+// Benchmarks one PileDB apply, getEnt, getRow, and getEntities.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
@@ -135,5 +135,83 @@ Deno.bench("PileDB.getRow tomb", async () => {
 Deno.bench("PileDB.getRow bare", async () => {
   const [row, st] = await read.getRow(bare);
   if (st !== Status.Success || row !== undefined) throw new Error("bare");
+  keep(st);
+});
+
+const listN = 4096;
+const list = new PileDB();
+const listEid: EntityID[] = [];
+for (let i = 0; i < listN; i++) listEid.push(eidAt(1_000 + i));
+const listParent = listEid[0];
+if (listParent === undefined) throw new Error("parent");
+const listOps = [];
+for (let i = 0; i < listN; i++) {
+  const eid = listEid[i];
+  if (eid === undefined) throw new Error("eid");
+  listOps.push({
+    eid,
+    off: i,
+    ctr: 1,
+    type: i % 5 === 0 ? "task" : "note",
+    body,
+    ...(i % 16 === 0 ? { tags: ["hot"] } : {}),
+    ...(i % 32 === 1 ? { pid: listParent } : {}),
+  });
+}
+const listed = await list.apply(listOps);
+if (listed.stats.some((s) => s !== Status.Success)) throw new Error("list");
+const tombAt = 2;
+const tombList = listEid[tombAt];
+if (tombList === undefined) throw new Error("tomb");
+const listKilled = await list.apply([{ eid: tombList, off: listN, ctr: 2 }]);
+if (listKilled.stats[0] !== Status.Success) throw new Error("list tomb");
+let noteN = 0;
+let hotN = 0;
+let kidN = 0;
+for (let i = 0; i < listN; i++) {
+  if (i % 5 === 0 || i === tombAt) continue;
+  noteN++;
+  if (i % 16 === 0) hotN++;
+  if (i % 32 === 1) kidN++;
+}
+const when = new Date(created.getTime() + 7);
+
+Deno.bench("PileDB.getEntities type", async () => {
+  const [ents, st] = await list.getEntities({ type: "note" });
+  if (st !== Status.Success || ents === undefined || ents.length !== noteN) {
+    throw new Error("type");
+  }
+  keep(ents[0]?.body[0] ?? 0);
+});
+
+Deno.bench("PileDB.getEntities tag", async () => {
+  const [ents, st] = await list.getEntities({ type: "note", tag: "hot" });
+  if (st !== Status.Success || ents === undefined || ents.length !== hotN) {
+    throw new Error("tag");
+  }
+  keep(ents.length);
+});
+
+Deno.bench("PileDB.getEntities pid", async () => {
+  const [ents, st] = await list.getEntities({ type: "note", pid: listParent });
+  if (st !== Status.Success || ents === undefined || ents.length !== kidN) {
+    throw new Error("pid");
+  }
+  keep(ents.length);
+});
+
+Deno.bench("PileDB.getEntities time", async () => {
+  const [ents, st] = await list.getEntities({ type: "note", updatedAt: when });
+  if (st !== Status.Success || ents === undefined || ents.length !== 1) {
+    throw new Error("time");
+  }
+  keep(ents[0]?.ctr ?? 0);
+});
+
+Deno.bench("PileDB.getEntities miss", async () => {
+  const [ents, st] = await list.getEntities({ type: "missing" });
+  if (st !== Status.Success || ents === undefined || ents.length !== 0) {
+    throw new Error("miss");
+  }
   keep(st);
 });

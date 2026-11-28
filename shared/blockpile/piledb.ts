@@ -5,6 +5,7 @@ import { eidCreated } from "../codecs/eid.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, IOp, isMutateOp } from "../types.ts";
 import { err, ok, ValStat } from "../valstat.ts";
+import { putU32 } from "./bytes.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
@@ -24,6 +25,56 @@ function intInvalid(x: number, min?: number, max?: number): boolean {
   if (min !== undefined && x < min) return true;
   if (max !== undefined && x > max) return true;
   return false;
+}
+
+// idx4 packs n as the four-byte key a column scan compares.
+function idx4(n: number): Uint8Array {
+  const raw = new Uint8Array(4);
+  putU32(raw, 0, n);
+  return raw;
+}
+
+// dateMay reports whether spec can match. A backwards range is InvalidParam.
+function dateMay(spec: DateSpec): ValStat<boolean> {
+  if (spec instanceof Date) return ok(true);
+  if (spec.range.start > spec.range.end) return err(Status.InvalidParam);
+  return ok(true);
+}
+
+// msIn reports whether ms satisfies an exact time or a range.
+function msIn(ms: number, spec: DateSpec): boolean {
+  if (spec instanceof Date) return ms === spec.getTime();
+  const start = spec.range.start.getTime();
+  const end = spec.range.end.getTime();
+  const ge = spec.range.excludeStart ? ms > start : ms >= start;
+  const le = spec.range.excludeEnd ? ms < end : ms <= end;
+  return ge && le;
+}
+
+// tagMay reports whether spec can match. An empty tag or prefix cannot.
+function tagMay(spec: TagSpec): ValStat<boolean> {
+  if (typeof spec === "string") return ok(spec.length > 0);
+  if ("range" in spec) {
+    if (spec.range.start > spec.range.end) return err(Status.InvalidParam);
+    return ok(true);
+  }
+  return ok(spec.prefix.length > 0);
+}
+
+// tagIn reports whether tag satisfies an exact tag, a range, or a prefix.
+function tagIn(tag: string, spec: TagSpec): boolean {
+  if (typeof spec === "string") return tag === spec;
+  if ("range" in spec) {
+    const ge = spec.range.excludeStart
+      ? tag > spec.range.start
+      : tag >= spec.range.start;
+    const le = spec.range.excludeEnd
+      ? tag < spec.range.end
+      : tag <= spec.range.end;
+    return ge && le;
+  }
+  if (spec.prefix.length === 0) return false;
+  return tag.startsWith(spec.prefix);
 }
 
 // wholeEid means bytes are one eid and nothing follows it.
@@ -69,6 +120,38 @@ export type Tombstone = {
 
 // EntRow is a live ent or a tombstone.
 export type EntRow = Ent | Tombstone;
+
+// IDateRange is inclusive unless excludeStart or excludeEnd is set.
+export type IDateRange = {
+  start: Date;
+  end: Date;
+  excludeStart?: boolean;
+  excludeEnd?: boolean;
+};
+
+// DateSpec is an exact updatedAt or a range.
+export type DateSpec = Date | { range: IDateRange };
+
+// ITagRange is an inclusive lexicographic range unless an end is excluded.
+export type ITagRange = {
+  start: string;
+  end: string;
+  excludeStart?: boolean;
+  excludeEnd?: boolean;
+};
+
+// TagSpec is an exact tag, a range, or a prefix.
+export type TagSpec =
+  | string
+  | { range: ITagRange }
+  | { prefix: string };
+
+// EntitiesQuery lists live ents of a type, narrowed by pid, tag, or updatedAt.
+export type EntitiesQuery =
+  | { type: string }
+  | { type: string; pid: EntityID }
+  | { type: string; tag: TagSpec }
+  | { type: string; updatedAt: DateSpec };
 
 // PileDB keeps one slot per eid index.
 // Slot i of each column belongs to eids index i.
@@ -130,12 +213,127 @@ export class PileDB {
     return this.#row(eid);
   }
 
+  // getEntities lists live ents of a type, narrowed by pid, tag, or updatedAt.
+  async getEntities(query: EntitiesQuery): Promise<ValStat<Ent[]>> {
+    // Reject a spec that cannot match before touching the columns.
+    if ("tag" in query) {
+      const [may, st] = tagMay(query.tag);
+      if (st !== Status.Success) return err(st);
+      if (!may) return ok([]);
+    } else if ("updatedAt" in query) {
+      const [, st] = dateMay(query.updatedAt);
+      if (st !== Status.Success) return err(st);
+    }
+
+    // An unknown type has no live ents. A tombstone has no type slot.
+    const tidx = this.typDict.idx(query.type);
+    if (tidx === undefined) return ok([]);
+
+    // Pick the index that narrows the type, then read those ents.
+    let idxs: number[];
+    if ("pid" in query) {
+      const [got, st] = this.#pidIdx(tidx, query.pid);
+      if (st !== Status.Success) return err(st);
+      idxs = got ?? [];
+    } else if ("tag" in query) {
+      const [got, st] = this.#tagIdx(tidx, query.tag);
+      if (st !== Status.Success) return err(st);
+      idxs = got ?? [];
+    } else if ("updatedAt" in query) {
+      const [got, st] = this.#timeIdx(tidx, query.updatedAt);
+      if (st !== Status.Success) return err(st);
+      idxs = got ?? [];
+    } else {
+      idxs = this.typs.scan(idx4(tidx));
+    }
+    return this.#live(idxs);
+  }
+
+  // pidIdx returns ents of type tidx whose parent is pid.
+  #pidIdx(tidx: number, pid: EntityID): ValStat<number[]> {
+    const pidx = this.eids.idx(pid);
+    if (pidx === undefined) return ok([]);
+    const hits = this.pids.scan(idx4(pidx));
+    const idxs: number[] = [];
+    for (const e of hits) {
+      const typ = this.typs.getNum(e);
+      if (typ === undefined) return err(Status.DatabaseError);
+      if (typ === tidx) idxs.push(e);
+    }
+    return ok(idxs);
+  }
+
+  // tagIdx returns ents of type tidx carrying a tag that satisfies spec.
+  #tagIdx(tidx: number, spec: TagSpec): ValStat<number[]> {
+    const seen = new Set<number>();
+    const idxs: number[] = [];
+    for (const code of this.#tagCodes(spec)) {
+      const ents = this.tags.getEnts(code);
+      if (ents === undefined) continue;
+      for (const e of ents) {
+        const typ = this.typs.getNum(e);
+        if (typ === undefined) return err(Status.DatabaseError);
+        if (typ !== tidx || seen.has(e)) continue;
+        seen.add(e);
+        idxs.push(e);
+      }
+    }
+    return ok(idxs);
+  }
+
+  // tagCodes returns the tag dict indexes spec selects, in dict order.
+  #tagCodes(spec: TagSpec): number[] {
+    if (typeof spec === "string") {
+      const code = this.tagDict.idx(spec);
+      return code === undefined ? [] : [code];
+    }
+    const codes: number[] = [];
+    let i = 0;
+    for (const tag of this.tagDict) {
+      if (tagIn(tag, spec)) codes.push(i);
+      i++;
+    }
+    return codes;
+  }
+
+  // timeIdx returns ents of type tidx whose updated time satisfies spec.
+  #timeIdx(tidx: number, spec: DateSpec): ValStat<number[]> {
+    const hits = this.typs.scan(idx4(tidx));
+    const idxs: number[] = [];
+    for (const e of hits) {
+      const ms = this.upds.getNum(e);
+      if (ms === undefined) return err(Status.DatabaseError);
+      if (msIn(ms, spec)) idxs.push(e);
+    }
+    return ok(idxs);
+  }
+
+  // live reads each index as a live ent. A missing head is DatabaseError.
+  #live(idxs: number[]): ValStat<Ent[]> {
+    const out: Ent[] = [];
+    for (const e of idxs) {
+      const raw = this.eids.get(e);
+      if (raw === undefined || !wholeEid(raw)) return err(Status.DatabaseError);
+      const [row, st] = this.#at(e, raw);
+      if (st !== Status.Success) return err(st);
+      if (row === undefined || !("type" in row)) {
+        return err(Status.DatabaseError);
+      }
+      out.push(row);
+    }
+    return ok(out);
+  }
+
   // row reads the ent or tombstone stored for eid.
   #row(eid: EntityID): ValStat<EntRow | undefined> {
     // Resolve the eid. An unknown eid has no row.
     const eidx = this.eids.idx(eid);
     if (eidx === undefined) return ok(undefined);
+    return this.#at(eidx, eid);
+  }
 
+  // at reads the ent or tombstone at eidx. eid is that row's entity id.
+  #at(eidx: number, eid: EntityID): ValStat<EntRow | undefined> {
     // A body slot means a head was stored. A bare pid has none.
     const coords = this.blockMap.get(eidx);
     if (coords === undefined) return ok(undefined);

@@ -2,7 +2,7 @@
 
 import { StateManager } from "../state";
 import type { CachedEntDB } from "./cached";
-import type { IEntDB } from "./entdb";
+import type { IEntDB } from "../shared/types";
 
 /** CachedEntDB exposes subscribe; durable-only EntDB does not. */
 function hasCacheSubscribe(edb: IEntDB): edb is CachedEntDB {

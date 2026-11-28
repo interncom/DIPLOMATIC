@@ -1,8 +1,7 @@
 // Opens a native app folder: SQLite files plus a blobs directory.
 
 import { noble as crypto } from "../../../web/src/shared/crypto/noble.ts";
-import type { ICrypto } from "../../../web/src/shared/types.ts";
-import type { IEntDB } from "../../../web/src/entdb/entdb.ts";
+import type { ICrypto, IEntDB } from "../../../web/src/shared/types.ts";
 import type { ValStat } from "../../../web/src/shared/valstat.ts";
 import { SqliteAccountStore } from "./data/account.ts";
 import { blobsDir, metaPath } from "./dir.ts";

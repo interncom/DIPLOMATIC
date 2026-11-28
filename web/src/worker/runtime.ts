@@ -4,7 +4,7 @@
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
-import type { IEntDB } from "../entdb/entdb";
+import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";
 import { Status } from "../shared/consts";
 import { Enclave } from "../shared/crypto/enclave";

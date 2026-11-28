@@ -6,6 +6,7 @@ import type { IBlobUpdate, IBlobWrite } from "./shared/blobs";
 import type { EncodedMessage } from "./shared/message";
 import type {
   EntityID,
+  EntRlm,
   Hash,
   HostHandle,
   IDeleteParams,
@@ -20,12 +21,7 @@ import type {
 } from "./shared/types";
 import { ValStat } from "./shared/valstat";
 import { ICrypto } from "./shared/types";
-import {
-  type EntRlm,
-  type IRealm,
-  type IRealmStore,
-  realmLabel,
-} from "./stores/realm";
+import { type IRealm, type IRealmStore, realmLabel } from "./stores/realm";
 
 export interface IMsgParts {
   head: IMessageHead;

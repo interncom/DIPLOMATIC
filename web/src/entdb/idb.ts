@@ -3,25 +3,31 @@
 
 import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";
-import { EntityID, Hash, ICrypto, IOp } from "../shared/types";
-import { err, ok, ValStat } from "../shared/valstat.ts";
 import {
-  applyOp,
   DateSpec,
-  dateSpecMayMatch,
   EntitiesQuery,
+  EntityID,
+  EntRlm,
+  Hash,
+  ICrypto,
   IEntDB,
   IEntity,
   IEntRow,
+  IOp,
+  TagSpec,
+} from "../shared/types";
+import { err, ok, ValStat } from "../shared/valstat.ts";
+import {
+  applyOp,
+  dateSpecMayMatch,
   isLiveEnt,
   revFromEntity,
-  TagSpec,
   tagSpecMayMatch,
   typesChanged,
 } from "./entdb";
 import { b64tob, btob64 } from "../shared/binary";
 import { dipLog } from "../verbose";
-import { type EntRlm, realmLabel } from "../stores/realm";
+import { realmLabel } from "../stores/realm";
 
 export const entityTableName = "entities";
 export const typeIndexName = "entity_type_created_at";

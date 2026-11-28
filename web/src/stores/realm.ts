@@ -1,12 +1,8 @@
 // Realm rows, the label stored on ents and messages, and the realm KDM index.
 
 import { Status } from "../shared/consts";
+import type { EntRlm } from "../shared/types";
 import { err, ok, type ValStat } from "../shared/valstat";
-
-const entRlmSymbol = Symbol("EntRlm");
-
-/** Non-empty realm label on an ent or archived message. */
-export type EntRlm = string & { readonly [entRlmSymbol]: true };
 
 /** One realm. `index` is the current KDM counter; `prior` are older ones. */
 export interface IRealm {

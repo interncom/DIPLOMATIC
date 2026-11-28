@@ -50,18 +50,19 @@
 
 import { btob64, bytesEqual } from "../shared/binary";
 import { Status } from "../shared/consts";
-import { EntityID, Hash, ICrypto, IOp } from "../shared/types";
-import { objEq } from "../objEq";
-import { err, ok, ValStat } from "../shared/valstat";
 import {
-  applyOp,
   EntitiesQuery,
+  EntityID,
+  Hash,
+  ICrypto,
   IEntDB,
   IEntity,
   IEntRow,
-  isLiveEnt,
-  typesChanged,
-} from "./entdb";
+  IOp,
+} from "../shared/types";
+import { objEq } from "../objEq";
+import { err, ok, ValStat } from "../shared/valstat";
+import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
 import { openEntIDB } from "./idb";
 import { EntDBMemory } from "./memory";

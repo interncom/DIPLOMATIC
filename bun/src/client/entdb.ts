@@ -5,25 +5,25 @@ import { btoh } from "../../../web/src/shared/binary.ts";
 import { checksumEntRevs } from "../../../web/src/shared/checksum.ts";
 import { Status } from "../../../web/src/shared/consts.ts";
 import type {
+  DateSpec,
+  EntitiesQuery,
   EntityID,
   Hash,
   ICrypto,
+  IEntDB,
+  IEntity,
+  IEntRow,
   IOp,
+  TagSpec,
 } from "../../../web/src/shared/types.ts";
 import { err, ok, type ValStat } from "../../../web/src/shared/valstat.ts";
 import {
   applyOp,
   dateMatches,
-  type DateSpec,
   dateSpecMayMatch,
-  type EntitiesQuery,
-  type IEntDB,
-  type IEntity,
-  type IEntRow,
   isLiveEnt,
   revFromEntity,
   tagMatches,
-  type TagSpec,
   tagSpecMayMatch,
   typesChanged,
 } from "../../../web/src/entdb/entdb.ts";

@@ -9,20 +9,14 @@ import {
   type OpenEntDBOptions,
 } from "./entdb/cached";
 import {
-  EntitiesQuery,
   entStateManager,
-  IEntDB,
-  IEntity,
-  IEntRow,
   isLiveEnt,
   isTombstone,
-  ITombstone,
   normalizeTags,
   nullEntDB,
   revFromEntity,
   revFromHead,
 } from "./entdb/entdb";
-import type { DateSpec, IDateRange, ITagRange, TagSpec } from "./entdb/entdb";
 import { EntIDB } from "./entdb/idb";
 import { EntDBMemory, type EntDBMemoryOptions } from "./entdb/memory";
 import {
@@ -57,18 +51,28 @@ import {
   type SealedMasterKey,
 } from "./shared/seed";
 import {
+  DateSpec,
+  EntitiesQuery,
   EntityID,
+  type EntRlm,
   HostHandle,
   ICrypto,
+  IDateRange,
   IDeleteParams,
+  IEntDB,
+  IEntity,
   IEntRev,
+  IEntRow,
   IHostConnectionInfo,
   IMessage,
   IMutateOp,
   type IOp,
   IStateManager,
+  ITagRange,
+  ITombstone,
   ITransport,
   IUpdateParams,
+  TagSpec,
 } from "./shared/types";
 import { Enclave } from "./shared/crypto/enclave";
 import type { BagManager } from "./shared/crypto/bagman";
@@ -83,7 +87,7 @@ import {
 import type { PairRequest } from "./shared/crypto/pairing";
 import type { BindPrior, PrfBound } from "./shared/crypto/prf";
 import { nullStateManager, StateManager } from "./state";
-import type { EntRlm, IRealm } from "./stores/realm";
+import type { IRealm } from "./stores/realm";
 import { IDBAccountStore } from "./stores/idb/account";
 import { IDBStore, openIDBStore } from "./stores/idb/store";
 import { MemoryStore } from "./stores/memory/store";

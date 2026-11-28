@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { openEntDB } from "../entdb/cached";
-import { entStateManager, IEntDB } from "../entdb/entdb";
+import { entStateManager } from "../entdb/entdb";
 import { openDiplomaticClient } from "../openClient";
 import { Clock, IClock } from "../shared/clock";
 import { Status } from "../shared/consts";
 import type { Enclave } from "../shared/crypto/enclave";
-import { IHostConnectionInfo, IStateManager } from "../shared/types";
+import { IEntDB, IHostConnectionInfo, IStateManager } from "../shared/types";
 import { nullStateManager } from "../state";
 import type {
   IClient,

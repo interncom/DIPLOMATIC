@@ -4,23 +4,28 @@
 import {
   applyOp,
   dateMatches,
-  DateSpec,
   dateSpecMayMatch,
-  EntitiesQuery,
-  IEntDB,
-  IEntity,
-  IEntRow,
   isLiveEnt,
   revFromEntity,
   tagMatches,
-  TagSpec,
   tagSpecMayMatch,
   typesChanged,
 } from "./entdb";
 import { btob64, bytesEqual } from "../shared/binary";
 import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";
-import { EntityID, Hash, ICrypto, IOp } from "../shared/types";
+import {
+  DateSpec,
+  EntitiesQuery,
+  EntityID,
+  Hash,
+  ICrypto,
+  IEntDB,
+  IEntity,
+  IEntRow,
+  IOp,
+  TagSpec,
+} from "../shared/types";
 import { err, ok, ValStat } from "../shared/valstat.ts";
 import { omitDefaultRealm } from "../stores/realm";
 

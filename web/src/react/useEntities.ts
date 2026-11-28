@@ -1,5 +1,5 @@
 // import { useContext, useCallback } from "react";
-// import { EntitiesQuery, IEntity } from "../entdb/entdb";
+// import { EntitiesQuery, IEntity } from "../shared/types";
 // import useStateWatcher from "./useStateWatcher";
 
 // export function useEntities<T>(

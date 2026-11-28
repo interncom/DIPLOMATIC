@@ -96,9 +96,8 @@ function benches(
   if (ast !== Status.Success || addMap === undefined) {
     throw new Error("tagmap append setup");
   }
-  if (addMap.setTags(addMap.num, [0, 1]) === undefined) {
-    throw new Error("tagmap append pad");
-  }
+  const [, padSt] = addMap.setTags(addMap.num, [0, 1]);
+  if (padSt !== Status.Success) throw new Error("tagmap append pad");
   let fresh = 0;
 
   Deno.bench(`TagMap.getTags${label}`, () => {
@@ -140,17 +139,17 @@ function benches(
   Deno.bench(`TagMap.setTags${label}`, () => {
     const next = phase === 0 ? there : here;
     phase ^= 1;
-    const i = map.setTags(ent, next);
-    if (i === undefined) throw new Error("setTags");
+    const [i, st] = map.setTags(ent, next);
+    if (st !== Status.Success) throw new Error("setTags");
     keep(i);
   });
 
   Deno.bench(`TagMap.setTags append${label}`, () => {
-    const i = addMap.setTags(addMap.num, [
+    const [i, st] = addMap.setTags(addMap.num, [
       fresh % groups,
       (fresh % groups) + groups,
     ]);
-    if (i === undefined) throw new Error("append");
+    if (st !== Status.Success) throw new Error("append");
     keep(i);
     fresh++;
   });

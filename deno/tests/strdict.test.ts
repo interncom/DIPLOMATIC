@@ -44,11 +44,11 @@ function reload(bytes: Uint8Array): StrDict {
 Deno.test("StrDict add assigns the next index and keeps a repeat", () => {
   const dict = new StrDict();
   assertEquals(dict.block.maxEntries, strDictMaxNum);
-  assertEquals(dict.add("note"), 0);
-  assertEquals(dict.add("task"), 1);
-  assertEquals(dict.add("note"), 0);
-  assertEquals(dict.add(""), 2);
-  assertEquals(dict.add("list"), 3);
+  assertEquals(must(dict.add("note")), 0);
+  assertEquals(must(dict.add("task")), 1);
+  assertEquals(must(dict.add("note")), 0);
+  assertEquals(must(dict.add("")), 2);
+  assertEquals(must(dict.add("list")), 3);
   assertEquals(dict.idx("task"), 1);
   assertEquals(dict.idx("missing"), undefined);
   assertEquals(dict.get(0), "note");
@@ -136,11 +136,14 @@ Deno.test("StrDict measures the cap in UTF-8 bytes", () => {
   // é is two UTF-8 bytes, so this passes a code-unit check and fails the byte cap.
   const wide = new StrDict();
   const tooWide = "é".repeat(Math.floor(strDictStrMaxLen / 2) + 1);
-  assertEquals(wide.add(tooWide), undefined);
+  assertEquals(wide.add(tooWide), [undefined, Status.VarLimitExceeded]);
   assertEquals(wide.idx(tooWide), undefined);
 
   const ascii = new StrDict();
-  assertEquals(ascii.add("a".repeat(strDictStrMaxLen + 1)), undefined);
+  assertEquals(ascii.add("a".repeat(strDictStrMaxLen + 1)), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
 
   const past = new Uint8Array(strDictStrMaxLen + 1);
   const [p, pst] = StrDict.open([strDictStrMaxLen + 1], past);

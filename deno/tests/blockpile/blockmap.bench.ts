@@ -2,6 +2,7 @@
 
 import { blockEntryMaxNum } from "../../../shared/blockpile/block.ts";
 import { BlockMap } from "../../../shared/blockpile/blockmap.ts";
+import { Status } from "../../../shared/consts.ts";
 
 const million = 1_000_000;
 const bulkOpts = { n: 5, warmup: 1 };
@@ -26,7 +27,10 @@ for (let i = 0; i < million;) {
 function fill(): BlockMap {
   const map = new BlockMap();
   for (const lengths of chunks) {
-    if (map.load(lengths) === undefined) throw new Error("blockmap setup");
+    const [block, st] = map.load(lengths);
+    if (st !== Status.Success || block === undefined) {
+      throw new Error("blockmap setup");
+    }
   }
   return map;
 }
@@ -48,8 +52,8 @@ Deno.bench(`BlockMap.load ${million}`, bulkOpts, () => {
   const map = new BlockMap();
   let n = 0;
   for (const lengths of chunks) {
-    const block = map.load(lengths);
-    if (block !== undefined) n += block;
+    const [block, st] = map.load(lengths);
+    if (st === Status.Success && block !== undefined) n += block;
   }
   keep(n);
 });
@@ -58,8 +62,8 @@ Deno.bench(`BlockMap.load ${million} sized`, bulkOpts, () => {
   const map = new BlockMap(1024 * 1024 * 2);
   let n = 0;
   for (const lengths of chunks) {
-    const block = map.load(lengths);
-    if (block !== undefined) n += block;
+    const [block, st] = map.load(lengths);
+    if (st === Status.Success && block !== undefined) n += block;
   }
   keep(n);
 });

@@ -20,13 +20,19 @@ Deno.test("Column add appends and set overwrites", () => {
   const col = new Column(2);
   const ab = new Uint8Array([0x0a, 0x0b]);
   const cd = new Uint8Array([0x0c, 0x0d]);
-  assertEquals(col.add(ab), 0);
-  assertEquals(col.add(cd), 1);
-  assertEquals(col.add(new Uint8Array([0x0a, 0x0b])), 2);
-  assertEquals(col.add(new Uint8Array([0x0a])), undefined);
-  assertEquals(col.set(1, new Uint8Array([0x01, 0x02])), 1);
-  assertEquals(col.set(3, cd), undefined);
-  assertEquals(col.set(1, new Uint8Array([0x01])), undefined);
+  assertEquals(must(col.add(ab)), 0);
+  assertEquals(must(col.add(cd)), 1);
+  assertEquals(must(col.add(new Uint8Array([0x0a, 0x0b]))), 2);
+  assertEquals(col.add(new Uint8Array([0x0a])), [
+    undefined,
+    Status.InvalidParam,
+  ]);
+  assertEquals(must(col.set(1, new Uint8Array([0x01, 0x02]))), 1);
+  assertEquals(col.set(3, cd), [undefined, Status.OutOfBounds]);
+  assertEquals(col.set(1, new Uint8Array([0x01])), [
+    undefined,
+    Status.InvalidParam,
+  ]);
   assertEquals(col.get(0), ab);
   assertEquals(col.get(1), new Uint8Array([0x01, 0x02]));
   assertEquals(col.get(2), new Uint8Array([0x0a, 0x0b]));
@@ -50,7 +56,7 @@ Deno.test("Column add appends and set overwrites", () => {
 Deno.test("Column add copies a view out of a larger buffer", () => {
   const col = new Column(2);
   const blob = new Uint8Array([9, 9, 1, 2, 9]);
-  assertEquals(col.add(blob.subarray(2, 4)), 0);
+  assertEquals(must(col.add(blob.subarray(2, 4))), 0);
   assertEquals(col.get(0), new Uint8Array([1, 2]));
   assertEquals(col.scan(new Uint8Array([1, 2])), [0]);
 });
@@ -80,7 +86,7 @@ Deno.test("Column open keeps packed bytes, including high bytes", () => {
   // A write through the open buffer shows up in the column.
   raw[0] = 0x10;
   assertEquals(col.get(0)?.[0], 0x10);
-  assertEquals(col.set(2, new Uint8Array([9, 9, 9, 9])), 2);
+  assertEquals(must(col.set(2, new Uint8Array([9, 9, 9, 9]))), 2);
   assertEquals(raw[8], 9);
 
   const [odd, ost] = Column.open(2, new Uint8Array([0x0a]));
@@ -137,7 +143,7 @@ Deno.test("columnCodec round-trips an empty column and a 4-byte slot", () => {
 
   const slot = new Uint8Array([1, 2, 3, 4]);
   const col = new Column(4);
-  assertEquals(col.add(slot), 0);
+  assertEquals(must(col.add(slot)), 0);
   const bytes = must(encodeStruct(codec, col));
   assertEquals(bytes, slot);
   const out = must(new Decoder(bytes).readStruct(codec));
@@ -161,10 +167,47 @@ Deno.test("columnCodec rejects a broken packing", () => {
   assertEquals(w, undefined);
 });
 
+Deno.test("Column grow writes blank and setNum overwrites one slot", () => {
+  const col = new Column(4, 0xffffffff);
+  assertEquals(col.grow(2), Status.Success);
+  assertEquals(col.num, 2);
+  assertEquals(col.getNum(0), 0xffffffff);
+  assertEquals(col.getNum(1), 0xffffffff);
+  assertEquals(col.get(1), new Uint8Array([0xff, 0xff, 0xff, 0xff]));
+  assertEquals(must(col.setNum(1, 7)), 1);
+  assertEquals(col.getNum(1), 7);
+  assertEquals(col.getNum(0), 0xffffffff);
+  assertEquals(col.grow(2), Status.Success);
+  assertEquals(col.grow(-1), Status.InvalidParam);
+  assertEquals(col.setNum(4, 1), [undefined, Status.OutOfBounds]);
+  assertEquals(col.setNum(0, -1), [undefined, Status.InvalidParam]);
+  assertEquals(col.setNum(0, 0.5), [undefined, Status.InvalidParam]);
+  assertEquals(new Column(2, 1).grow(1), Status.InvalidParam);
+
+  const times = new Column(8);
+  assertEquals(times.grow(1), Status.Success);
+  assertEquals(times.getNum(0), 0);
+  assertEquals(must(times.setNum(0, 1_700_000_000_000)), 0);
+  assertEquals(times.getNum(0), 1_700_000_000_000);
+  assertEquals(must(times.setNum(0, Number.MAX_SAFE_INTEGER)), 0);
+  assertEquals(times.getNum(0), Number.MAX_SAFE_INTEGER);
+  assertEquals(times.setNum(0, -1), [undefined, Status.InvalidParam]);
+  assertEquals(times.setNum(0, Number.MAX_SAFE_INTEGER + 1), [
+    undefined,
+    Status.InvalidParam,
+  ]);
+  assertEquals(times.getNum(1), undefined);
+
+  const bytes = new Column(2);
+  assertEquals(must(bytes.add(new Uint8Array([1, 2]))), 0);
+  assertEquals(bytes.setNum(0, 1), [undefined, Status.InvalidParam]);
+  assertEquals(bytes.getNum(0), undefined);
+});
+
 Deno.test("Column add grows without dropping earlier slots", () => {
   const col = new Column(2);
   for (let i = 0; i < 5; i++) {
-    assertEquals(col.add(new Uint8Array([i, i + 1])), i);
+    assertEquals(must(col.add(new Uint8Array([i, i + 1]))), i);
   }
   assertEquals(col.bytes().byteLength, 10);
   assertEquals(col.get(0), new Uint8Array([0, 1]));

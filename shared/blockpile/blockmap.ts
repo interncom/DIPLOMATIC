@@ -1,5 +1,11 @@
 // BlockMap assigns each eid index to a body block.
 
+import { Status } from "../consts.ts";
+import { err, ok, ValStat } from "../valstat.ts";
+
+// unsetBlock marks an eid index that has no body yet.
+const unsetBlock = 0xffffffff;
+
 // BlockCoords is [block, entry].
 export type BlockCoords = [block: number, entry: number];
 
@@ -18,10 +24,13 @@ export class BlockMap {
   }
 
   // load records the next block. lengths is each entry's byte length, in order.
-  load(lengths: readonly number[]): number | undefined {
+  // A bad length is InvalidMessage.
+  load(lengths: readonly number[]): ValStat<number> {
     for (let i = 0; i < lengths.length; i++) {
       const n = lengths[i];
-      if (n === undefined || !Number.isInteger(n) || n < 0) return undefined;
+      if (n === undefined || !Number.isInteger(n) || n < 0) {
+        return err(Status.InvalidMessage);
+      }
     }
 
     // Write this block's pairs straight into slot.
@@ -35,7 +44,42 @@ export class BlockMap {
     }
     this.#num += n;
     this.#blocks++;
-    return block;
+    return ok(block);
+  }
+
+  // place records idx at block, entry.
+  // Bad coords, or an index that already has a body, are InvalidParam.
+  // Indexes skipped up to idx stay unset.
+  place(idx: number, block: number, entry: number): ValStat<number> {
+    if (!Number.isInteger(idx) || idx < 0 || idx > unsetBlock) {
+      return err(Status.InvalidParam);
+    }
+    if (!Number.isInteger(block) || block < 0 || block >= unsetBlock) {
+      return err(Status.InvalidParam);
+    }
+    if (!Number.isInteger(entry) || entry < 0 || entry > unsetBlock) {
+      return err(Status.InvalidParam);
+    }
+
+    // A placed index keeps its coords.
+    this.#fit(idx + 1);
+    if (idx < this.#num) {
+      const prev = this.#slot[idx * 2];
+      if (prev !== unsetBlock) return err(Status.InvalidParam);
+      this.#slot[idx * 2] = block;
+      this.#slot[idx * 2 + 1] = entry;
+      return ok(idx);
+    }
+
+    // Fill the hole so a later get does not read zeros as block 0.
+    for (let i = this.#num; i < idx; i++) {
+      this.#slot[i * 2] = unsetBlock;
+      this.#slot[i * 2 + 1] = 0;
+    }
+    this.#slot[idx * 2] = block;
+    this.#slot[idx * 2 + 1] = entry;
+    this.#num = idx + 1;
+    return ok(idx);
   }
 
   // get returns BlockCoords for idx, or undefined when idx is unset.
@@ -44,7 +88,9 @@ export class BlockMap {
     const at = idx * 2;
     const block = this.#slot[at];
     const entry = this.#slot[at + 1];
-    if (block === undefined || entry === undefined) return undefined;
+    if (block === undefined || entry === undefined || block === unsetBlock) {
+      return undefined;
+    }
     return [block, entry];
   }
 

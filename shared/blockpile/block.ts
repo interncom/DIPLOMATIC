@@ -73,30 +73,31 @@ export class Block {
     yield* this.#entries;
   }
 
-  // append stores bytes at the end and returns its index.
-  // append returns undefined when the block already holds maxEntries entries.
-  append(bytes: Uint8Array): number | undefined {
-    if (this.#entries.length >= this.maxEntries) return undefined;
+  // append stores bytes at the end and returns its index. A full block is VarLimitExceeded.
+  append(bytes: Uint8Array): ValStat<number> {
+    if (this.#entries.length >= this.maxEntries) {
+      return err(Status.VarLimitExceeded);
+    }
 
     // bytes stays as given. A later write shows through.
     const i = this.#entries.length;
     this.#entries.push(bytes);
     this.#len += bytes.byteLength;
-    return i;
+    return ok(i);
   }
 
-  // modify replaces entry i with bytes and returns i.
-  modify(i: number, bytes: Uint8Array): number | undefined {
+  // modify replaces entry i with bytes and returns i. A missing i is OutOfBounds.
+  modify(i: number, bytes: Uint8Array): ValStat<number> {
     if (!Number.isInteger(i) || i < 0 || i >= this.#entries.length) {
-      return undefined;
+      return err(Status.OutOfBounds);
     }
     const prev = this.#entries[i];
-    if (prev === undefined) return undefined;
+    if (prev === undefined) return err(Status.InternalError);
 
     // A larger entry may pass soft. It stays at i.
     this.#len += bytes.byteLength - prev.byteLength;
     this.#entries[i] = bytes;
-    return i;
+    return ok(i);
   }
 
   // full reports whether entry bytes have reached soft.

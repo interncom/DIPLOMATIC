@@ -73,21 +73,21 @@ export class StrDict implements Iterable<string> {
     return decodeFast(entry);
   }
 
-  // add inserts s and returns its index.
-  // add returns the existing index when s is already present.
-  // add returns undefined when s is past the byte cap or the block is full.
-  add(s: string): number | undefined {
+  // add inserts s and returns its index. A repeat keeps its index. Past a cap is VarLimitExceeded.
+  add(s: string): ValStat<number> {
     // Return the index when s is already present.
     const hit = this.#byStr.get(s);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) return ok(hit);
 
     // Append the UTF-8 at the next index.
     const bytes = utf8.encode(s);
-    if (bytes.byteLength > strDictStrMaxLen) return undefined;
-    const i = this.#block.append(bytes);
-    if (i === undefined) return undefined;
+    if (bytes.byteLength > strDictStrMaxLen) {
+      return err(Status.VarLimitExceeded);
+    }
+    const [i, st] = this.#block.append(bytes);
+    if (st !== Status.Success) return err(st);
     this.#byStr.set(s, i);
-    return i;
+    return ok(i);
   }
 
   // [Symbol.iterator] yields each string in index order.

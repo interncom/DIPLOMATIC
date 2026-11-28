@@ -24,9 +24,9 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   const block = new Block(10);
   const ab = new Uint8Array([0x0a, 0x0b]);
   const cd = new Uint8Array([0x0c, 0x0d]);
-  assertEquals(block.append(ab), 0);
-  assertEquals(block.append(cd), 1);
-  assertEquals(block.append(new Uint8Array(0)), 2);
+  assertEquals(must(block.append(ab)), 0);
+  assertEquals(must(block.append(cd)), 1);
+  assertEquals(must(block.append(new Uint8Array(0))), 2);
   assertEquals(block.num, 3);
   assertEquals(block.full(), false);
   assertEquals(block.get(0), ab);
@@ -39,23 +39,23 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   ab[0] = 0xff;
   assertEquals(block.get(0), new Uint8Array([0xff, 0x0b]));
 
-  assertEquals(block.modify(1, new Uint8Array(0)), 1);
+  assertEquals(must(block.modify(1, new Uint8Array(0))), 1);
   assertEquals(block.get(1)?.byteLength, 0);
   assertEquals(block.get(2)?.byteLength, 0);
-  assertEquals(block.modify(3, cd), undefined);
-  assertEquals(block.modify(-1, cd), undefined);
-  assertEquals(block.modify(0.5, cd), undefined);
+  assertEquals(block.modify(3, cd), [undefined, Status.OutOfBounds]);
+  assertEquals(block.modify(-1, cd), [undefined, Status.OutOfBounds]);
+  assertEquals(block.modify(0.5, cd), [undefined, Status.OutOfBounds]);
 
-  assertEquals(block.append(new Uint8Array(8)), 3);
+  assertEquals(must(block.append(new Uint8Array(8))), 3);
   assertEquals(block.full(), true);
-  assertEquals(block.append(new Uint8Array(1)), 4);
+  assertEquals(must(block.append(new Uint8Array(1))), 4);
   assertEquals(block.full(), true);
-  assertEquals(block.modify(3, new Uint8Array(0)), 3);
+  assertEquals(must(block.modify(3, new Uint8Array(0))), 3);
   assertEquals(block.full(), false);
   assertEquals(block.get(4)?.byteLength, 1);
 
   // A modify may pass soft and keeps its index.
-  assertEquals(block.modify(0, new Uint8Array(11)), 0);
+  assertEquals(must(block.modify(0, new Uint8Array(11))), 0);
   assertEquals(block.full(), true);
   assertEquals(block.num, 5);
   assertEquals(block.get(0)?.byteLength, 11);
@@ -65,9 +65,12 @@ Deno.test("Block append and modify keep a tombstone at its index", () => {
   assertEquals(new Block().maxEntries, blockEntryMaxNum);
 
   const short = new Block(10, 2);
-  assertEquals(short.append(new Uint8Array(0)), 0);
-  assertEquals(short.append(new Uint8Array(0)), 1);
-  assertEquals(short.append(new Uint8Array(0)), undefined);
+  assertEquals(must(short.append(new Uint8Array(0))), 0);
+  assertEquals(must(short.append(new Uint8Array(0))), 1);
+  assertEquals(short.append(new Uint8Array(0)), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
 });
 
 Deno.test("Block open views each entry at the running offset", () => {
@@ -114,7 +117,10 @@ Deno.test("Block open views each entry at the running offset", () => {
   const full = must(
     Block.open(new Array<number>(blockEntryMaxNum).fill(0), new Uint8Array(0)),
   );
-  assertEquals(full.append(new Uint8Array(0)), undefined);
+  assertEquals(full.append(new Uint8Array(0)), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
 });
 
 Deno.test("blockCodec is a length directory then the entry bytes", () => {
@@ -150,7 +156,7 @@ Deno.test("blockCodec is a length directory then the entry bytes", () => {
   const body = new Uint8Array(128);
   body[0] = 0x11;
   body[127] = 0x22;
-  assertEquals(wide.append(body), 0);
+  assertEquals(must(wide.append(body)), 0);
   const packed = must(encodeStruct(blockCodec(), wide));
   assertEquals(packed.subarray(0, 3), new Uint8Array([0x01, 0x80, 0x01]));
   assertEquals(packed.length, 131);

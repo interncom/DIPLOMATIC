@@ -21,11 +21,11 @@ Deno.test("BytesDict add assigns the next index and keeps a repeat", () => {
   const ab = new Uint8Array([0x0a, 0x0b]);
   const c = new Uint8Array([0x0c]);
   const empty = new Uint8Array(0);
-  assertEquals(dict.add(ab), 0);
-  assertEquals(dict.add(c), 1);
-  assertEquals(dict.add(empty), 2);
-  assertEquals(dict.add(new Uint8Array([0x0a, 0x0b])), 0);
-  assertEquals(dict.add(new Uint8Array(0)), 2);
+  assertEquals(must(dict.add(ab)), 0);
+  assertEquals(must(dict.add(c)), 1);
+  assertEquals(must(dict.add(empty)), 2);
+  assertEquals(must(dict.add(new Uint8Array([0x0a, 0x0b]))), 0);
+  assertEquals(must(dict.add(new Uint8Array(0))), 2);
   assertEquals(dict.idx(c), 1);
   assertEquals(dict.idx(new Uint8Array([0x0a])), undefined);
   assertEquals(dict.idx(new Uint8Array([0x01, 0x02])), undefined);
@@ -51,7 +51,7 @@ Deno.test("BytesDict add assigns the next index and keeps a repeat", () => {
 Deno.test("BytesDict add copies a view out of a larger buffer", () => {
   const dict = new BytesDict();
   const blob = new Uint8Array([9, 9, 1, 2, 9]);
-  assertEquals(dict.add(blob.subarray(2, 4)), 0);
+  assertEquals(must(dict.add(blob.subarray(2, 4))), 0);
   assertEquals(dict.idx(new Uint8Array([1, 2])), 0);
   assertEquals(dict.get(0), new Uint8Array([1, 2]));
   assertEquals(dict.len(0), 2);
@@ -114,7 +114,7 @@ Deno.test("bytesDictCodec round-trips an empty dict and a 16-byte id", () => {
   const id = new Uint8Array(16);
   for (let i = 0; i < 16; i++) id[i] = i + 1;
   const dict = new BytesDict();
-  assertEquals(dict.add(id), 0);
+  assertEquals(must(dict.add(id)), 0);
   const bytes = must(encodeStruct(codec, dict));
   assertEquals(bytes[0], 1);
   assertEquals(bytes[1], 16);
@@ -148,7 +148,7 @@ Deno.test("BytesDict add grows without dropping earlier entries", () => {
     const n = (i % 3) + 1;
     const b = new Uint8Array(n);
     b[0] = i;
-    assertEquals(dict.add(b), i);
+    assertEquals(must(dict.add(b)), i);
   }
   assertEquals(dict.num, 5);
   assertEquals(dict.get(0), new Uint8Array([0]));

@@ -132,17 +132,17 @@ export class BytesDict implements Iterable<Uint8Array> {
     return this.#buf.subarray(0, this.#end);
   }
 
-  // add inserts b and returns its index.
-  // add returns the existing index when b is already present.
-  // add returns undefined when b or the packed bytes would pass a u32.
-  add(b: Uint8Array): number | undefined {
+  // add inserts b and returns its index. A repeat keeps its index. Past a u32 is VarLimitExceeded.
+  add(b: Uint8Array): ValStat<number> {
     const n = b.byteLength;
     const key = byteKeyAt(b, 0, n);
 
     // Return the index when b is already present.
     const hit = this.#byBytes.get(key);
-    if (hit !== undefined) return hit;
-    if (n > u32Max || this.#end > u32Max - n) return undefined;
+    if (hit !== undefined) return ok(hit);
+    if (n > u32Max || this.#end > u32Max - n) {
+      return err(Status.VarLimitExceeded);
+    }
 
     // Append a copy of b at the next index.
     const i = this.#num;
@@ -155,7 +155,7 @@ export class BytesDict implements Iterable<Uint8Array> {
     this.#byBytes.set(key, i);
     this.#end = start + n;
     this.#num = i + 1;
-    return i;
+    return ok(i);
   }
 
   // [Symbol.iterator] yields a view of each entry in index order.

@@ -79,8 +79,8 @@ Deno.bench("Column.get 4", () => {
 });
 
 Deno.bench("Column.set 4", () => {
-  const i = col.set(at, one);
-  if (i === undefined) throw new Error("set");
+  const [i, st] = col.set(at, one);
+  if (st !== Status.Success || i === undefined) throw new Error("set");
   keep(i);
 });
 
@@ -166,8 +166,8 @@ Deno.bench("Column.get 1", () => {
 });
 
 Deno.bench("Column.set 1", () => {
-  const i = plain1.set(at, write1);
-  if (i === undefined) throw new Error("set");
+  const [i, st] = plain1.set(at, write1);
+  if (st !== Status.Success || i === undefined) throw new Error("set");
   keep(i);
 });
 

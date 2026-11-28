@@ -1,4 +1,7 @@
-// bytes reads and writes unsigned varints and compares fixed-width runs.
+// bytes reads and writes unsigned integers and compares fixed-width runs.
+
+import { Status } from "../consts.ts";
+import { err, ok, ValStat } from "../valstat.ts";
 
 // varU32MaxBytes is the longest unsigned varint a u32 takes.
 export const varU32MaxBytes = 5;
@@ -28,13 +31,41 @@ export function writeVarU32(buf: Uint8Array, off: number, n: number): number {
   return p - off + 1;
 }
 
-// readN decodes n unsigned varints from off into out and returns the end offset.
+// putU32 writes n at off as a little-endian u32.
+export function putU32(buf: Uint8Array, off: number, n: number) {
+  buf[off] = n & 0xff;
+  buf[off + 1] = (n >>> 8) & 0xff;
+  buf[off + 2] = (n >>> 16) & 0xff;
+  buf[off + 3] = n >>> 24;
+}
+
+// readU32 reads a little-endian u32 at off.
+export function readU32(buf: Uint8Array, off: number): number {
+  const b0 = buf[off] ?? 0;
+  const b1 = buf[off + 1] ?? 0;
+  const b2 = buf[off + 2] ?? 0;
+  const b3 = buf[off + 3] ?? 0;
+  return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+}
+
+// putU64 writes n at off as a little-endian u64. n is a safe integer.
+export function putU64(buf: Uint8Array, off: number, n: number) {
+  putU32(buf, off, n >>> 0);
+  putU32(buf, off + 4, Math.floor(n / 4294967296));
+}
+
+// readU64 reads a little-endian u64 at off as a number.
+export function readU64(buf: Uint8Array, off: number): number {
+  return readU32(buf, off + 4) * 4294967296 + readU32(buf, off);
+}
+
+// readN decodes n unsigned varints from off into out. A bad varint is InvalidMessage.
 export function readN(
   buf: Uint8Array,
   off: number,
   n: number,
   out: number[],
-): number | undefined {
+): ValStat<number> {
   let p = off;
   const end = buf.length;
   for (let i = 0; i < n; i++) {
@@ -42,18 +73,18 @@ export function readN(
     let shift = 0n;
     for (;;) {
       // A u32 varint is at most 5 bytes.
-      if (p >= end || shift > 28n) return undefined;
+      if (p >= end || shift > 28n) return err(Status.InvalidMessage);
       const b = buf[p];
-      if (b === undefined) return undefined;
+      if (b === undefined) return err(Status.InvalidMessage);
       p++;
       v |= BigInt(b & 0x7f) << shift;
-      if (v > 0xffffffffn) return undefined;
+      if (v > 0xffffffffn) return err(Status.InvalidMessage);
       if ((b & 0x80) === 0) break;
       shift += 7n;
     }
     out[i] = Number(v);
   }
-  return p;
+  return ok(p);
 }
 
 // eqAt reports whether v matches the bytes at off.

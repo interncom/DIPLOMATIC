@@ -4,7 +4,20 @@ import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { readN, varU32Bytes, writeVarU32 } from "./bytes.ts";
 import { tagMapEntMaxNum, tagMapTagsMaxNum } from "./consts.ts";
+import { StrDict } from "./strdict.ts";
 import { EntIndex, TagCode } from "./types.ts";
+
+// tagNames drops non-strings, empty strings, and later duplicates.
+function tagNames(tags: unknown): string[] {
+  if (!Array.isArray(tags) || tags.length === 0) return [];
+  const out: string[] = [];
+  for (const t of tags) {
+    if (typeof t !== "string" || t.length === 0) continue;
+    if (out.indexOf(t) >= 0) continue;
+    out.push(t);
+  }
+  return out;
+}
 
 // TagMap holds each ent's tag codes and the ents that carry each code.
 export class TagMap {
@@ -43,10 +56,10 @@ export class TagMap {
       }
       if (n > maxTags) return err(Status.VarLimitExceeded);
       const codes = new Array<TagCode>(n);
-      const next = readN(raw, p, n, codes);
-      if (next === undefined || map.setTags(e, codes) === undefined) {
-        return err(Status.InvalidMessage);
-      }
+      const [next, readSt] = readN(raw, p, n, codes);
+      if (readSt !== Status.Success) return err(readSt);
+      const [, tagSt] = map.setTags(e, codes);
+      if (tagSt !== Status.Success) return err(tagSt);
       p = next;
     }
     if (p !== raw.length) return err(Status.InvalidMessage);
@@ -86,11 +99,23 @@ export class TagMap {
     return this.#byTag.get(t);
   }
 
-  // setTags stores the tag codes on ent e, appending when e is num.
-  setTags(e: EntIndex, t: TagCode[]): EntIndex | undefined {
-    if (!Number.isInteger(e) || e < 0 || e > this.#numEnts) return undefined;
-    if (e === this.#numEnts && this.#numEnts >= this.maxEnts) return undefined;
-    if (t.length > this.maxTags) return undefined;
+  // grow sets num to at least n. A gap has no tags, and n past maxEnts is VarLimitExceeded.
+  grow(n: number): Status {
+    if (!Number.isInteger(n) || n < 0) return Status.InvalidParam;
+    if (n > this.maxEnts) return Status.VarLimitExceeded;
+    if (n > this.#numEnts) this.#numEnts = n;
+    return Status.Success;
+  }
+
+  // setTags stores the codes on ent e, appending when e is num. A bad e is OutOfBounds, and past a cap is VarLimitExceeded.
+  setTags(e: EntIndex, t: TagCode[]): ValStat<EntIndex> {
+    if (!Number.isInteger(e) || e < 0 || e > this.#numEnts) {
+      return err(Status.OutOfBounds);
+    }
+    if (e === this.#numEnts && this.#numEnts >= this.maxEnts) {
+      return err(Status.VarLimitExceeded);
+    }
+    if (t.length > this.maxTags) return err(Status.VarLimitExceeded);
     const next: TagCode[] = [];
     for (const c of t) {
       if (next.indexOf(c) < 0) next.push(c);
@@ -119,6 +144,21 @@ export class TagMap {
       }
       ents.push(e);
     }
-    return e;
+    return ok(e);
+  }
+
+  // internTags maps tag values to codes in dict. Non-strings, empties, and later duplicates are dropped.
+  internTags(tags: unknown, dict: StrDict): ValStat<TagCode[]> {
+    const names = tagNames(tags);
+    if (names.length > this.maxTags) return err(Status.VarLimitExceeded);
+
+    // A full dict is VarLimitExceeded. Names already stored keep their codes.
+    const codes: TagCode[] = [];
+    for (const s of names) {
+      const [c, addSt] = dict.add(s);
+      if (addSt !== Status.Success) return err(addSt);
+      codes.push(c);
+    }
+    return ok(codes);
   }
 }

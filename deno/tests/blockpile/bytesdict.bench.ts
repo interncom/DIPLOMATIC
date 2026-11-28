@@ -79,8 +79,8 @@ Deno.bench("BytesDict.idx miss", () => {
 });
 
 Deno.bench("BytesDict.add hit", () => {
-  const i = dict.add(hit);
-  if (i === undefined) throw new Error("add");
+  const [i, st] = dict.add(hit);
+  if (st !== Status.Success) throw new Error("add");
   keep(i);
 });
 
@@ -109,7 +109,7 @@ Deno.bench("BytesDict.add new", () => {
   fresh[14] = (freshN >>> 16) & 0xff;
   fresh[15] = (freshN >>> 24) & 0xff;
   freshN++;
-  const i = dict.add(fresh);
-  if (i === undefined) throw new Error("add");
+  const [i, st] = dict.add(fresh);
+  if (st !== Status.Success) throw new Error("add");
   keep(i);
 });

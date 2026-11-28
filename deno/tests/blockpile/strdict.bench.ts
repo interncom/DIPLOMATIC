@@ -28,7 +28,8 @@ function strings(num: number, prefix: string): string[] {
 function fill(strs: string[], maxEntries: number): StrDict {
   const dict = new StrDict(blockSoftMaxLen, maxEntries);
   for (const s of strs) {
-    if (dict.add(s) === undefined) throw new Error("fill");
+    const [, st] = dict.add(s);
+    if (st !== Status.Success) throw new Error("fill");
   }
   return dict;
 }
@@ -83,8 +84,8 @@ Deno.bench("StrDict.idx miss", () => {
 });
 
 Deno.bench("StrDict.add hit", () => {
-  const i = dict.add(hit);
-  if (i === undefined) throw new Error("add");
+  const [i, st] = dict.add(hit);
+  if (st !== Status.Success) throw new Error("add");
   keep(i);
 });
 
@@ -111,8 +112,8 @@ Deno.bench(`StrDict.open ${million}`, bulkOpts, () => {
 // add new runs last. Each call builds one string and inserts it.
 let freshN = 0;
 Deno.bench("StrDict.add new", () => {
-  const i = dict.add("n" + freshN);
-  if (i === undefined) throw new Error("add");
+  const [i, st] = dict.add("n" + freshN);
+  if (st !== Status.Success) throw new Error("add");
   keep(i);
   freshN++;
 });

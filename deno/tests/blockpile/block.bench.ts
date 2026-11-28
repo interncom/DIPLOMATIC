@@ -26,7 +26,8 @@ repl[0] = 2;
 function fill(): Block {
   const block = new Block();
   for (let i = 0; i < blockEntryMaxNum; i++) {
-    if (block.append(row) === undefined) throw new Error("block setup");
+    const [, st] = block.append(row);
+    if (st !== Status.Success) throw new Error("block setup");
   }
   return block;
 }
@@ -43,14 +44,15 @@ const bytes = packed[0];
 let grow = new Block();
 
 Deno.bench("Block.append", () => {
-  const i = grow.append(row);
-  if (i !== undefined) {
+  const [i, st] = grow.append(row);
+  if (st === Status.Success) {
     keep(i);
     return;
   }
+  if (st !== Status.VarLimitExceeded) throw new Error("append");
   grow = new Block();
-  const restarted = grow.append(row);
-  if (restarted === undefined) throw new Error("append");
+  const [restarted, rst] = grow.append(row);
+  if (rst !== Status.Success) throw new Error("append");
   keep(restarted);
 });
 
@@ -61,8 +63,8 @@ Deno.bench("Block.get", () => {
 });
 
 Deno.bench("Block.modify", () => {
-  const i = block.modify(at, repl);
-  if (i === undefined) throw new Error("modify");
+  const [i, st] = block.modify(at, repl);
+  if (st !== Status.Success) throw new Error("modify");
   keep(i);
 });
 

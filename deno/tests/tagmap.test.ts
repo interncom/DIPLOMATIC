@@ -1,11 +1,13 @@
 // TagMap stores each ent's tag codes as unsigned varints, and its codec stores a count directory.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { varU32Bytes, writeVarU32 } from "../../shared/blockpile/bytes.ts";
 import {
   tagMapEntMaxNum,
   tagMapTagsMaxNum,
 } from "../../shared/blockpile/consts.ts";
+import { StrDict } from "../../shared/blockpile/strdict.ts";
 import { TagMap } from "../../shared/blockpile/tagmap.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { tagMapCodec } from "../../shared/codecs/tagmap.ts";
@@ -50,10 +52,10 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(map.maxEnts, tagMapEntMaxNum);
   assertEquals(map.maxTags, tagMapTagsMaxNum);
   assertEquals(map.num, 0);
-  assertEquals(map.setTags(0, [1, 2]), 0);
-  assertEquals(map.setTags(1, []), 1);
-  assertEquals(map.setTags(2, [2, 0xffffffff]), 2);
-  assertEquals(map.setTags(3, [1, 2]), 3);
+  assertEquals(must(map.setTags(0, [1, 2])), 0);
+  assertEquals(must(map.setTags(1, [])), 1);
+  assertEquals(must(map.setTags(2, [2, 0xffffffff])), 2);
+  assertEquals(must(map.setTags(3, [1, 2])), 3);
   assertEquals(map.num, 4);
   assertEquals(codesOf(map, 0), [1, 2]);
   assertEquals(codesOf(map, 1), undefined);
@@ -72,52 +74,92 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(map.getEnts(1.5), undefined);
 
   // A repeated code is stored once.
-  assertEquals(map.setTags(4, [4, 4, 5]), 4);
+  assertEquals(must(map.setTags(4, [4, 4, 5])), 4);
   assertEquals(codesOf(map, 4), [4, 5]);
   assertEquals(entsOf(map, 4), [4]);
   assertEquals(entsOf(map, 5), [4]);
 
   // Any number is stored. open is what turns a disk varint into a number.
-  assertEquals(map.setTags(5, [-1, 1.5]), 5);
+  assertEquals(must(map.setTags(5, [-1, 1.5])), 5);
   assertEquals(codesOf(map, 5), [-1, 1.5]);
   assertEquals(entsOf(map, -1), [5]);
   assertEquals(entsOf(map, 1.5), [5]);
 
   // Too many codes do not append. A full map does not either.
   const small = new TagMap(2, 2);
-  assertEquals(small.setTags(0, [1, 2, 3]), undefined);
+  assertEquals(small.setTags(0, [1, 2, 3]), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
   assertEquals(small.num, 0);
-  assertEquals(small.setTags(0, [1]), 0);
-  assertEquals(small.setTags(1, [2]), 1);
-  assertEquals(small.setTags(2, [3]), undefined);
+  assertEquals(must(small.setTags(0, [1])), 0);
+  assertEquals(must(small.setTags(1, [2])), 1);
+  assertEquals(small.setTags(2, [3]), [undefined, Status.VarLimitExceeded]);
   assertEquals(small.num, 2);
   assertEquals(small.getEnts(3), undefined);
   assertEquals(codesOf(small, 0), [1]);
 
   // setTags drops the ent from its old tags and records the new ones.
-  assertEquals(map.setTags(3, [9]), 3);
+  assertEquals(must(map.setTags(3, [9])), 3);
   assertEquals(entsOf(map, 1), [0]);
   assertEquals(entsOf(map, 2), [0, 2]);
   assertEquals(entsOf(map, 9), [3]);
   assertEquals(codesOf(map, 3), [9]);
-  assertEquals(map.setTags(3, [1]), 3);
+  assertEquals(must(map.setTags(3, [1])), 3);
   assertEquals(entsOf(map, 1), [0, 3]);
   assertEquals(map.getEnts(9), undefined);
-  assertEquals(map.setTags(0, []), 0);
+  assertEquals(must(map.setTags(0, [])), 0);
   assertEquals(codesOf(map, 0), undefined);
   assertEquals(entsOf(map, 1), [3]);
   assertEquals(entsOf(map, 2), [2]);
-  assertEquals(map.setTags(2, [2, 7, 7]), 2);
+  assertEquals(must(map.setTags(2, [2, 7, 7])), 2);
   assertEquals(codesOf(map, 2), [2, 7]);
   assertEquals(entsOf(map, 2), [2]);
   assertEquals(entsOf(map, 7), [2]);
   assertEquals(codesOf(map, 4), [4, 5]);
 
-  assertEquals(map.setTags(9, [1]), undefined);
-  assertEquals(map.setTags(-1, [1]), undefined);
-  assertEquals(map.setTags(0.5, [1]), undefined);
+  assertEquals(map.setTags(9, [1]), [undefined, Status.OutOfBounds]);
+  assertEquals(map.setTags(-1, [1]), [undefined, Status.OutOfBounds]);
+  assertEquals(map.setTags(0.5, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(codesOf(map, 4), [4, 5]);
   assertEquals(entsOf(map, 4), [4]);
+});
+
+Deno.test("TagMap internTags drops blanks and maps names to codes", () => {
+  const map = new TagMap(4, 2);
+  const dict = new StrDict();
+  assertEquals(must(map.internTags(["a", "", "b", "a", 1], dict)), [0, 1]);
+  assertEquals(dict.get(0), "a");
+  assertEquals(dict.get(1), "b");
+  assertEquals(must(map.internTags(["b", "a"], dict)), [1, 0]);
+  assertEquals(must(map.internTags("nope", dict)), []);
+  assertEquals(map.internTags(["c", "d", "e"], dict), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
+  assertEquals(dict.get(2), undefined);
+
+  const full = new StrDict(blockSoftMaxLen, 1);
+  assertEquals(must(full.add("a")), 0);
+  assertEquals(map.internTags(["b"], full), [
+    undefined,
+    Status.VarLimitExceeded,
+  ]);
+  assertEquals(full.idx("b"), undefined);
+});
+
+Deno.test("TagMap grow covers a hole that has no tags", () => {
+  const map = new TagMap();
+  assertEquals(map.grow(2), Status.Success);
+  assertEquals(map.num, 2);
+  assertEquals(map.count(1), 0);
+  assertEquals(map.getTags(1), undefined);
+  assertEquals(must(map.setTags(1, [3])), 1);
+  assertEquals(codesOf(map, 1), [3]);
+  assertEquals(map.grow(2), Status.Success);
+  assertEquals(map.grow(-1), Status.InvalidParam);
+  assertEquals(map.grow(map.maxEnts + 1), Status.VarLimitExceeded);
+  assertEquals(map.num, 2);
 });
 
 Deno.test("TagMap open decodes varints and indexes a shared tag once per ent", () => {
@@ -192,13 +234,13 @@ Deno.test("TagMap open decodes varints and indexes a shared tag once per ent", (
 Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents", () => {
   const map = new TagMap();
   const codes = [3, 4];
-  assertEquals(map.setTags(0, codes), 0);
+  assertEquals(must(map.setTags(0, codes)), 0);
   codes[0] = 9;
   assertEquals(codesOf(map, 0), [3, 4]);
-  assertEquals(map.setTags(1, [3]), 1);
-  assertEquals(map.setTags(2, [8]), 2);
+  assertEquals(must(map.setTags(1, [3])), 1);
+  assertEquals(must(map.setTags(2, [8])), 2);
 
-  assertEquals(map.setTags(0, [5, 5, 6]), 0);
+  assertEquals(must(map.setTags(0, [5, 5, 6])), 0);
   assertEquals(codesOf(map, 0), [5, 6]);
   assertEquals(codesOf(map, 1), [3]);
   assertEquals(codesOf(map, 2), [8]);
@@ -208,7 +250,7 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
   assertEquals(entsOf(map, 6), [0]);
 
   // Clearing the middle ent leaves the others.
-  assertEquals(map.setTags(1, []), 1);
+  assertEquals(must(map.setTags(1, [])), 1);
   assertEquals(map.getTags(1), undefined);
   assertEquals(codesOf(map, 2), [8]);
   assertEquals(map.getEnts(3), undefined);
@@ -219,7 +261,7 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
   const held = map.getTags(2);
   if (held === undefined) throw new Error("missing");
   assertEquals(Array.from(held), [8]);
-  assertEquals(map.setTags(2, [1]), 2);
+  assertEquals(must(map.setTags(2, [1])), 2);
   assertEquals(Array.from(held), [8]);
   assertEquals(codesOf(map, 2), [1]);
   assertEquals(map.getEnts(8), undefined);
@@ -228,9 +270,9 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
 
 Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   const map = new TagMap();
-  map.setTags(0, [1, 2]);
-  map.setTags(1, []);
-  map.setTags(2, [0x01020304]);
+  must(map.setTags(0, [1, 2]));
+  must(map.setTags(1, []));
+  must(map.setTags(2, [0x01020304]));
   const codec = tagMapCodec();
   const bytes = must(encodeStruct(codec, map));
   assertEquals(
@@ -270,7 +312,7 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   const wide = new TagMap();
   const span = new Array<number>(128);
   for (let i = 0; i < span.length; i++) span[i] = i;
-  wide.setTags(0, span);
+  must(wide.setTags(0, span));
   const packed = must(encodeStruct(codec, wide));
   assertEquals(
     packed.subarray(0, 5),
@@ -314,7 +356,7 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   assertEquals(big, undefined);
 
   const grown = new TagMap(4, 4);
-  grown.setTags(0, [1, 2, 3]);
+  must(grown.setTags(0, [1, 2, 3]));
   const [enc, est] = encodeStruct(tagMapCodec(4, 2), grown);
   assertEquals(est, Status.VarLimitExceeded);
   assertEquals(enc, undefined);

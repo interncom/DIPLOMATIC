@@ -558,3 +558,72 @@ Deno.test("PileDB checksum covers live rows and tombstones", async () => {
   if (headOnly === undefined) throw new Error("head");
   assertEquals(bytesEqual(headOnly, tomb), true);
 });
+
+Deno.test("PileDB clear drops live rows, tombstones, and bare pids", async () => {
+  const db = new PileDB();
+  const note = eidAt(1, 1_000);
+  const task = eidAt(2, 2_000);
+  const bare = eidAt(3, 3_000);
+  const stored = await db.apply([
+    {
+      eid: note,
+      off: 10,
+      ctr: 1,
+      type: "note",
+      tags: ["a"],
+      body: new Uint8Array([1]),
+    },
+    {
+      eid: task,
+      off: 20,
+      ctr: 1,
+      type: "task",
+      pid: bare,
+      body: new Uint8Array([2]),
+    },
+  ]);
+  assertEquals(stored.stats, [Status.Success, Status.Success]);
+  const killed = await db.apply([{ eid: note, off: 30, ctr: 2 }]);
+  assertEquals(killed.stats, [Status.Success]);
+
+  assertEquals(await db.clear(), Status.Success);
+  assertEquals(db.eids.num, 0);
+  assertEquals(db.eids.idx(bare), undefined);
+  assertEquals(db.typDict.idx("note"), undefined);
+  assertEquals(db.tagDict.idx("a"), undefined);
+  assertEquals(db.tags.num, 0);
+  assertEquals(db.blocks.length, 0);
+  assertEquals(db.blockMap.get(0), undefined);
+  assertEquals(db.crds.num, 0);
+  assertEquals(db.upds.num, 0);
+  assertEquals(db.pids.num, 0);
+  assertEquals(db.typs.num, 0);
+  assertEquals(db.ctrs.num, 0);
+
+  const [ent, entSt] = await db.getEnt(note);
+  assertEquals(entSt, Status.Success);
+  assertEquals(ent, undefined);
+  const [row, rowSt] = await db.getRow(note);
+  assertEquals(rowSt, Status.Success);
+  assertEquals(row, undefined);
+  const [list, listSt] = await db.getEntities({ type: "task" });
+  assertEquals(listSt, Status.Success);
+  assertEquals(list, []);
+  const [n, nSt] = await db.countEntities({ type: "task" });
+  assertEquals(nSt, Status.Success);
+  assertEquals(n, 0);
+  const [sum, sumSt] = await db.checksum(crypto);
+  const blank = await crypto.blake3(new Uint8Array(0));
+  assertEquals(sumSt, Status.Success);
+  if (sum === undefined) throw new Error("sum");
+  assertEquals(bytesEqual(sum, blank), true);
+
+  const again = await db.apply([
+    { eid: note, off: 10, ctr: 1, type: "note", body: new Uint8Array([9]) },
+  ]);
+  assertEquals(again.stats, [Status.Success]);
+  assertEquals(db.eids.idx(note), 0);
+  const [back, backSt] = await db.getEnt(note);
+  assertEquals(backSt, Status.Success);
+  assertEquals(back?.body, new Uint8Array([9]));
+});

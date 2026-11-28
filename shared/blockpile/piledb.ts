@@ -166,30 +166,30 @@ export class PileDB {
 
   // Dictionaries for numerically coding strings, etc...
   // eids holds the raw entity ids. Index i is the eid index.
-  readonly eids = new BytesDict();
+  eids = new BytesDict();
   // typDict means the type strings typs stores as indexes.
-  readonly typDict = new StrDict();
+  typDict = new StrDict();
   // tagDict means the tag strings tags stores as codes.
-  readonly tagDict = new StrDict();
+  tagDict = new StrDict();
 
   // blocks holds the ent body data chunked together into blocks, in block-index order.
-  readonly blocks: Block[] = [];
+  blocks: Block[] = [];
   // blockMap locates where each eid index sits in blocks.
-  readonly blockMap = new BlockMap();
+  blockMap = new BlockMap();
 
   // Head columns.
   // crds holds each ent's created time, eight bytes, milliseconds. A new slot is 0.
-  readonly crds = new Column(clkBytes);
+  crds = new Column(clkBytes);
   // upds holds each ent's updated time, eight bytes, milliseconds. A new slot is 0.
-  readonly upds = new Column(clkBytes);
+  upds = new Column(clkBytes);
   // pids holds each ent's parent (if any), as an index into eids. A new slot is absent.
-  readonly pids = new Column(4, noneIdx);
+  pids = new Column(4, noneIdx);
   // typs holds each ent's type, as an index into typDict. A new slot is absent.
-  readonly typs = new Column(4, noneIdx);
+  typs = new Column(4, noneIdx);
   // ctrs holds each ent's message counter, four bytes. A new slot is 0.
-  readonly ctrs = new Column(4);
+  ctrs = new Column(4);
   // tags holds each ent's tag codes. A code is an index into tagDict.
-  readonly tags = new TagMap();
+  tags = new TagMap();
 
   // apply stores each op. The body goes in a block. The other fields go in the columns.
   // An older time is NoChange. An equal time applies when its counter is greater.
@@ -200,6 +200,22 @@ export class PileDB {
     const eids: EntityID[] = [];
     for (const op of ops) stats.push(this.#applyOne(op, types, eids));
     return { stats, types, eids };
+  }
+
+  // clear drops every head, dict, body, and tombstone.
+  async clear(): Promise<Status> {
+    this.eids = new BytesDict();
+    this.typDict = new StrDict();
+    this.tagDict = new StrDict();
+    this.blocks = [];
+    this.blockMap = new BlockMap();
+    this.crds = new Column(clkBytes);
+    this.upds = new Column(clkBytes);
+    this.pids = new Column(4, noneIdx);
+    this.typs = new Column(4, noneIdx);
+    this.ctrs = new Column(4);
+    this.tags = new TagMap();
+    return Status.Success;
   }
 
   // getEnt returns the live ent, or undefined when eid is missing or deleted.

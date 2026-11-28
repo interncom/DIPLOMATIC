@@ -6,7 +6,7 @@ import { bytesDictCodec } from "../../../shared/codecs/bytesdict.ts";
 import { Status } from "../../../shared/consts.ts";
 
 const width = 16;
-const codec = bytesDictCodec(width);
+const codec = bytesDictCodec();
 const million = 1_000_000;
 const bulkOpts = { n: 5, warmup: 1 };
 const at = 123_456;
@@ -44,9 +44,10 @@ function packIds(num: number, mark: number): Uint8Array {
 }
 
 const packed = packIds(million, 1);
+const lengths = new Array<number>(million).fill(width);
 const hit = packed.subarray(at * width, at * width + width);
 const miss = idAt(0, 2);
-const [dict, dst] = BytesDict.open(width, packed);
+const [dict, dst] = BytesDict.open(lengths, packed);
 if (dst !== Status.Success || dict === undefined) {
   throw new Error("bytesdict 1mm setup");
 }
@@ -84,7 +85,7 @@ Deno.bench("BytesDict.add hit", () => {
 });
 
 Deno.bench(`BytesDict.open ${million}`, bulkOpts, () => {
-  const [out, ost] = BytesDict.open(width, packed);
+  const [out, ost] = BytesDict.open(lengths, packed);
   if (ost !== Status.Success || out === undefined) throw new Error("open");
   keep(out.idx(hit) ?? -1);
 });

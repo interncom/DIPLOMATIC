@@ -1,30 +1,56 @@
-// Encodes a BytesDict as packed fixed-width entries.
+// Encodes a BytesDict as a length directory, then the packed entries.
 
+import { varU32MaxBytes, writeVarU32 } from "../blockpile/bytes.ts";
 import { BytesDict } from "../blockpile/bytesdict.ts";
 import { ICodecStruct } from "../codec.ts";
 import { Status } from "../consts.ts";
 import { err } from "../valstat.ts";
 
-// bytesDictCodec reads and writes a BytesDict of the given width.
-// The bytes are the entries, back to back, with no count prefix.
-// A length that is not a multiple of width is InvalidMessage.
-export function bytesDictCodec(width: number): ICodecStruct<BytesDict> {
+// bytesDictCodec reads and writes one BytesDict.
+// The directory is a count, then each entry's byte length.
+// The payload is the entries, back to back.
+export function bytesDictCodec(): ICodecStruct<BytesDict> {
   return {
     encode(enc, dict) {
-      if (width < 1 || dict.width !== width) return Status.InvalidParam;
-      enc.writeBytes(dict.bytes());
+      // One buffer for the directory. Each varint is at most varU32MaxBytes.
+      const dir = new Uint8Array((dict.num + 1) * varU32MaxBytes);
+      let p = writeVarU32(dir, 0, dict.num);
+      for (let i = 0; i < dict.num; i++) {
+        const n = dict.len(i);
+        if (n === undefined) return Status.InvalidMessage;
+        p += writeVarU32(dir, p, n);
+      }
+
+      enc.writeBytes(dir.subarray(0, p));
+      enc.writeBytes(dict.bytes(), { zeroCopy: true });
       return Status.Success;
     },
 
     decode(dec) {
-      if (width < 1) return err(Status.InvalidParam);
-      const n = dec.remaining();
-      if (n % width !== 0) return err(Status.InvalidMessage);
+      const [num, sn] = dec.readVarInt(varU32MaxBytes);
+      if (sn !== Status.Success) return err(sn);
+      if (num === undefined || !Number.isInteger(num) || num < 0) {
+        return err(Status.InvalidMessage);
+      }
+
+      // Read the directory and sum the entry lengths.
+      const lengths: number[] = [];
+      let sum = 0;
+      for (let i = 0; i < num; i++) {
+        const [n, st] = dec.readVarInt(varU32MaxBytes);
+        if (st !== Status.Success) return err(st);
+        if (n === undefined || !Number.isInteger(n) || n < 0) {
+          return err(Status.InvalidMessage);
+        }
+        lengths.push(n);
+        sum += n;
+      }
 
       // View the packed entries. open keeps that view.
-      const [raw, st] = dec.readBytes(n, { zeroCopy: true });
+      const [raw, st] = dec.readBytes(sum, { zeroCopy: true });
       if (st !== Status.Success) return err(st);
-      return BytesDict.open(width, raw);
+      if (raw === undefined) return err(Status.InvalidMessage);
+      return BytesDict.open(lengths, raw);
     },
   };
 }

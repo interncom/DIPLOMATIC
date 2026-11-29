@@ -1,11 +1,19 @@
 // BytesDict indexes byte strings of any length, and its codec stores a directory.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { putU32 } from "../../shared/blockpile/bytes.ts";
 import { BytesDict } from "../../shared/blockpile/bytesdict.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { bytesDictCodec } from "../../shared/codecs/bytesdict.ts";
 import { Status } from "../../shared/consts.ts";
 import { ValStat } from "../../shared/valstat.ts";
+
+// orderOf encodes idxs as little-endian u32s.
+function orderOf(idxs: number[]): Uint8Array {
+  const raw = new Uint8Array(idxs.length * 4);
+  for (let i = 0; i < idxs.length; i++) putU32(raw, i * 4, idxs[i] ?? 0);
+  return raw;
+}
 
 // must returns the success value.
 // must throws when that value is missing.
@@ -59,48 +67,76 @@ Deno.test("BytesDict add copies a view out of a larger buffer", () => {
 
 Deno.test("BytesDict open indexes each span, including high bytes", () => {
   const raw = new Uint8Array([0x00, 0x80, 0x81, 0xff]);
-  const dict = must(BytesDict.open([1, 2, 1], raw));
+  const dict = must(BytesDict.open([1, 2, 1], raw, orderOf([0, 1, 2])));
   assertEquals(dict.idx(new Uint8Array([0x00])), 0);
   assertEquals(dict.idx(new Uint8Array([0x80, 0x81])), 1);
   assertEquals(dict.idx(new Uint8Array([0xff])), 2);
   assertEquals(dict.get(1), new Uint8Array([0x80, 0x81]));
   assertEquals(dict.bytes(), raw);
 
-  const [dup, dst] = BytesDict.open([1, 1], new Uint8Array([0x0a, 0x0a]));
-  assertEquals(dst, Status.InvalidMessage);
-  assertEquals(dup, undefined);
-  const [short, sst] = BytesDict.open([2], new Uint8Array([0x0a]));
+  const [twice, tst] = BytesDict.open(
+    [1, 1],
+    new Uint8Array([0x0a, 0x0a]),
+    orderOf([0, 0]),
+  );
+  assertEquals(tst, Status.InvalidMessage);
+  assertEquals(twice, undefined);
+  const noneOrder = new Uint8Array();
+  const [short, sst] = BytesDict.open([2], new Uint8Array([0x0a]), noneOrder);
   assertEquals(sst, Status.InvalidMessage);
   assertEquals(short, undefined);
-  const [extra, est] = BytesDict.open([1], new Uint8Array([0x0a, 0x0b]));
+  const [extra, est] = BytesDict.open(
+    [1],
+    new Uint8Array([0x0a, 0x0b]),
+    noneOrder,
+  );
   assertEquals(est, Status.InvalidMessage);
   assertEquals(extra, undefined);
-  const [neg, nst] = BytesDict.open([-1], new Uint8Array());
+  const [neg, nst] = BytesDict.open([-1], new Uint8Array(), noneOrder);
   assertEquals(nst, Status.InvalidMessage);
   assertEquals(neg, undefined);
   const hole: number[] = [];
   hole.length = 1;
-  const [gap, gst] = BytesDict.open(hole, new Uint8Array(0));
+  const [gap, gst] = BytesDict.open(hole, new Uint8Array(0), noneOrder);
   assertEquals(gst, Status.InvalidMessage);
   assertEquals(gap, undefined);
-  const none = must(BytesDict.open([], new Uint8Array()));
+  const none = must(BytesDict.open([], new Uint8Array(), noneOrder));
   assertEquals(none.get(0), undefined);
   assertEquals(none.num, 0);
 });
 
-Deno.test("bytesDictCodec is a length directory then the entries", () => {
+Deno.test("bytesDictCodec is a directory, the entries, then the key order", () => {
   const dict = new BytesDict();
   dict.add(new Uint8Array([0x0a, 0x0b]));
   dict.add(new Uint8Array([0x0c]));
   const codec = bytesDictCodec();
   const bytes = must(encodeStruct(codec, dict));
-  assertEquals(bytes, new Uint8Array([0x02, 0x02, 0x01, 0x0a, 0x0b, 0x0c]));
+  assertEquals(
+    bytes,
+    new Uint8Array([
+      0x02,
+      0x02,
+      0x01,
+      0x0a,
+      0x0b,
+      0x0c,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+    ]),
+  );
   const out = must(new Decoder(bytes).readStruct(codec));
   assertEquals(out.idx(new Uint8Array([0x0c])), 1);
   assertEquals(out.get(0), new Uint8Array([0x0a, 0x0b]));
   assertEquals(out.len(1), 1);
   assertEquals(out.bytes(), new Uint8Array([0x0a, 0x0b, 0x0c]));
   assertEquals(out.bytes().buffer === bytes.buffer, true);
+  assertEquals(out.keyOrder(), dict.keyOrder());
 });
 
 Deno.test("bytesDictCodec round-trips an empty dict and a 16-byte id", () => {
@@ -118,7 +154,8 @@ Deno.test("bytesDictCodec round-trips an empty dict and a 16-byte id", () => {
   const bytes = must(encodeStruct(codec, dict));
   assertEquals(bytes[0], 1);
   assertEquals(bytes[1], 16);
-  assertEquals(bytes.subarray(2), id);
+  assertEquals(bytes.subarray(2, 18), id);
+  assertEquals(bytes.subarray(18), new Uint8Array(4));
   const out = must(new Decoder(bytes).readStruct(codec));
   assertEquals(out.idx(id), 0);
   assertEquals(out.get(0), id);
@@ -136,10 +173,111 @@ Deno.test("bytesDictCodec rejects a broken directory", () => {
   assertEquals(sst, Status.OutOfBounds);
   assertEquals(short, undefined);
 
-  const dup = new Uint8Array([0x02, 0x01, 0x01, 0x0a, 0x0a]);
-  const [d, dst] = new Decoder(dup).readStruct(codec);
-  assertEquals(dst, Status.InvalidMessage);
-  assertEquals(d, undefined);
+  // One entry whose key order is cut off after two of its four bytes.
+  const [ord, ost] = new Decoder(new Uint8Array([0x01, 0x01, 0x0a, 0x00, 0x00]))
+    .readStruct(codec);
+  assertEquals(ost, Status.OutOfBounds);
+  assertEquals(ord, undefined);
+});
+
+Deno.test("bytesDictCodec trusts a saved key order", () => {
+  // Index 0 is 0x02 and index 1 is 0x01, listed in that order.
+  const raw = new Uint8Array([
+    0x02,
+    0x01,
+    0x01,
+    0x02,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+  ]);
+  const out = must(new Decoder(raw).readStruct(bytesDictCodec()));
+  assertEquals(out.num, 2);
+  assertEquals(out.get(0), new Uint8Array([0x02]));
+  assertEquals(out.get(1), new Uint8Array([0x01]));
+
+  // Two identical keys with one index each also load.
+  const dup = new Uint8Array([
+    0x02,
+    0x01,
+    0x01,
+    0x0a,
+    0x0a,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+  ]);
+  const same = must(new Decoder(dup).readStruct(bytesDictCodec()));
+  assertEquals(same.num, 2);
+});
+
+Deno.test("BytesDict open installs the key order from add", () => {
+  const rows = [
+    new Uint8Array([2]),
+    new Uint8Array([1, 0]),
+    new Uint8Array([1]),
+    new Uint8Array([]),
+    new Uint8Array([1, 0, 0xff]),
+  ];
+  const added = new BytesDict();
+  for (const row of rows) assertEquals(must(added.add(row)) >= 0, true);
+  let raw = new Uint8Array();
+  const lengths: number[] = [];
+  for (const row of rows) {
+    const next = new Uint8Array(raw.length + row.length);
+    next.set(raw);
+    next.set(row, raw.length);
+    raw = next;
+    lengths.push(row.length);
+  }
+  const opened = must(BytesDict.open(lengths, raw, added.keyOrder()));
+  assertEquals(opened.keyOrder(), added.keyOrder());
+  for (const row of rows) assertEquals(opened.idx(row), added.idx(row));
+});
+
+Deno.test("bytesDictCodec writes an index past 255 as a little-endian u32", () => {
+  const dict = new BytesDict();
+  const n = 301;
+  for (let i = 0; i < n; i++) {
+    assertEquals(must(dict.add(new Uint8Array([i >> 8, i & 0xff]))), i);
+  }
+  const ord = dict.keyOrder();
+  assertEquals(ord[300 * 4], 0x2c);
+  assertEquals(ord[300 * 4 + 1], 0x01);
+  assertEquals(ord[300 * 4 + 2], 0);
+  assertEquals(ord[300 * 4 + 3], 0);
+
+  const bytes = must(encodeStruct(bytesDictCodec(), dict));
+  const out = must(new Decoder(bytes).readStruct(bytesDictCodec()));
+  assertEquals(out.idx(new Uint8Array([0x01, 0x2c])), 300);
+  assertEquals(out.idx(new Uint8Array([0x00, 0x00])), 0);
+});
+
+Deno.test("bytesDictCodec round-trips keys across a leaf split", () => {
+  const dict = new BytesDict();
+  const n = 1500;
+  for (let i = 0; i < n; i++) {
+    const k = n - 1 - i;
+    assertEquals(must(dict.add(new Uint8Array([k >> 8, k & 0xff]))), i);
+  }
+  const bytes = must(encodeStruct(bytesDictCodec(), dict));
+  const out = must(new Decoder(bytes).readStruct(bytesDictCodec()));
+  assertEquals(out.num, n);
+  assertEquals(out.keyOrder().byteLength, n * 4);
+  assertEquals(out.idx(new Uint8Array([0, 0])), n - 1);
+  assertEquals(out.idx(new Uint8Array([(n - 1) >> 8, (n - 1) & 0xff])), 0);
+  assertEquals(out.idx(new Uint8Array([0xff, 0xff])), undefined);
 });
 
 Deno.test("BytesDict add grows without dropping earlier entries", () => {

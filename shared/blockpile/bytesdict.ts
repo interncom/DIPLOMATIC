@@ -2,65 +2,16 @@
 
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
+import { ByteOrder } from "./byteorder.ts";
 
 // u32Max is the largest length or start that fits in one slot.
 const u32Max = 0xffffffff;
-
-// byteKeyAt means the map key for len bytes at off.
-// Each byte becomes one character, U+0000 through U+00FF.
-// Fifteen and sixteen bytes use one fromCharCode call.
-function byteKeyAt(buf: Uint8Array, off: number, len: number): string {
-  if (len === 15) {
-    return String.fromCharCode(
-      buf[off],
-      buf[off + 1],
-      buf[off + 2],
-      buf[off + 3],
-      buf[off + 4],
-      buf[off + 5],
-      buf[off + 6],
-      buf[off + 7],
-      buf[off + 8],
-      buf[off + 9],
-      buf[off + 10],
-      buf[off + 11],
-      buf[off + 12],
-      buf[off + 13],
-      buf[off + 14],
-    );
-  }
-  if (len === 16) {
-    return String.fromCharCode(
-      buf[off],
-      buf[off + 1],
-      buf[off + 2],
-      buf[off + 3],
-      buf[off + 4],
-      buf[off + 5],
-      buf[off + 6],
-      buf[off + 7],
-      buf[off + 8],
-      buf[off + 9],
-      buf[off + 10],
-      buf[off + 11],
-      buf[off + 12],
-      buf[off + 13],
-      buf[off + 14],
-      buf[off + 15],
-    );
-  }
-  let key = "";
-  const end = off + len;
-  for (let i = off; i < end; i++) key += String.fromCharCode(buf[i]);
-  return key;
-}
 
 // BytesDict assigns each distinct byte string an index.
 // The first entry is 0. A repeat keeps its index.
 // Entries may differ in length, including empty.
 // Iteration yields a view of each entry, in index order.
-// The saved form is a length directory, then the packed bytes.
-// The reverse map is built in memory.
+// The saved form is a length directory, the packed bytes, then the key order.
 export class BytesDict implements Iterable<Uint8Array> {
   // buf holds the packed entries. Spare bytes past end are unused.
   #buf: Uint8Array = new Uint8Array(0);
@@ -72,26 +23,26 @@ export class BytesDict implements Iterable<Uint8Array> {
   #num = 0;
   // end is the next free byte in buf.
   #end = 0;
-  // byBytes means the index of each entry.
-  #byBytes = new Map<string, number>();
+  // order is the index of each entry, sorted by its bytes.
+  #order = new ByteOrder();
+  // keyAt reads entry i for the order. The order stores indexes, not copies.
+  #keyAt = (i: number): Uint8Array | undefined => this.get(i);
 
   // num is how many entries the dict holds.
   get num(): number {
     return this.#num;
   }
 
-  // open views each entry in raw and indexes it.
-  // lengths is each entry's byte length, in order.
-  // A bad length, a short raw, or a duplicate is InvalidMessage.
-  // A length or a start past a u32 is VarLimitExceeded.
+  // open views each entry in raw and installs order, the key order as little-endian u32s.
+  // A bad length, a short raw, or a bad index is InvalidMessage. Past a u32 is VarLimitExceeded.
   static open(
     lengths: readonly number[],
     raw: Uint8Array,
+    order: Uint8Array,
   ): ValStat<BytesDict> {
     const num = lengths.length;
     const off = new Uint32Array(num);
     const lens = new Uint32Array(num);
-    const byBytes = new Map<string, number>();
     let p = 0;
     for (let i = 0; i < num; i++) {
       const n = lengths[i];
@@ -103,12 +54,6 @@ export class BytesDict implements Iterable<Uint8Array> {
       if (!Number.isSafeInteger(next) || next > raw.length) {
         return err(Status.InvalidMessage);
       }
-
-      // Index this span on its own. A single string of raw would stay
-      // alive for as long as the map holds a slice of it.
-      const key = byteKeyAt(raw, p, n);
-      if (byBytes.get(key) !== undefined) return err(Status.InvalidMessage);
-      byBytes.set(key, i);
       off[i] = p;
       lens[i] = n;
       p = next;
@@ -121,7 +66,12 @@ export class BytesDict implements Iterable<Uint8Array> {
     dict.#lens = lens;
     dict.#num = num;
     dict.#end = p;
-    dict.#byBytes = byBytes;
+
+    // Install the saved key order.
+    const [tree, tst] = ByteOrder.open(order, num);
+    if (tst !== Status.Success) return err(tst);
+    if (tree === undefined) return err(Status.InvalidMessage);
+    dict.#order = tree;
     return ok(dict);
   }
 
@@ -133,7 +83,7 @@ export class BytesDict implements Iterable<Uint8Array> {
 
   // idx returns the index of b, or undefined when b is unset.
   idx(b: Uint8Array): number | undefined {
-    return this.#byBytes.get(byteKeyAt(b, 0, b.byteLength));
+    return this.#order.find(b, this.#keyAt);
   }
 
   // get returns a view of the entry at index i, or undefined when i is unset.
@@ -151,13 +101,17 @@ export class BytesDict implements Iterable<Uint8Array> {
     return this.#buf.subarray(0, this.#end);
   }
 
+  // keyOrder returns the indexes sorted by entry bytes, as little-endian u32s.
+  keyOrder(): Uint8Array {
+    return this.#order.indexes();
+  }
+
   // add inserts b and returns its index. A repeat keeps its index. Past a u32 is VarLimitExceeded.
   add(b: Uint8Array): ValStat<number> {
     const n = b.byteLength;
-    const key = byteKeyAt(b, 0, n);
 
     // Return the index when b is already present.
-    const hit = this.#byBytes.get(key);
+    const hit = this.#order.find(b, this.#keyAt);
     if (hit !== undefined) return ok(hit);
     if (n > u32Max || this.#end > u32Max - n) {
       return err(Status.VarLimitExceeded);
@@ -171,9 +125,18 @@ export class BytesDict implements Iterable<Uint8Array> {
     this.#buf.set(b, start);
     this.#off[i] = start;
     this.#lens[i] = n;
-    this.#byBytes.set(key, i);
     this.#end = start + n;
     this.#num = i + 1;
+
+    // Index the new entry. A failure drops the append.
+    const [stored, st] = this.#order.add(i, b, this.#keyAt);
+    if (st !== Status.Success || stored !== i) {
+      this.#num = i;
+      this.#end = start;
+      if (st !== Status.Success) return err(st);
+      if (stored === undefined) return err(Status.InvalidMessage);
+      return ok(stored);
+    }
     return ok(i);
   }
 

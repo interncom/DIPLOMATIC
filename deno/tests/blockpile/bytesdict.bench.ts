@@ -1,4 +1,4 @@
-// Benchmarks one BytesDict op on a 1mm dict, and open plus the codec for all 1mm.
+// Benchmarks one BytesDict op on a 1mm dict, and the codec for all 1mm.
 
 import { BytesDict } from "../../../shared/blockpile/bytesdict.ts";
 import { Decoder, encodeStruct } from "../../../shared/codec.ts";
@@ -29,28 +29,29 @@ function idAt(n: number, mark: number): Uint8Array {
   return b;
 }
 
-// packIds fills one buffer with num distinct width-byte ids.
-function packIds(num: number, mark: number): Uint8Array {
-  const raw = new Uint8Array(num * width);
-  for (let i = 0; i < num; i++) {
-    const off = i * width;
-    raw[off] = mark;
-    raw[off + 12] = i & 0xff;
-    raw[off + 13] = (i >>> 8) & 0xff;
-    raw[off + 14] = (i >>> 16) & 0xff;
-    raw[off + 15] = (i >>> 24) & 0xff;
-  }
-  return raw;
+// fillId writes one little-endian id into scratch. add copies it.
+function fillId(scratch: Uint8Array, n: number, mark: number) {
+  scratch[0] = mark;
+  scratch[12] = n & 0xff;
+  scratch[13] = (n >>> 8) & 0xff;
+  scratch[14] = (n >>> 16) & 0xff;
+  scratch[15] = (n >>> 24) & 0xff;
 }
 
-const packed = packIds(million, 1);
+const scratch = new Uint8Array(width);
+const built = new BytesDict();
+for (let i = 0; i < million; i++) {
+  fillId(scratch, i, 1);
+  const [, st] = built.add(scratch);
+  if (st !== Status.Success) throw new Error("bytesdict 1mm setup");
+}
 const lengths = new Array<number>(million).fill(width);
-const hit = packed.subarray(at * width, at * width + width);
-const miss = idAt(0, 2);
-const [dict, dst] = BytesDict.open(lengths, packed);
+const [dict, dst] = BytesDict.open(lengths, built.bytes(), built.keyOrder());
 if (dst !== Status.Success || dict === undefined) {
   throw new Error("bytesdict 1mm setup");
 }
+const hit = idAt(at, 1);
+const miss = idAt(0, 2);
 const [bytes, bst] = encodeStruct(codec, dict);
 if (bst !== Status.Success || bytes === undefined) {
   throw new Error("bytesdict 1mm encode setup");
@@ -82,12 +83,6 @@ Deno.bench("BytesDict.add hit", () => {
   const [i, st] = dict.add(hit);
   if (st !== Status.Success) throw new Error("add");
   keep(i);
-});
-
-Deno.bench(`BytesDict.open ${million}`, bulkOpts, () => {
-  const [out, ost] = BytesDict.open(lengths, packed);
-  if (ost !== Status.Success || out === undefined) throw new Error("open");
-  keep(out.idx(hit) ?? -1);
 });
 
 Deno.bench(`bytesDictCodec.encode ${million}`, bulkOpts, () => {

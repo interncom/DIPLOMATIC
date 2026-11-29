@@ -26,7 +26,7 @@ export async function saveBytesDict(
   if (pst !== Status.Success) return err(pst);
   if (path === undefined) return err(Status.InvalidParam);
 
-  // Encode the length directory and entries, then write those bytes.
+  // Encode the directory, the entries, and the key order, then write those bytes.
   const [bytes, st] = encodeStruct(bytesdictCodec, dict);
   if (st !== Status.Success) return err(st);
   if (bytes === undefined) return err(Status.InvalidMessage);

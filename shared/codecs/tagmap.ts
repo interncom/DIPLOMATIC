@@ -1,6 +1,6 @@
 // Encodes a TagMap as a tag count per ent, a payload length, then the varints.
 
-import { varU32MaxBytes } from "../blockpile/bytes.ts";
+import { varU32MaxBytes, writeVarU32 } from "../blockpile/bytes.ts";
 import { tagMapEntMaxNum, tagMapTagsMaxNum } from "../blockpile/consts.ts";
 import { TagMap } from "../blockpile/tagmap.ts";
 import { EntIndex } from "../blockpile/types.ts";
@@ -23,17 +23,24 @@ export function tagMapCodec(
       if (map.num > map.maxEnts || map.num > maxEnts) {
         return Status.VarLimitExceeded;
       }
+      // writeVarU32 keeps 32 bits. A longer count does not fit.
+      if (
+        map.num > 0xffffffff || maxTags > 0xffffffff ||
+        map.maxTags > 0xffffffff
+      ) {
+        return Status.VarLimitExceeded;
+      }
 
-      // Write the directory: an ent count, then each tag count.
-      const sn = enc.writeVarInt(map.num, varMaxLen);
-      if (sn !== Status.Success) return sn;
+      // One buffer for the directory. Each varint is at most varU32MaxBytes.
+      const dir = new Uint8Array((map.num + 1) * varU32MaxBytes);
+      let p = writeVarU32(dir, 0, map.num);
       for (let i: EntIndex = 0; i < map.num; i++) {
         const n = map.count(i);
         if (n === undefined) return Status.InvalidMessage;
         if (n > map.maxTags || n > maxTags) return Status.VarLimitExceeded;
-        const st = enc.writeVarInt(n, varMaxLen);
-        if (st !== Status.Success) return st;
+        p += writeVarU32(dir, p, n);
       }
+      enc.writeBytes(dir.subarray(0, p));
 
       // Write the payload length, then the packed varints.
       const raw = map.bytes();

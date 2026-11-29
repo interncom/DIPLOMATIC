@@ -5,6 +5,7 @@ import {
   blockEntryMaxNum,
   blockSoftMaxLen,
 } from "../blockpile/block.ts";
+import { varU32MaxBytes, writeVarU32 } from "../blockpile/bytes.ts";
 import { ICodecStruct } from "../codec.ts";
 import { Status } from "../consts.ts";
 import { err } from "../valstat.ts";
@@ -23,16 +24,20 @@ export function blockCodec(
       if (block.num > block.maxEntries || block.num > maxEntries) {
         return Status.VarLimitExceeded;
       }
+      // writeVarU32 keeps 32 bits. A longer count does not fit.
+      if (block.num > 0xffffffff) return Status.VarLimitExceeded;
 
-      // Write the directory: a count, then each length.
-      const sn = enc.writeVarInt(block.num, varMaxLen);
-      if (sn !== Status.Success) return sn;
+      // One buffer for the directory. Each varint is at most varU32MaxBytes.
+      const dir = new Uint8Array((block.num + 1) * varU32MaxBytes);
+      let p = writeVarU32(dir, 0, block.num);
       for (let i = 0; i < block.num; i++) {
         const n = block.len(i);
         if (n === undefined) return Status.InvalidMessage;
-        const st = enc.writeVarInt(n, varMaxLen);
-        if (st !== Status.Success) return st;
+        // writeVarU32 keeps 32 bits. A longer entry does not fit.
+        if (n > 0xffffffff) return Status.VarLimitExceeded;
+        p += writeVarU32(dir, p, n);
       }
+      enc.writeBytes(dir.subarray(0, p));
 
       // Write each entry's bytes, in order. A 0-length entry has none.
       for (let i = 0; i < block.num; i++) {

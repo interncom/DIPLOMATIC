@@ -1,18 +1,38 @@
-// Block and column files round-trip through a filepath.
+// Pile files round-trip through a filepath.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Block } from "../../shared/blockpile/block.ts";
+import { BlockMap } from "../../shared/blockpile/blockmap.ts";
+import { BytesDict } from "../../shared/blockpile/bytesdict.ts";
 import { Column } from "../../shared/blockpile/column.ts";
 import { tagMapEntMaxNum } from "../../shared/blockpile/consts.ts";
+import { StrDict } from "../../shared/blockpile/strdict.ts";
+import { TagMap } from "../../shared/blockpile/tagmap.ts";
 import {
   IPileStorage,
   loadBlock,
   saveBlock,
 } from "../../shared/blockpile/storage/block.ts";
 import {
+  loadBlockMap,
+  saveBlockMap,
+} from "../../shared/blockpile/storage/blockmap.ts";
+import {
+  loadBytesDict,
+  saveBytesDict,
+} from "../../shared/blockpile/storage/bytesdict.ts";
+import {
   loadColumn,
   saveColumn,
 } from "../../shared/blockpile/storage/column.ts";
+import {
+  loadStrDict,
+  saveStrDict,
+} from "../../shared/blockpile/storage/strdict.ts";
+import {
+  loadTagMap,
+  saveTagMap,
+} from "../../shared/blockpile/storage/tagmap.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
@@ -202,6 +222,171 @@ Deno.test("saveColumn and loadColumn reject a bad name or file", async () => {
   store.files.set("column-upds.col", new Uint8Array([0, 1]));
   assertEquals(
     await loadColumn(store, "upds", 4),
+    [undefined, Status.InvalidMessage],
+  );
+});
+
+Deno.test("saveStrDict and loadStrDict round-trip a string dict", async () => {
+  const store = new MemPileStorage();
+  const typ = new StrDict();
+  assertEquals(typ.add("note"), [0, Status.Success]);
+  assertEquals(typ.add(""), [1, Status.Success]);
+  assertEquals(typ.add("ü"), [2, Status.Success]);
+  const tag = new StrDict();
+  assertEquals(tag.add("a"), [0, Status.Success]);
+
+  assertEquals(await saveStrDict(store, "typ", typ), [
+    undefined,
+    Status.Success,
+  ]);
+  assertEquals(await saveStrDict(store, "tag", tag), [
+    undefined,
+    Status.Success,
+  ]);
+  assertEquals([...store.files.keys()].sort(), [
+    "strdict-tag.str",
+    "strdict-typ.str",
+  ]);
+
+  // The file keeps the strings from save time.
+  assertEquals(typ.add("task"), [3, Status.Success]);
+
+  const [loadedTyp, typSt] = await loadStrDict(store, "typ");
+  assertEquals(typSt, Status.Success);
+  if (loadedTyp === undefined) throw new Error("dict");
+  assertEquals([...loadedTyp], ["note", "", "ü"]);
+  assertEquals(loadedTyp.idx("task"), undefined);
+
+  const [loadedTag, tagSt] = await loadStrDict(store, "tag");
+  assertEquals(tagSt, Status.Success);
+  if (loadedTag === undefined) throw new Error("dict");
+  assertEquals(loadedTag.get(0), "a");
+  assertEquals(loadedTag === tag, false);
+});
+
+Deno.test("saveBytesDict and loadBytesDict round-trip a byte dict", async () => {
+  const store = new MemPileStorage();
+  const eids = new BytesDict();
+  const head = new Uint8Array([1, 2]);
+  assertEquals(eids.add(head), [0, Status.Success]);
+  assertEquals(eids.add(new Uint8Array(0)), [1, Status.Success]);
+  assertEquals(
+    await saveBytesDict(store, "eids", eids),
+    [undefined, Status.Success],
+  );
+  assertEquals([...store.files.keys()], ["bytesdict-eids.byt"]);
+
+  // The file keeps the entries from save time.
+  head[0] = 9;
+  assertEquals(eids.add(new Uint8Array([9])), [2, Status.Success]);
+
+  const [loaded, st] = await loadBytesDict(store, "eids");
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("dict");
+  assertEquals(loaded === eids, false);
+  assertEquals(loaded.num, 2);
+  assertEquals(loaded.get(0), new Uint8Array([1, 2]));
+  assertEquals(loaded.len(1), 0);
+  assertEquals(loaded.idx(new Uint8Array([9])), undefined);
+});
+
+Deno.test("saveBlockMap and loadBlockMap round-trip a block map", async () => {
+  const store = new MemPileStorage();
+  const map = new BlockMap();
+  assertEquals(map.load([6, 4]), [0, Status.Success]);
+  assertEquals(map.place(3, 2, 1), [3, Status.Success]);
+  assertEquals(map.load([9]), [1, Status.Success]);
+  assertEquals(
+    await saveBlockMap(store, "bodies", map),
+    [undefined, Status.Success],
+  );
+  assertEquals([...store.files.keys()], ["blockmap-bodies.map"]);
+
+  // The file keeps the pairs from save time.
+  assertEquals(map.place(5, 0, 0), [5, Status.Success]);
+
+  const [loaded, st] = await loadBlockMap(store, "bodies");
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("map");
+  assertEquals(loaded === map, false);
+  assertEquals(loaded.get(0), [0, 0]);
+  assertEquals(loaded.get(1), [0, 1]);
+  assertEquals(loaded.get(2), undefined);
+  assertEquals(loaded.get(3), [2, 1]);
+  assertEquals(loaded.get(4), [1, 0]);
+  assertEquals(loaded.get(5), undefined);
+  assertEquals(loaded.load([8]), [2, Status.Success]);
+  assertEquals(loaded.get(5), [2, 0]);
+});
+
+Deno.test("saveTagMap and loadTagMap round-trip a tag map", async () => {
+  const store = new MemPileStorage();
+  const tags = new TagMap();
+  assertEquals(tags.setTags(0, [1, 3]), [0, Status.Success]);
+  assertEquals(tags.setTags(2, [1]), [2, Status.Success]);
+  assertEquals(
+    await saveTagMap(store, "tags", tags),
+    [undefined, Status.Success],
+  );
+  assertEquals([...store.files.keys()], ["tagmap-tags.tag"]);
+
+  // The file keeps the codes from save time.
+  assertEquals(tags.setTags(0, [9]), [0, Status.Success]);
+
+  const [loaded, st] = await loadTagMap(store, "tags");
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("map");
+  assertEquals(loaded === tags, false);
+  assertEquals(loaded.num, 3);
+  assertEquals(loaded.getTags(0), [1, 3]);
+  assertEquals(loaded.getTags(1), undefined);
+  assertEquals(loaded.count(1), 0);
+  assertEquals(loaded.getTags(2), [1]);
+  assertEquals(loaded.getEnts(1), [0, 2]);
+  assertEquals(loaded.getEnts(3), [0]);
+});
+
+Deno.test("named pile files reject a bad name or file", async () => {
+  const store = new MemPileStorage();
+  assertEquals(
+    await saveStrDict(store, "", new StrDict()),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await loadBytesDict(store, "Eids"),
+    [undefined, Status.InvalidParam],
+  );
+  assertEquals(
+    await loadBlockMap(store, "bodies"),
+    [undefined, Status.NotFound],
+  );
+  assertEquals(
+    await saveStrDict(store, "typ", new StrDict()),
+    [undefined, Status.Success],
+  );
+  const saved = store.files.get("strdict-typ.str");
+  if (saved === undefined) throw new Error("file");
+  const extra = new Uint8Array(saved.byteLength + 1);
+  extra.set(saved);
+  store.files.set("strdict-typ.str", extra);
+  assertEquals(
+    await loadStrDict(store, "typ"),
+    [undefined, Status.ExtraBodyContent],
+  );
+
+  store.files.set("bytesdict-eids.byt", new Uint8Array([0x01]));
+  assertEquals(
+    await loadBytesDict(store, "eids"),
+    [undefined, Status.InvalidMessage],
+  );
+  store.files.set("blockmap-bodies.map", new Uint8Array([1]));
+  assertEquals(
+    await loadBlockMap(store, "bodies"),
+    [undefined, Status.InvalidMessage],
+  );
+  store.files.set("tagmap-tags.tag", new Uint8Array([0x01]));
+  assertEquals(
+    await loadTagMap(store, "tags"),
     [undefined, Status.InvalidMessage],
   );
 });

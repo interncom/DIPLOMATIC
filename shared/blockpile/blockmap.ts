@@ -2,6 +2,8 @@
 
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
+import { putU32, readU32 } from "./bytes.ts";
+import { tagMapEntMaxNum } from "./consts.ts";
 
 // unsetBlock marks an eid index that has no body yet.
 const unsetBlock = 0xffffffff;
@@ -80,6 +82,43 @@ export class BlockMap {
     this.#slot[idx * 2 + 1] = entry;
     this.#num = idx + 1;
     return ok(idx);
+  }
+
+  // bytes returns the saved form: a little-endian block count, then each pair.
+  bytes(): Uint8Array {
+    // An unset index is 0xffffffff.
+    const raw = new Uint8Array(4 + this.#num * 8);
+    putU32(raw, 0, this.#blocks);
+    for (let i = 0; i < this.#num; i++) {
+      const off = 4 + i * 8;
+      putU32(raw, off, this.#slot[i * 2] ?? 0);
+      putU32(raw, off + 4, this.#slot[i * 2 + 1] ?? 0);
+    }
+    return raw;
+  }
+
+  // open builds a map from the saved form bytes returns.
+  static open(raw: Uint8Array): ValStat<BlockMap> {
+    // A short file or a bad length is InvalidMessage.
+    if (raw.byteLength < 4 || (raw.byteLength - 4) % 8 !== 0) {
+      return err(Status.InvalidMessage);
+    }
+    const blocks = readU32(raw, 0);
+    const num = (raw.byteLength - 4) / 8;
+    if (blocks > tagMapEntMaxNum || num > tagMapEntMaxNum) {
+      return err(Status.VarLimitExceeded);
+    }
+
+    // Copy each pair. Spare slots past num stay unused.
+    const map = new BlockMap(num * 2);
+    map.#blocks = blocks;
+    map.#num = num;
+    for (let i = 0; i < num; i++) {
+      const off = 4 + i * 8;
+      map.#slot[i * 2] = readU32(raw, off);
+      map.#slot[i * 2 + 1] = readU32(raw, off + 4);
+    }
+    return ok(map);
   }
 
   // get returns BlockCoords for idx, or undefined when idx is unset.

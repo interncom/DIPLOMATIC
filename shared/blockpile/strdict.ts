@@ -30,7 +30,7 @@ export class StrDict implements Iterable<string> {
     this.#block = new Block(soft, maxEntries);
   }
 
-  // block is the UTF-8 bytes. Encode it with blockCodec.
+  // block is the UTF-8 bytes. strDictCodec encodes it.
   get block(): Block {
     return this.#block;
   }

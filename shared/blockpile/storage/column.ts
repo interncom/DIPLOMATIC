@@ -6,24 +6,11 @@ import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { Column } from "../column.ts";
 import { IPileStorage } from "./block.ts";
-
-// columnNameMaxLen is the longest column name, in characters.
-const columnNameMaxLen = 32;
+import { pilePath } from "./name.ts";
 
 // columnPath is the filename for name, like column-pids.col.
 function columnPath(name: string): ValStat<string> {
-  // A name is a short lowercase token. Anything else is InvalidParam.
-  if (name.length < 1 || name.length > columnNameMaxLen) {
-    return err(Status.InvalidParam);
-  }
-  for (let c = 0; c < name.length; c++) {
-    const n = name.charCodeAt(c);
-    const digit = n >= 48 && n <= 57;
-    const lower = n >= 97 && n <= 122;
-    if (c === 0 && !lower) return err(Status.InvalidParam);
-    if (!digit && !lower) return err(Status.InvalidParam);
-  }
-  return ok(`column-${name}.col`);
+  return pilePath("column", name, "col");
 }
 
 // saveColumn writes column to the file for name.

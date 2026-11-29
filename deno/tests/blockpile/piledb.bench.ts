@@ -1,9 +1,11 @@
-// Benchmarks PileDB apply, reads, idxs, and checksum on 1mm ents.
+// Benchmarks PileDB apply, reads, idxs, checksum, save, and load on 1mm ents.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
+import { IPileStorage } from "../../../shared/blockpile/storage/block.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
+import { err, ok, ValStat } from "../../../shared/valstat.ts";
 import crypto from "../../src/crypto.ts";
 
 let sink = 0;
@@ -265,4 +267,40 @@ Deno.bench("PileDB.checksum", heavy, async () => {
     throw new Error("sum");
   }
   keep(sum[0] ?? 0);
+});
+
+// MemPileStorage keeps bytes in a map, copying each write.
+class MemPileStorage implements IPileStorage {
+  files = new Map<string, Uint8Array>();
+
+  // write copies bytes at path so a later edit does not change the file.
+  async write(path: string, bytes: Uint8Array): Promise<ValStat<void>> {
+    this.files.set(path, bytes.slice());
+    return ok(undefined);
+  }
+
+  // read returns the bytes at path, or NotFound when path was never written.
+  async read(path: string): Promise<ValStat<Uint8Array>> {
+    const bytes = this.files.get(path);
+    if (bytes === undefined) return err(Status.NotFound);
+    return ok(bytes);
+  }
+}
+
+// pileStore holds the 1mm pile. Load reads the files this save wrote.
+const pileStore = new MemPileStorage();
+const wrote = await list.save(pileStore);
+if (wrote[1] !== Status.Success) throw new Error("save");
+
+Deno.bench("PileDB.save", heavy, async () => {
+  const saved = await list.save(pileStore);
+  if (saved[1] !== Status.Success) throw new Error("save");
+  keep(pileStore.files.size);
+});
+
+Deno.bench("PileDB.load", heavy, async () => {
+  const restored = new PileDB();
+  const readBack = await restored.load(pileStore);
+  if (readBack[1] !== Status.Success) throw new Error("load");
+  keep(restored.eids.num);
 });

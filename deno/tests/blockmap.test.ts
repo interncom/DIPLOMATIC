@@ -33,8 +33,11 @@ Deno.test("BlockMap load records each block's entries in order", () => {
 
 Deno.test("BlockMap place records one index and leaves a hole unset", () => {
   const map = new BlockMap();
+  assertEquals(map.blockHi(), undefined);
   assertEquals(map.place(0, 0, 0), [0, Status.Success]);
+  assertEquals(map.blockHi(), 0);
   assertEquals(map.place(2, 1, 4), [2, Status.Success]);
+  assertEquals(map.blockHi(), 1);
   assertEquals(map.get(0), [0, 0]);
   assertEquals(map.get(1), undefined);
   assertEquals(map.get(2), [1, 4]);

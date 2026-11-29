@@ -1,4 +1,4 @@
-// PileDB apply stores heads in columns and bodies in blocks.
+// PileDB apply stores heads in columns and bodies in blocks. save writes that pile.
 
 import {
   assertEquals,
@@ -7,11 +7,31 @@ import {
 import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
+import { IPileStorage } from "../../shared/blockpile/storage/block.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
 import { checksumEntRevs } from "../../shared/checksum.ts";
 import { clkBytes, Status } from "../../shared/consts.ts";
 import { EntityID, IOp } from "../../shared/types.ts";
+import { err, ok, ValStat } from "../../shared/valstat.ts";
 import crypto from "../src/crypto.ts";
+
+// MemPileStorage keeps bytes in a map, copying each write.
+class MemPileStorage implements IPileStorage {
+  files = new Map<string, Uint8Array>();
+
+  // write copies bytes at path so a later edit does not change the file.
+  async write(path: string, bytes: Uint8Array): Promise<ValStat<void>> {
+    this.files.set(path, bytes.slice());
+    return ok(undefined);
+  }
+
+  // read returns the bytes at path, or NotFound when path was never written.
+  async read(path: string): Promise<ValStat<Uint8Array>> {
+    const bytes = this.files.get(path);
+    if (bytes === undefined) return err(Status.NotFound);
+    return ok(bytes);
+  }
+}
 
 // eidAt builds an eid whose id ends with n and whose created time is ms.
 function eidAt(n: number, ms: number): EntityID {
@@ -626,4 +646,202 @@ Deno.test("PileDB clear drops live rows, tombstones, and bare pids", async () =>
   const [back, backSt] = await db.getEnt(note);
   assertEquals(backSt, Status.Success);
   assertEquals(back?.body, new Uint8Array([9]));
+});
+
+Deno.test("PileDB save and load round-trip the pile", async () => {
+  const store = new MemPileStorage();
+  const empty = new PileDB();
+  assertEquals(await empty.save(store), [undefined, Status.Success]);
+  const dirty = new PileDB();
+  const stray = eidAt(9, 9_000);
+  await dirty.apply([{
+    eid: stray,
+    off: 0,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([7]),
+  }]);
+  assertEquals(await dirty.load(store), [undefined, Status.Success]);
+  assertEquals(dirty.eids.num, 0);
+  assertEquals(dirty.blocks.length, 0);
+  assertEquals(dirty.blockMap.get(0), undefined);
+  assertEquals(dirty.crds.num, 0);
+  assertEquals(dirty.pids.blank, noneIdx);
+  assertEquals(dirty.typs.blank, noneIdx);
+
+  const db = new PileDB();
+  const child = eidAt(3, 3_000);
+  const parent = eidAt(4, 4_000);
+  const gone = eidAt(5, 5_000);
+  const wide = eidAt(6, 6_000);
+  const last = eidAt(7, 7_000);
+  const body = new Uint8Array([8, 9]);
+  const big = new Uint8Array(blockSoftMaxLen);
+  const stored = await db.apply([
+    {
+      eid: child,
+      off: 1,
+      ctr: 1,
+      type: "note",
+      pid: parent,
+      tags: ["a", "", "ü", "a"],
+      body,
+    },
+    { eid: gone, off: 0, ctr: 1, type: "task", body: new Uint8Array([4]) },
+    { eid: wide, off: 0, ctr: 1, type: "note", body: big },
+    { eid: last, off: 2, ctr: 3, type: "note", body: new Uint8Array(0) },
+  ]);
+  assertEquals(stored.stats, [
+    Status.Success,
+    Status.Success,
+    Status.Success,
+    Status.Success,
+  ]);
+  const deleted = await db.apply([{ eid: gone, off: 10, ctr: 2 }]);
+  assertEquals(deleted.stats, [Status.Success]);
+  assertEquals(db.blocks.length, 2);
+  const [sum, sumSt] = await db.checksum(crypto);
+  assertEquals(sumSt, Status.Success);
+  if (sum === undefined) throw new Error("sum");
+
+  assertEquals(await db.save(store), [undefined, Status.Success]);
+  assertEquals([...store.files.keys()].sort(), [
+    "block00000000.blk",
+    "block00000001.blk",
+    "blockmap-bodies.map",
+    "bytesdict-eids.byt",
+    "column-crds.col",
+    "column-ctrs.col",
+    "column-pids.col",
+    "column-typs.col",
+    "column-upds.col",
+    "strdict-tag.str",
+    "strdict-typ.str",
+    "tagmap-tags.tag",
+  ]);
+
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  assertEquals(loaded.eids.num, db.eids.num);
+  assertEquals(loaded.blocks.length, 2);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(child) ?? -1), [0, 0]);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(parent) ?? -1), undefined);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(wide) ?? -1), [0, 2]);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(last) ?? -1), [1, 0]);
+  assertEquals(loaded.pids.getNum(0), loaded.eids.idx(parent));
+  assertEquals(loaded.typs.getNum(loaded.eids.idx(parent) ?? -1), noneIdx);
+  assertEquals(loaded.crds.getNum(loaded.eids.idx(parent) ?? -1), 0);
+  assertEquals(loaded.pids.blank, noneIdx);
+  assertEquals(loaded.typs.blank, noneIdx);
+  assertEquals(loaded.crds.blank, 0);
+
+  const [ent, entSt] = await loaded.getEnt(child);
+  assertEquals(entSt, Status.Success);
+  if (ent === undefined) throw new Error("ent");
+  assertEquals(bytesEqual(ent.eid, child), true);
+  assertEquals(bytesEqual(ent.pid ?? new Uint8Array(), parent), true);
+  assertEquals(ent.tags, ["a", "ü"]);
+  assertEquals(ent.type, "note");
+  assertEquals(ent.createdAt, new Date(3_000));
+  assertEquals(ent.updatedAt, new Date(3_001));
+  assertEquals(ent.ctr, 1);
+  assertEquals(ent.body, new Uint8Array([8, 9]));
+  assertStrictEquals(ent.body, bodyAt(loaded, 0));
+
+  const [bare, bareSt] = await loaded.getRow(parent);
+  assertEquals(bareSt, Status.Success);
+  assertEquals(bare, undefined);
+  const [tomb, tombSt] = await loaded.getRow(gone);
+  assertEquals(tombSt, Status.Success);
+  assertEquals(tomb, { eid: gone, updatedAt: new Date(5_010), ctr: 2 });
+  const [live, liveSt] = await loaded.getEnt(gone);
+  assertEquals(liveSt, Status.Success);
+  assertEquals(live, undefined);
+
+  const [emptyBody, emptyBodySt] = await loaded.getEnt(last);
+  assertEquals(emptyBodySt, Status.Success);
+  if (emptyBody === undefined) throw new Error("empty");
+  assertEquals(emptyBody.body.byteLength, 0);
+  assertEquals(emptyBody.ctr, 3);
+  const [wideEnt, wideSt] = await loaded.getEnt(wide);
+  assertEquals(wideSt, Status.Success);
+  if (wideEnt === undefined) throw new Error("wide");
+  assertEquals(wideEnt.body.byteLength, blockSoftMaxLen);
+  assertEquals(wideEnt.body[0], 0);
+
+  const [loadedSum, loadedSumSt] = await loaded.checksum(crypto);
+  assertEquals(loadedSumSt, Status.Success);
+  if (loadedSum === undefined) throw new Error("loaded");
+  assertEquals(bytesEqual(loadedSum, sum), true);
+
+  const [list, listSt] = await loaded.getEntities({ type: "note" });
+  assertEquals(listSt, Status.Success);
+  if (list === undefined) throw new Error("list");
+  assertEquals(list.length, 3);
+
+  // A later write lands in the restored block.
+  const next = new Uint8Array([3]);
+  const updated = await loaded.apply([{
+    eid: child,
+    off: 4,
+    ctr: 2,
+    type: "note",
+    pid: parent,
+    tags: ["a", "ü"],
+    body: next,
+  }]);
+  assertEquals(updated.stats, [Status.Success]);
+  assertEquals(loaded.blocks.length, 2);
+  assertEquals(bodyAt(loaded, 0), next);
+  assertEquals(db.blocks.length, 2);
+  assertEquals(bodyAt(db, 0), new Uint8Array([8, 9]));
+
+  // A shorter pile does not read a leftover higher block file.
+  assertEquals(await loaded.clear(), Status.Success);
+  assertEquals(await loaded.save(store), [undefined, Status.Success]);
+  assertEquals(store.files.has("block00000001.blk"), true);
+  const again = new PileDB();
+  await again.apply([{
+    eid: stray,
+    off: 0,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([1]),
+  }]);
+  assertEquals(await again.load(store), [undefined, Status.Success]);
+  assertEquals(again.blocks.length, 0);
+  assertEquals(again.eids.num, 0);
+  const [none, noneSt] = await again.getEnt(child);
+  assertEquals(noneSt, Status.Success);
+  assertEquals(none, undefined);
+});
+
+Deno.test("PileDB load keeps the pile when a file is missing", async () => {
+  const db = new PileDB();
+  const eid = eidAt(1, 1_000);
+  const body = new Uint8Array([1, 2]);
+  await db.apply([{ eid, off: 5, ctr: 1, type: "note", body }]);
+  const store = new MemPileStorage();
+  assertEquals(await db.save(store), [undefined, Status.Success]);
+  store.files.delete("column-upds.col");
+
+  const other = new PileDB();
+  const kept = eidAt(2, 2_000);
+  await other.apply([{
+    eid: kept,
+    off: 0,
+    ctr: 4,
+    type: "task",
+    body: new Uint8Array([9]),
+  }]);
+  assertEquals(await other.load(store), [undefined, Status.NotFound]);
+  assertEquals(other.eids.idx(kept), 0);
+  assertEquals(other.eids.idx(eid), undefined);
+  assertEquals(other.blocks.length, 1);
+  const [ent, st] = await other.getEnt(kept);
+  assertEquals(st, Status.Success);
+  if (ent === undefined) throw new Error("ent");
+  assertEquals(ent.type, "task");
+  assertEquals(ent.ctr, 4);
+  assertEquals(ent.body, new Uint8Array([9]));
 });

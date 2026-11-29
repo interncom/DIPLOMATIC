@@ -20,7 +20,7 @@ export interface IPileStorage {
 const blockNameWidth = 8;
 
 // blockPath is the filename for block index i.
-function blockPath(i: number): string {
+export function blockPath(i: number): string {
   return `block${i.toString().padStart(blockNameWidth, "0")}.blk`;
 }
 

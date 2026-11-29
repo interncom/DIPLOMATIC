@@ -121,6 +121,18 @@ export class BlockMap {
     return ok(map);
   }
 
+  // blockHi returns the highest block index stored, or undefined when none are set.
+  blockHi(): number | undefined {
+    // An unset index is 0xffffffff and is not a block.
+    let hi: number | undefined;
+    for (let i = 0; i < this.#num; i++) {
+      const block = this.#slot[i * 2];
+      if (block === undefined || block === unsetBlock) continue;
+      if (hi === undefined || block > hi) hi = block;
+    }
+    return hi;
+  }
+
   // get returns BlockCoords for idx, or undefined when idx is unset.
   get(idx: number): BlockCoords | undefined {
     if (!Number.isInteger(idx) || idx < 0 || idx >= this.#num) return undefined;

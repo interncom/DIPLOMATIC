@@ -12,6 +12,17 @@ import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
 import { Column } from "./column.ts";
 import { tagMapEntMaxNum } from "./consts.ts";
+import {
+  blockPath,
+  IPileStorage,
+  loadBlock,
+  saveBlock,
+} from "./storage/block.ts";
+import { loadBlockMap, saveBlockMap } from "./storage/blockmap.ts";
+import { loadBytesDict, saveBytesDict } from "./storage/bytesdict.ts";
+import { loadColumn, saveColumn } from "./storage/column.ts";
+import { loadStrDict, saveStrDict } from "./storage/strdict.ts";
+import { loadTagMap, saveTagMap } from "./storage/tagmap.ts";
 import { StrDict } from "./strdict.ts";
 import { TagMap } from "./tagmap.ts";
 
@@ -216,6 +227,113 @@ export class PileDB {
     this.ctrs = new Column(4);
     this.tags = new TagMap();
     return Status.Success;
+  }
+
+  // save writes every head, dict, and body block into storage.
+  async save(storage: IPileStorage): Promise<ValStat<void>> {
+    // Write each head column under its field name.
+    const [, crdSt] = await saveColumn(storage, "crds", this.crds);
+    if (crdSt !== Status.Success) return err(crdSt);
+    const [, updSt] = await saveColumn(storage, "upds", this.upds);
+    if (updSt !== Status.Success) return err(updSt);
+    const [, pidSt] = await saveColumn(storage, "pids", this.pids);
+    if (pidSt !== Status.Success) return err(pidSt);
+    const [, typSt] = await saveColumn(storage, "typs", this.typs);
+    if (typSt !== Status.Success) return err(typSt);
+    const [, ctrSt] = await saveColumn(storage, "ctrs", this.ctrs);
+    if (ctrSt !== Status.Success) return err(ctrSt);
+
+    // Write the dicts. typ means typDict. tag means tagDict.
+    const [, eidSt] = await saveBytesDict(storage, "eids", this.eids);
+    if (eidSt !== Status.Success) return err(eidSt);
+    const [, dictSt] = await saveStrDict(storage, "typ", this.typDict);
+    if (dictSt !== Status.Success) return err(dictSt);
+    const [, tagDictSt] = await saveStrDict(storage, "tag", this.tagDict);
+    if (tagDictSt !== Status.Success) return err(tagDictSt);
+    const [, tagsSt] = await saveTagMap(storage, "tags", this.tags);
+    if (tagsSt !== Status.Success) return err(tagsSt);
+
+    // Write the block map. bodies means where each eid sits in the body blocks.
+    const [, mapSt] = await saveBlockMap(storage, "bodies", this.blockMap);
+    if (mapSt !== Status.Success) return err(mapSt);
+
+    // Write one file per referenced block, from 0 through the highest index.
+    const hi = this.blockMap.blockHi();
+    const n = hi === undefined ? 0 : hi + 1;
+    // The array is packed. A hole or an unreferenced tail is DatabaseError.
+    if (this.blocks.length !== n) return err(Status.DatabaseError);
+    for (let i = 0; i < n; i++) {
+      const block = this.blocks[i];
+      if (block === undefined) return err(Status.DatabaseError);
+      const [, bst] = await saveBlock(storage, i, block);
+      if (bst !== Status.Success) return err(bst);
+    }
+    return ok(undefined);
+  }
+
+  // load replaces this pile with the files in storage.
+  async load(storage: IPileStorage): Promise<ValStat<void>> {
+    // Read every file first. A missing file leaves this pile unchanged.
+    const [crds, crdSt] = await loadColumn(storage, "crds", clkBytes);
+    if (crdSt !== Status.Success) return err(crdSt);
+    if (crds === undefined) return err(Status.InvalidMessage);
+    const [upds, updSt] = await loadColumn(storage, "upds", clkBytes);
+    if (updSt !== Status.Success) return err(updSt);
+    if (upds === undefined) return err(Status.InvalidMessage);
+    const [pids, pidSt] = await loadColumn(storage, "pids", 4, noneIdx);
+    if (pidSt !== Status.Success) return err(pidSt);
+    if (pids === undefined) return err(Status.InvalidMessage);
+    const [typs, typColSt] = await loadColumn(storage, "typs", 4, noneIdx);
+    if (typColSt !== Status.Success) return err(typColSt);
+    if (typs === undefined) return err(Status.InvalidMessage);
+    const [ctrs, ctrSt] = await loadColumn(storage, "ctrs", 4);
+    if (ctrSt !== Status.Success) return err(ctrSt);
+    if (ctrs === undefined) return err(Status.InvalidMessage);
+
+    // Read the dicts. typ means typDict. tag means tagDict.
+    const [eids, eidSt] = await loadBytesDict(storage, "eids");
+    if (eidSt !== Status.Success) return err(eidSt);
+    if (eids === undefined) return err(Status.InvalidMessage);
+    const [typDict, dictSt] = await loadStrDict(storage, "typ");
+    if (dictSt !== Status.Success) return err(dictSt);
+    if (typDict === undefined) return err(Status.InvalidMessage);
+    const [tagDict, tagDictSt] = await loadStrDict(storage, "tag");
+    if (tagDictSt !== Status.Success) return err(tagDictSt);
+    if (tagDict === undefined) return err(Status.InvalidMessage);
+    const [tags, tagsSt] = await loadTagMap(storage, "tags");
+    if (tagsSt !== Status.Success) return err(tagsSt);
+    if (tags === undefined) return err(Status.InvalidMessage);
+
+    // Read body blocks through the highest index the map stores.
+    const [blockMap, mapSt] = await loadBlockMap(storage, "bodies");
+    if (mapSt !== Status.Success) return err(mapSt);
+    if (blockMap === undefined) return err(Status.InvalidMessage);
+    const blocks: Block[] = [];
+    const hi = blockMap.blockHi();
+    if (hi !== undefined) {
+      for (let i = 0; i <= hi; i++) {
+        const [pair, bst] = await loadBlock(storage, blockPath(i));
+        if (bst !== Status.Success) return err(bst);
+        if (pair === undefined) return err(Status.InvalidMessage);
+        const [idx, block] = pair;
+        if (idx !== i) return err(Status.DatabaseError);
+        blocks.push(block);
+      }
+    }
+
+    // Install the loaded pile.
+    this.crds = crds;
+    this.upds = upds;
+    this.pids = pids;
+    this.typs = typs;
+    this.ctrs = ctrs;
+    this.eids = eids;
+    this.typDict = typDict;
+    this.tagDict = tagDict;
+    this.tags = tags;
+    this.blockMap = blockMap;
+    this.blocks = blocks;
+    return ok(undefined);
   }
 
   // getEnt returns the live ent, or undefined when eid is missing or deleted.

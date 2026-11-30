@@ -19,7 +19,7 @@ A browser cannot map a file. The load is one read into an `ArrayBuffer`. After t
 
 `typDict` and `tagDict` are `StrDict`s. Bodies sit in `blocks`, and `blockMap` records `[block, entry]` for each eid index that has a body. A parent eid can be interned when a child names it. That parent has no head, and no body, until an op for that eid is applied. Columns are not grown ahead of that write.
 
-An ent cap of 1,048,576 matches the tag map. One ent holds at most 256 tag codes.
+An ent cap of 1,048,576 matches the tag map. One ent holds at most 255 tag codes, counted in one byte. A two-byte count would cover 65535.
 
 ## Pieces
 
@@ -33,7 +33,7 @@ An ent cap of 1,048,576 matches the tag map. One ent holds at most 256 tag codes
 
 **BlockMap.** Eid index to `[block, entry]`. An index with no body is `0xffffffff`. `get` of a missing index is `undefined`.
 
-**TagMap.** A posting list: ent to tag codes, and tag code to ents. An ent with no codes has no map entry. `setTags` extends through the ent it writes. The gap has no tags.
+**TagMap.** A posting list: ent to tag codes, and tag code to ents. Tagged ents and their codes sit in one buffer, in ent order. An ent with no codes has no slot. `setTags` extends through the ent it writes. The gap has no tags.
 
 ## Apply
 

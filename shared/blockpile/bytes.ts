@@ -1,8 +1,5 @@
 // bytes reads and writes unsigned integers and compares fixed-width runs.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-
 // varU32MaxBytes is the longest unsigned varint a u32 takes.
 export const varU32MaxBytes = 5;
 
@@ -57,6 +54,29 @@ export function readUvar(bytes: Uint8Array, off: number): number {
   return -1;
 }
 
+// readVarU32 reads one u32 varint at off into uvar.
+// It returns the next offset, or -1 when the varint is bad or past a u32.
+export function readVarU32(buf: Uint8Array, off: number): number {
+  let v = 0;
+  let mul = 1;
+  let p = off;
+  const end = buf.length;
+  for (let k = 0; k < 5; k++) {
+    if (p >= end) return -1;
+    const b = buf[p];
+    if (b === undefined) return -1;
+    p++;
+    v += (b & 0x7f) * mul;
+    if ((b & 0x80) === 0) {
+      if (v > 0xffffffff) return -1;
+      uvar[0] = v;
+      return p;
+    }
+    mul *= 128;
+  }
+  return -1;
+}
+
 // putU32 writes n at off as a little-endian u32.
 export function putU32(buf: Uint8Array, off: number, n: number) {
   buf[off] = n & 0xff;
@@ -85,32 +105,33 @@ export function readU64(buf: Uint8Array, off: number): number {
   return readU32(buf, off + 4) * 4294967296 + readU32(buf, off);
 }
 
-// readN decodes n unsigned varints from off into out. A bad varint is InvalidMessage.
-export function readN(
+// putWidth writes n at off as width little-endian bytes.
+export function putWidth(
   buf: Uint8Array,
   off: number,
   n: number,
-  out: number[],
-): ValStat<number> {
-  let p = off;
-  const end = buf.length;
-  for (let i = 0; i < n; i++) {
-    let v = 0n;
-    let shift = 0n;
-    for (;;) {
-      // A u32 varint is at most 5 bytes.
-      if (p >= end || shift > 28n) return err(Status.InvalidMessage);
-      const b = buf[p];
-      if (b === undefined) return err(Status.InvalidMessage);
-      p++;
-      v |= BigInt(b & 0x7f) << shift;
-      if (v > 0xffffffffn) return err(Status.InvalidMessage);
-      if ((b & 0x80) === 0) break;
-      shift += 7n;
-    }
-    out[i] = Number(v);
+  width: number,
+) {
+  let v = n;
+  for (let b = 0; b < width; b++) {
+    buf[off + b] = v & 0xff;
+    v >>>= 8;
   }
-  return ok(p);
+}
+
+// readWidth reads width little-endian bytes at off.
+export function readWidth(
+  buf: Uint8Array,
+  off: number,
+  width: number,
+): number {
+  let v = 0;
+  let mul = 1;
+  for (let b = 0; b < width; b++) {
+    v += (buf[off + b] ?? 0) * mul;
+    mul *= 256;
+  }
+  return v;
 }
 
 // eqAt reports whether v matches the bytes at off.

@@ -79,11 +79,12 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(entsOf(map, 4), [4]);
   assertEquals(entsOf(map, 5), [4]);
 
-  // Any number is stored. open is what turns a disk varint into a number.
-  assertEquals(must(map.setTags(5, [-1, 1.5])), 5);
-  assertEquals(codesOf(map, 5), [-1, 1.5]);
-  assertEquals(entsOf(map, -1), [5]);
-  assertEquals(entsOf(map, 1.5), [5]);
+  // A code has to be a u32. open is what turns a disk varint into a number.
+  assertEquals(map.setTags(5, [-1, 1.5]), [undefined, Status.InvalidParam]);
+  assertEquals(map.num, 5);
+  assertEquals(map.getTags(5), undefined);
+  assertEquals(map.getEnts(-1), undefined);
+  assertEquals(map.getEnts(1.5), undefined);
 
   // Too many codes do not append. A full map does not either.
   const small = new TagMap(2, 2);
@@ -122,6 +123,15 @@ Deno.test("TagMap setTags updates both sets", () => {
   assertEquals(map.setTags(0.5, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(codesOf(map, 4), [4, 5]);
   assertEquals(entsOf(map, 4), [4]);
+
+  // The default cap is one byte of tags. One more does not store.
+  const wide = new TagMap();
+  const many = new Array<number>(tagMapTagsMaxNum + 1);
+  for (let i = 0; i < many.length; i++) many[i] = i;
+  assertEquals(wide.setTags(0, many), [undefined, Status.VarLimitExceeded]);
+  assertEquals(wide.num, 0);
+  assertEquals(must(wide.setTags(0, many.slice(0, tagMapTagsMaxNum))), 0);
+  assertEquals(wide.count(0), tagMapTagsMaxNum);
 });
 
 Deno.test("TagMap internTags drops blanks and maps names to codes", () => {
@@ -155,6 +165,18 @@ Deno.test("TagMap setTags extends through a gap that has no tags", () => {
   assertEquals(map.count(1), 0);
   assertEquals(map.getTags(0), undefined);
   assertEquals(codesOf(map, 2), [3]);
+
+  // A lower ent inserts into the packed codes. The higher ent stays.
+  assertEquals(must(map.setTags(0, [1])), 0);
+  assertEquals(codesOf(map, 0), [1]);
+  assertEquals(codesOf(map, 2), [3]);
+  assertEquals(entsOf(map, 1), [0]);
+  assertEquals(entsOf(map, 3), [2]);
+  assertEquals(map.bytes(), packCodes([1, 3]));
+  assertEquals(must(map.setTags(1, [4])), 1);
+  assertEquals(codesOf(map, 1), [4]);
+  assertEquals(map.bytes(), packCodes([1, 4, 3]));
+
   assertEquals(map.setTags(-1, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(map.setTags(map.maxEnts, [1]), [
     undefined,

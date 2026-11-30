@@ -3,7 +3,6 @@
 import { varU32MaxBytes, writeVarU32 } from "../blockpile/bytes.ts";
 import { tagMapEntMaxNum, tagMapTagsMaxNum } from "../blockpile/consts.ts";
 import { TagMap } from "../blockpile/tagmap.ts";
-import { EntIndex } from "../blockpile/types.ts";
 import { ICodecStruct } from "../codec.ts";
 import { Status } from "../consts.ts";
 import { err } from "../valstat.ts";
@@ -34,12 +33,10 @@ export function tagMapCodec(
       // One buffer for the directory. Each varint is at most varU32MaxBytes.
       const dir = new Uint8Array((map.num + 1) * varU32MaxBytes);
       let p = writeVarU32(dir, 0, map.num);
-      for (let i: EntIndex = 0; i < map.num; i++) {
-        const n = map.count(i);
-        if (n === undefined) return Status.InvalidMessage;
-        if (n > map.maxTags || n > maxTags) return Status.VarLimitExceeded;
-        p += writeVarU32(dir, p, n);
-      }
+      const [end, cst] = map.writeCounts(dir, p, maxTags);
+      if (cst !== Status.Success) return cst;
+      if (end === undefined) return Status.InvalidMessage;
+      p = end;
       enc.writeBytes(dir.subarray(0, p));
 
       // Write the payload length, then the packed varints.
@@ -59,15 +56,15 @@ export function tagMapCodec(
       if (num > maxEnts) return err(Status.VarLimitExceeded);
 
       // Read the directory.
-      const counts: number[] = [];
-      for (let i: EntIndex = 0; i < num; i++) {
+      const counts = new Uint32Array(num);
+      for (let i = 0; i < num; i++) {
         const [n, st] = dec.readVarInt(varMaxLen);
         if (st !== Status.Success) return err(st);
         if (n === undefined || !Number.isInteger(n) || n < 0) {
           return err(Status.InvalidMessage);
         }
         if (n > maxTags) return err(Status.VarLimitExceeded);
-        counts.push(n);
+        counts[i] = n;
       }
 
       // View the packed varints. open keeps that view only while it decodes.

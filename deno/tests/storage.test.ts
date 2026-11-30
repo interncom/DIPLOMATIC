@@ -342,8 +342,8 @@ Deno.test("saveTagMap and loadTagMap round-trip a tag map", async () => {
   assertEquals(loaded.getTags(1), undefined);
   assertEquals(loaded.count(1), 0);
   assertEquals(loaded.getTags(2), [1]);
-  assertEquals(loaded.getEnts(1), [0, 2]);
-  assertEquals(loaded.getEnts(3), [0]);
+  assertEquals(Array.from(loaded.getEnts(1) ?? []), [0, 2]);
+  assertEquals(Array.from(loaded.getEnts(3) ?? []), [0]);
 });
 
 Deno.test("named pile files reject a bad name or file", async () => {

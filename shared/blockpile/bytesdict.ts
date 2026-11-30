@@ -15,10 +15,8 @@ const u32Max = 0xffffffff;
 export class BytesDict implements Iterable<Uint8Array> {
   // buf holds the packed entries. Spare bytes past end are unused.
   #buf: Uint8Array = new Uint8Array(0);
-  // off is the start of each entry in buf.
+  // off is the start of each entry in buf. The next start, or end, bounds it.
   #off: Uint32Array = new Uint32Array(0);
-  // lens is the byte length of each entry.
-  #lens: Uint32Array = new Uint32Array(0);
   // num is how many entries buf holds.
   #num = 0;
   // end is the next free byte in buf.
@@ -42,7 +40,6 @@ export class BytesDict implements Iterable<Uint8Array> {
   ): ValStat<BytesDict> {
     const num = lengths.length;
     const off = new Uint32Array(num);
-    const lens = new Uint32Array(num);
     let p = 0;
     for (let i = 0; i < num; i++) {
       const n = lengths[i];
@@ -55,7 +52,6 @@ export class BytesDict implements Iterable<Uint8Array> {
         return err(Status.InvalidMessage);
       }
       off[i] = p;
-      lens[i] = n;
       p = next;
     }
     if (p !== raw.length) return err(Status.InvalidMessage);
@@ -63,7 +59,6 @@ export class BytesDict implements Iterable<Uint8Array> {
     const dict = new BytesDict();
     dict.#buf = raw;
     dict.#off = off;
-    dict.#lens = lens;
     dict.#num = num;
     dict.#end = p;
 
@@ -77,8 +72,9 @@ export class BytesDict implements Iterable<Uint8Array> {
 
   // len returns the byte length of entry i, or undefined when i is unset.
   len(i: number): number | undefined {
-    if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
-    return this.#lens[i];
+    const span = this.#span(i);
+    if (span === undefined) return undefined;
+    return span[1] - span[0];
   }
 
   // idx returns the index of b, or undefined when b is unset.
@@ -89,11 +85,9 @@ export class BytesDict implements Iterable<Uint8Array> {
   // get returns a view of the entry at index i, or undefined when i is unset.
   // The view aliases buf.
   get(i: number): Uint8Array | undefined {
-    if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
-    const start = this.#off[i];
-    const n = this.#lens[i];
-    if (start === undefined || n === undefined) return undefined;
-    return this.#buf.subarray(start, start + n);
+    const span = this.#span(i);
+    if (span === undefined) return undefined;
+    return this.#buf.subarray(span[0], span[1]);
   }
 
   // bytes returns the packed entries. It aliases buf.
@@ -124,7 +118,6 @@ export class BytesDict implements Iterable<Uint8Array> {
     this.#fitBuf(start + n);
     this.#buf.set(b, start);
     this.#off[i] = start;
-    this.#lens[i] = n;
     this.#end = start + n;
     this.#num = i + 1;
 
@@ -143,24 +136,29 @@ export class BytesDict implements Iterable<Uint8Array> {
   // [Symbol.iterator] yields a view of each entry in index order.
   *[Symbol.iterator](): IterableIterator<Uint8Array> {
     for (let i = 0; i < this.#num; i++) {
-      const start = this.#off[i];
-      const n = this.#lens[i];
-      if (start === undefined || n === undefined) continue;
-      yield this.#buf.subarray(start, start + n);
+      const span = this.#span(i);
+      if (span === undefined) continue;
+      yield this.#buf.subarray(span[0], span[1]);
     }
   }
 
-  // fitIdx grows the start and length tables so they can hold num entries.
+  // span returns the start and end of entry i, or undefined when i is unset.
+  #span(i: number): [number, number] | undefined {
+    if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
+    const start = this.#off[i];
+    const end = i + 1 === this.#num ? this.#end : this.#off[i + 1];
+    if (start === undefined || end === undefined) return undefined;
+    return [start, end];
+  }
+
+  // fitIdx grows the start table so it can hold num entries.
   #fitIdx(num: number) {
     if (this.#off.length >= num) return;
     let cap = this.#off.length === 0 ? 2 : this.#off.length;
     while (cap < num) cap *= 2;
     const off = new Uint32Array(cap);
-    const lens = new Uint32Array(cap);
     off.set(this.#off.subarray(0, this.#num));
-    lens.set(this.#lens.subarray(0, this.#num));
     this.#off = off;
-    this.#lens = lens;
   }
 
   // fitBuf grows buf so it can hold need bytes.

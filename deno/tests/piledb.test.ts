@@ -1017,6 +1017,21 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   const [ent, entSt] = await loaded.getEnt(small);
   assertEquals(entSt, Status.Success);
   assertEquals(ent?.body, new Uint8Array([1]));
+  const crdsFile = store.files.get("crds00000000.col");
+  const crdsCnt = store.files.get("crds.cnt");
+  const typsFile = store.files.get("typs00000000.col");
+  const typsCnt = store.files.get("typs.cnt");
+  const pidsFile = store.files.get("pids00000000.col");
+  const pidsCnt = store.files.get("pids.cnt");
+  const updsFile = store.files.get("upds00000000.col");
+  const ctrsFile = store.files.get("ctrs00000000.col");
+  if (
+    crdsFile === undefined || crdsCnt === undefined || typsFile === undefined ||
+    typsCnt === undefined || pidsFile === undefined || pidsCnt === undefined ||
+    updsFile === undefined || ctrsFile === undefined
+  ) {
+    throw new Error("cols");
+  }
   const edited = await loaded.apply([{
     eid: small,
     off: 4,
@@ -1026,6 +1041,14 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   }]);
   assertEquals(edited.stats, [Status.Success]);
   assertEquals(await loaded.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("crds00000000.col"), crdsFile);
+  assertStrictEquals(store.files.get("crds.cnt"), crdsCnt);
+  assertStrictEquals(store.files.get("typs00000000.col"), typsFile);
+  assertStrictEquals(store.files.get("typs.cnt"), typsCnt);
+  assertStrictEquals(store.files.get("pids00000000.col"), pidsFile);
+  assertStrictEquals(store.files.get("pids.cnt"), pidsCnt);
+  assertEquals(store.files.get("upds00000000.col") !== updsFile, true);
+  assertEquals(store.files.get("ctrs00000000.col") !== ctrsFile, true);
   assertStrictEquals(store.files.get("block00000000.blk"), block0);
   assertStrictEquals(store.files.get("strdict-tag.str"), tags);
   assertStrictEquals(store.files.get("strdict-typ.str"), typs);

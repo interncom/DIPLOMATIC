@@ -111,6 +111,11 @@ export class Column {
     return this.#buf.subarray(lo * this.width, hi * this.width);
   }
 
+  // hasDirty reports whether a chunk changed since the last take.
+  hasDirty(): boolean {
+    return this.#dirty.size > 0;
+  }
+
   // takeDirty returns the dirty chunk indexes and clears them.
   takeDirty(): number[] {
     const xs = [...this.#dirty];
@@ -187,6 +192,9 @@ export class Column {
       return err(Status.InvalidParam);
     }
 
+    // The slot already holds n, so the chunk stays clean.
+    if (i < this.#num && this.getNum(i) === n) return ok(i);
+
     // Extend through i, then write n over that slot.
     const st = this.#cover(i + 1);
     if (st !== Status.Success) return err(st);
@@ -204,6 +212,9 @@ export class Column {
     if (!Number.isInteger(i) || i < 0 || i >= this.#num) {
       return err(Status.OutOfBounds);
     }
+
+    // The slot already holds v, so the chunk stays clean.
+    if (eqAt(this.#buf, i * this.width, v)) return ok(i);
     this.#buf.set(v, i * this.width);
     this.#touch(i);
     return ok(i);

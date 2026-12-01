@@ -228,6 +228,12 @@ Deno.test("Column chunks packed slots at the chunk size", () => {
   assertEquals(col.takeDirty(), []);
   assertEquals(col.setNum(0, 1), [0, Status.Success]);
   assertEquals(col.takeDirty(), [0]);
+  assertEquals(col.setNum(0, 1), [0, Status.Success]);
+  assertEquals(col.takeDirty(), []);
+  const held = col.get(0);
+  if (held === undefined) throw new Error("slot");
+  assertEquals(col.set(0, new Uint8Array(held)), [0, Status.Success]);
+  assertEquals(col.takeDirty(), []);
 
   // A chunk that already ends at num is left clean when the column grows past it.
   const exact = new Column(8);

@@ -1175,13 +1175,8 @@ export class PileDB {
     const [, updSt] = this.upds.setNum(eidx, updated);
     if (updSt !== Status.Success) return updSt;
 
-    // These files changed. saveDirty writes them and skips the other blocks.
-    this.#dirty.crds = true;
-    this.#dirty.upds = true;
-    this.#dirty.pids = true;
-    this.#dirty.typs = true;
-    this.#dirty.ctrs = true;
-    if (this.tags.hasDirty()) this.#dirty.tags = true;
+    // Heads that changed are dirty. saveDirty writes those chunks.
+    this.#markCols();
 
     // Return (with signals on data updates).
     if (prevTyp !== undefined) types.add(prevTyp);
@@ -1205,14 +1200,19 @@ export class PileDB {
     const [, tagSt] = this.tags.setTags(eidx, []);
     if (tagSt !== Status.Success) return tagSt;
 
-    // These files grew. saveDirty writes them.
-    this.#dirty.crds = true;
-    this.#dirty.upds = true;
-    this.#dirty.pids = true;
-    this.#dirty.typs = true;
-    this.#dirty.ctrs = true;
-    if (this.tags.hasDirty()) this.#dirty.tags = true;
+    // Heads that grew are dirty. saveDirty writes those chunks.
+    this.#markCols();
     return Status.Success;
+  }
+
+  // markCols marks each head that has a dirty chunk.
+  #markCols(): void {
+    if (this.crds.hasDirty()) this.#dirty.crds = true;
+    if (this.upds.hasDirty()) this.#dirty.upds = true;
+    if (this.pids.hasDirty()) this.#dirty.pids = true;
+    if (this.typs.hasDirty()) this.#dirty.typs = true;
+    if (this.ctrs.hasDirty()) this.#dirty.ctrs = true;
+    if (this.tags.hasDirty()) this.#dirty.tags = true;
   }
 
   // storeBody copies a non-empty body into the ent's block.

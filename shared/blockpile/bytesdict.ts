@@ -7,6 +7,9 @@ import { ByteOrder } from "./byteorder.ts";
 // u32Max is the largest length or start that fits in one slot.
 const u32Max = 0xffffffff;
 
+// eidChunkBytes is the packed bytes one pile eid chunk holds.
+export const eidChunkBytes = 128 * 1024;
+
 // BytesDict assigns each distinct byte string an index.
 // The first entry is 0. A repeat keeps its index.
 // Entries may differ in length, including empty.
@@ -23,6 +26,8 @@ export class BytesDict implements Iterable<Uint8Array> {
   #end = 0;
   // order is the index of each entry, sorted by its bytes.
   #order = new ByteOrder();
+  // cuts is the entry index where each eid chunk starts.
+  #cuts: number[] = [];
   // keyAt reads entry i for the order. The order stores indexes, not copies.
   #keyAt = (i: number): Uint8Array | undefined => this.get(i);
 
@@ -40,7 +45,10 @@ export class BytesDict implements Iterable<Uint8Array> {
   ): ValStat<BytesDict> {
     const num = lengths.length;
     const off = new Uint32Array(num);
+    const cuts: number[] = [];
+    let cutAt = 0;
     let p = 0;
+    if (num > 0) cuts.push(0);
     for (let i = 0; i < num; i++) {
       const n = lengths[i];
       if (n === undefined || !Number.isInteger(n) || n < 0) {
@@ -50,6 +58,16 @@ export class BytesDict implements Iterable<Uint8Array> {
       const next = p + n;
       if (!Number.isSafeInteger(next) || next > raw.length) {
         return err(Status.InvalidMessage);
+      }
+
+      // A chunk that already holds bytes closes before the entry that would pass the cap.
+      if (i > cutAt) {
+        const at = off[cutAt];
+        if (at === undefined) return err(Status.InvalidMessage);
+        if (p > at && p - at + n > eidChunkBytes) {
+          cuts.push(i);
+          cutAt = i;
+        }
       }
       off[i] = p;
       p = next;
@@ -61,6 +79,7 @@ export class BytesDict implements Iterable<Uint8Array> {
     dict.#off = off;
     dict.#num = num;
     dict.#end = p;
+    dict.#cuts = cuts;
 
     // Install the saved key order.
     const [tree, tst] = ByteOrder.open(order, num);
@@ -100,6 +119,41 @@ export class BytesDict implements Iterable<Uint8Array> {
     return this.#order.indexes();
   }
 
+  // chunkCount is how many eid chunks the packed entries fill.
+  get chunkCount(): number {
+    return this.#cuts.length;
+  }
+
+  // chunkAt returns the entry index where chunk i starts.
+  chunkAt(i: number): number | undefined {
+    return this.#cuts[i];
+  }
+
+  // chunkOf returns the chunk that holds entry i.
+  chunkOf(i: number): number | undefined {
+    if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
+    let lo = 0;
+    let hi = this.#cuts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      const at = this.#cuts[mid];
+      if (at === undefined || at > i) hi = mid - 1;
+      else lo = mid;
+    }
+    return lo;
+  }
+
+  // chunkBytes returns a view of the packed bytes in chunk i.
+  chunkBytes(i: number): Uint8Array | undefined {
+    const lo = this.#cuts[i];
+    if (lo === undefined) return undefined;
+    const hi = this.#cuts[i + 1] ?? this.#num;
+    const a = this.#off[lo];
+    const b = hi === this.#num ? this.#end : this.#off[hi];
+    if (a === undefined || b === undefined || b < a) return undefined;
+    return this.#buf.subarray(a, b);
+  }
+
   // add inserts b and returns its index. A repeat keeps its index. Past a u32 is VarLimitExceeded.
   add(b: Uint8Array): ValStat<number> {
     const n = b.byteLength;
@@ -130,7 +184,24 @@ export class BytesDict implements Iterable<Uint8Array> {
       if (stored === undefined) return err(Status.InvalidMessage);
       return ok(stored);
     }
+    this.#keepChunk(i, n);
     return ok(i);
+  }
+
+  // keepChunk starts a new chunk when entry i would pass eidChunkBytes.
+  #keepChunk(i: number, n: number) {
+    if (this.#num === 1) {
+      this.#cuts = [0];
+      return;
+    }
+    const start = this.#cuts[this.#cuts.length - 1];
+    const from = this.#off[i];
+    if (start === undefined || from === undefined) return;
+    const at = this.#off[start];
+    if (at === undefined) return;
+
+    // No packed bytes yet, so this entry stays in the chunk. A long entry stays whole.
+    if (from > at && from - at + n > eidChunkBytes) this.#cuts.push(i);
   }
 
   // [Symbol.iterator] yields a view of each entry in index order.

@@ -31,7 +31,7 @@ import {
   type PileFile,
 } from "./storage/block.ts";
 import { blockMapCodec, blockmapPath } from "./storage/blockmap.ts";
-import { bytesDictCodec, bytesdictPath } from "./storage/bytesdict.ts";
+import { eidFiles, eidOrderPath, loadEids } from "./storage/eid.ts";
 import { columnCodec, columnPath } from "./storage/column.ts";
 import { strDictCodec, strdictPath } from "./storage/strdict.ts";
 import { tagMapCodec, tagmapPath } from "./storage/tagmap.ts";
@@ -259,6 +259,9 @@ export class PileDB {
   // gen is the last save counter written, or 0 before the first save.
   #gen = 0;
 
+  // eidSaved is how many eid entries the last successful save wrote.
+  #eidSaved = 0;
+
   // dirty means files changed since the last successful saveDirty.
   #dirty = nullDirtyFlags();
 
@@ -286,8 +289,9 @@ export class PileDB {
     this.typs = new Column(4, noneIdx);
     this.ctrs = new Column(4, noneIdx);
     this.tags = new TagMap();
-    // Every head is dirty. Leaving blocks empty keeps the old block files.
+    // Every head is dirty. Old block files and eid chunks stay.
     this.#dirty = freshDirtyFlags();
+    this.#eidSaved = 0;
     return Status.Success;
   }
 
@@ -303,7 +307,13 @@ export class PileDB {
       if (block === undefined) return err(Status.DatabaseError);
       blocks.push([i, block]);
     }
-    return this.#saveFiles(storage, undefined, blocks);
+
+    // eidNum is the entry count this write includes. A later add stays unsaved.
+    const eidNum = this.eids.num;
+    const [, st] = await this.#saveFiles(storage, undefined, blocks);
+    if (st !== Status.Success) return err(st);
+    this.#eidSaved = eidNum;
+    return ok(undefined);
   }
 
   // saveDirty writes files changed since the last successful save. One transaction.
@@ -328,6 +338,10 @@ export class PileDB {
     else this.#gen = this.#gen + 1;
     const gen = new Uint8Array(4);
     putU32(gen, 0, this.#gen);
+
+    // eidNum is the entry count this write includes. Adds during the wait stay dirty.
+    const wroteEids = base || d.eids;
+    const eidNum = this.eids.num;
     const [, st] = await this.#saveFiles(
       storage,
       base ? undefined : d,
@@ -339,7 +353,15 @@ export class PileDB {
       this.#markAllDirty(d);
       return err(st);
     }
+    if (wroteEids) this.#eidSaved = eidNum;
     return ok(undefined);
+  }
+
+  // eidFrom is the first eid chunk this dirty save rewrites.
+  #eidFrom(): number {
+    if (this.#eidSaved <= 0) return 0;
+    if (this.#eidSaved >= this.eids.num) return this.eids.chunkCount;
+    return this.eids.chunkOf(this.#eidSaved) ?? 0;
   }
 
   // saveFiles writes blocks, gen, and the heads d names. A missing d writes every head.
@@ -385,7 +407,10 @@ export class PileDB {
       );
     }
     if (d === undefined || d.eids) {
-      parts.push(pileFile(bytesdictPath("eids"), bytesDictCodec, this.eids));
+      const from = d === undefined ? 0 : this.#eidFrom();
+      const [eidParts, eidSt] = eidFiles(this.eids, from);
+      if (eidSt !== Status.Success) return err(eidSt);
+      for (const file of eidParts) parts.push(ok(file));
     }
     if (d === undefined || d.typ) {
       parts.push(pileFile(strdictPath("typ"), strDictCodec, this.typDict));
@@ -465,6 +490,7 @@ export class PileDB {
     this.blockMap = heads.blockMap;
     this.blocks = blocks;
     this.#gen = gen >>> 0;
+    this.#eidSaved = this.eids.num;
     this.#dirty = nullDirtyFlags();
     return ok(undefined);
   }
@@ -480,7 +506,7 @@ export class PileDB {
       columnPath("pids"),
       columnPath("typs"),
       columnPath("ctrs"),
-      bytesdictPath("eids"),
+      ok(eidOrderPath),
       strdictPath("typ"),
       strdictPath("tag"),
       tagmapPath("tags"),
@@ -504,7 +530,9 @@ export class PileDB {
     if (typColSt !== Status.Success) return err(typColSt);
     const [ctrs, ctrSt] = decoded(got[4], columnCodec(4, noneIdx));
     if (ctrSt !== Status.Success) return err(ctrSt);
-    const [eids, eidSt] = decoded(got[5], bytesDictCodec);
+    const [orderRaw, orderSt] = fileBytes(got[5]);
+    if (orderSt !== Status.Success) return err(orderSt);
+    const [eids, eidSt] = await loadEids(storage, orderRaw);
     if (eidSt !== Status.Success) return err(eidSt);
     const [typDict, dictSt] = decoded(got[6], strDictCodec);
     if (dictSt !== Status.Success) return err(dictSt);

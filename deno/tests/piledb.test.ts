@@ -726,12 +726,13 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
     "block00000000.blk",
     "block00000001.blk",
     "blockmap-bodies.map",
-    "bytesdict-eids.byt",
     "column-crds.col",
     "column-ctrs.col",
     "column-pids.col",
     "column-typs.col",
     "column-upds.col",
+    "eidorder.ord",
+    "eids00000000.eid",
     "strdict-tag.str",
     "strdict-typ.str",
     "tagmap-tags.tag",
@@ -900,12 +901,13 @@ class FailPileStorage implements IPileStorage {
 // headFiles are the pile files a load expects, besides body blocks and gen.
 const headFiles = [
   "blockmap-bodies.map",
-  "bytesdict-eids.byt",
   "column-crds.col",
   "column-ctrs.col",
   "column-pids.col",
   "column-typs.col",
   "column-upds.col",
+  "eidorder.ord",
+  "eids00000000.eid",
   "strdict-tag.str",
   "strdict-typ.str",
   "tagmap-tags.tag",
@@ -969,7 +971,14 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   }
   const gen2 = store.files.get("gen");
   const map = store.files.get("blockmap-bodies.map");
-  if (gen2 === undefined || map === undefined) throw new Error("gen");
+  const eidFile = store.files.get("eids00000000.eid");
+  const eidOrder = store.files.get("eidorder.ord");
+  if (
+    gen2 === undefined || map === undefined || eidFile === undefined ||
+    eidOrder === undefined
+  ) {
+    throw new Error("gen");
+  }
   assertEquals(readU32(gen2, 0), 2);
 
   // Nothing new, and an older op, leave the counter where it is.
@@ -1005,6 +1014,8 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   assertStrictEquals(store.files.get("strdict-tag.str"), tags);
   assertStrictEquals(store.files.get("strdict-typ.str"), typs);
   assertStrictEquals(store.files.get("blockmap-bodies.map"), map);
+  assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
+  assertStrictEquals(store.files.get("eidorder.ord"), eidOrder);
   const gen3 = store.files.get("gen");
   if (gen3 === undefined) throw new Error("gen");
   assertEquals(readU32(gen3, 0), 3);
@@ -1073,10 +1084,12 @@ Deno.test("saveDirty after clear writes the heads and leaves old blocks", async 
   }]);
   assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
   const block0 = store.files.get("block00000000.blk");
-  if (block0 === undefined) throw new Error("block0");
+  const eidFile = store.files.get("eids00000000.eid");
+  if (block0 === undefined || eidFile === undefined) throw new Error("block0");
   assertEquals(await db.clear(), Status.Success);
   assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
   assertStrictEquals(store.files.get("block00000000.blk"), block0);
+  assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
 
   const loaded = new PileDB();
   assertEquals(await loaded.load(store), [undefined, Status.Success]);

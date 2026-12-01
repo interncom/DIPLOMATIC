@@ -2,7 +2,7 @@
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { putU32 } from "../../shared/blockpile/bytes.ts";
-import { BytesDict } from "../../shared/blockpile/bytesdict.ts";
+import { BytesDict, eidChunkBytes } from "../../shared/blockpile/bytesdict.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { bytesDictCodec } from "../../shared/codecs/bytesdict.ts";
 import { Status } from "../../shared/consts.ts";
@@ -293,4 +293,41 @@ Deno.test("BytesDict add grows without dropping earlier entries", () => {
   assertEquals(dict.len(4), 2);
   assertEquals(dict.get(4), new Uint8Array([4, 0]));
   assertEquals(dict.idx(new Uint8Array([2, 0, 0])), 2);
+});
+
+Deno.test("BytesDict chunks packed bytes at 128KB", () => {
+  const dict = new BytesDict();
+  const key = new Uint8Array(16);
+  const n = eidChunkBytes / 16 + 1;
+  for (let i = 0; i < n; i++) {
+    key[0] = i & 0xff;
+    key[1] = (i >>> 8) & 0xff;
+    key[2] = (i >>> 16) & 0xff;
+    assertEquals(dict.add(key)[1], Status.Success);
+  }
+  const full = eidChunkBytes / 16;
+  const head = dict.chunkBytes(0);
+  const tail = dict.chunkBytes(1);
+  if (head === undefined || tail === undefined) throw new Error("chunk");
+  assertEquals(dict.chunkCount, 2);
+  assertEquals(dict.chunkAt(0), 0);
+  assertEquals(dict.chunkAt(1), full);
+  assertEquals(head.byteLength, eidChunkBytes);
+  assertEquals(tail.byteLength, 16);
+  assertEquals(dict.chunkOf(0), 0);
+  assertEquals(dict.chunkOf(full - 1), 0);
+  assertEquals(dict.chunkOf(full), 1);
+  assertEquals(dict.chunkOf(n), undefined);
+
+  // One entry longer than the cap stays in a single chunk.
+  const big = new BytesDict();
+  assertEquals(big.add(new Uint8Array(eidChunkBytes + 1))[1], Status.Success);
+  assertEquals(big.chunkCount, 1);
+  assertEquals(big.chunkBytes(0)?.byteLength, eidChunkBytes + 1);
+
+  // Empty entries do not open a chunk, so a following long entry stays with them.
+  const holes = new BytesDict();
+  assertEquals(holes.add(new Uint8Array(0))[1], Status.Success);
+  assertEquals(holes.add(new Uint8Array(eidChunkBytes + 1))[1], Status.Success);
+  assertEquals(holes.chunkCount, 1);
 });

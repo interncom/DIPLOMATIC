@@ -3,7 +3,7 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Block } from "../../shared/blockpile/block.ts";
 import { BlockMap } from "../../shared/blockpile/blockmap.ts";
-import { BytesDict } from "../../shared/blockpile/bytesdict.ts";
+import { BytesDict, eidChunkBytes } from "../../shared/blockpile/bytesdict.ts";
 import { Column } from "../../shared/blockpile/column.ts";
 import { tagMapEntMaxNum } from "../../shared/blockpile/consts.ts";
 import { StrDict } from "../../shared/blockpile/strdict.ts";
@@ -23,6 +23,12 @@ import {
   loadBytesDict,
   saveBytesDict,
 } from "../../shared/blockpile/storage/bytesdict.ts";
+import {
+  eidChunkPath,
+  eidFiles,
+  eidOrderPath,
+  loadEids,
+} from "../../shared/blockpile/storage/eid.ts";
 import {
   loadColumn,
   saveColumn,
@@ -399,5 +405,75 @@ Deno.test("named pile files reject a bad name or file", async () => {
   assertEquals(
     await loadTagMap(store, "tags"),
     [undefined, Status.InvalidMessage],
+  );
+});
+
+Deno.test("eid chunks round-trip and a later save rewrites the tail", async () => {
+  const empty = new BytesDict();
+  const [emptyFiles, emptySt] = eidFiles(empty, 0);
+  assertEquals(emptySt, Status.Success);
+  if (emptyFiles === undefined) throw new Error("empty");
+  assertEquals(emptyFiles.map((file) => file[0]), [eidOrderPath]);
+
+  const dict = new BytesDict();
+  const key = new Uint8Array(16);
+  const n = eidChunkBytes / 16 + 1;
+  for (let i = 0; i < n; i++) {
+    key[0] = i & 0xff;
+    key[1] = (i >>> 8) & 0xff;
+    key[2] = (i >>> 16) & 0xff;
+    assertEquals(dict.add(key)[1], Status.Success);
+  }
+  const [tail, tailSt] = eidFiles(dict, 1);
+  assertEquals(tailSt, Status.Success);
+  if (tail === undefined) throw new Error("tail");
+  assertEquals(tail.map((file) => file[0]), [
+    "eids00000001.eid",
+    eidOrderPath,
+  ]);
+  assertEquals(eidFiles(dict, -1)[1], Status.InvalidParam);
+  assertEquals(eidFiles(dict, 3)[1], Status.InvalidParam);
+  assertEquals(eidChunkPath(-1)[1], Status.OutOfBounds);
+  assertEquals(eidChunkPath(tagMapEntMaxNum)[1], Status.OutOfBounds);
+
+  const [files, fst] = eidFiles(dict, 0);
+  assertEquals(fst, Status.Success);
+  if (files === undefined) throw new Error("files");
+  assertEquals(files.map((file) => file[0]), [
+    "eids00000000.eid",
+    "eids00000001.eid",
+    eidOrderPath,
+  ]);
+  const store = new MemPileStorage();
+  assertEquals(await store.writeMany(files), [undefined, Status.Success]);
+  const order = store.files.get(eidOrderPath);
+  if (order === undefined) throw new Error("order");
+  const [loaded, st] = await loadEids(store, order);
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("dict");
+  const last = new Uint8Array(16);
+  last[0] = (n - 1) & 0xff;
+  last[1] = ((n - 1) >>> 8) & 0xff;
+  last[2] = ((n - 1) >>> 16) & 0xff;
+  assertEquals(loaded.num, n);
+  assertEquals(loaded.chunkCount, 2);
+  assertEquals(loaded.chunkBytes(0)?.byteLength, eidChunkBytes);
+  assertEquals(loaded.chunkBytes(1)?.byteLength, 16);
+  assertEquals(loaded.get(n - 1), last);
+  assertEquals(loaded.idx(last), n - 1);
+
+  // A trailing byte is not part of the chunk. A missing chunk is NotFound.
+  const chunk = store.files.get("eids00000000.eid");
+  if (chunk === undefined) throw new Error("chunk");
+  const extra = new Uint8Array(chunk.byteLength + 1);
+  extra.set(chunk);
+  store.files.set("eids00000000.eid", extra);
+  assertEquals((await loadEids(store, order))[1], Status.ExtraBodyContent);
+  store.files.set("eids00000000.eid", chunk);
+  store.files.delete("eids00000001.eid");
+  assertEquals((await loadEids(store, order))[1], Status.NotFound);
+  assertEquals(
+    (await loadEids(store, new Uint8Array(4)))[1],
+    Status.InvalidMessage,
   );
 });

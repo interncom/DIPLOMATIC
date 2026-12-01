@@ -1,7 +1,11 @@
-// Benchmarks PileDB apply, reads, idxs, checksum, save, and load on 1mm ents.
+// Benchmarks PileDB apply, reads, idxs, checksum, save, load, and saveDirty on 1mm ents.
 
 import { PileDB } from "../../../shared/blockpile/piledb.ts";
-import { IPileStorage } from "../../../shared/blockpile/storage/block.ts";
+import {
+  IPileStorage,
+  readEach,
+  writeEach,
+} from "../../../shared/blockpile/storage/block.ts";
 import { makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
@@ -285,6 +289,16 @@ class MemPileStorage implements IPileStorage {
     if (bytes === undefined) return err(Status.NotFound);
     return ok(bytes);
   }
+
+  // writeMany stores every file through write.
+  writeMany(files: readonly [string, Uint8Array][]): Promise<ValStat<void>> {
+    return writeEach(this, files);
+  }
+
+  // readMany reads every path through read.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    return readEach(this, paths);
+  }
 }
 
 // pileStore holds the 1mm pile. Load reads the files this save wrote.
@@ -303,4 +317,49 @@ Deno.bench("PileDB.load", heavy, async () => {
   const readBack = await restored.load(pileStore);
   if (readBack[1] !== Status.Success) throw new Error("load");
   keep(restored.eids.num);
+});
+
+// dirtyStore is a second copy so saveDirty does not replace the files load reads.
+const dirtyStore = new MemPileStorage();
+const committed = await list.saveDirty(dirtyStore);
+if (committed[1] !== Status.Success) throw new Error("saveDirty");
+
+Deno.bench("PileDB.saveDirty quiet", heavy, async () => {
+  const saved = await list.saveDirty(dirtyStore);
+  if (saved[1] !== Status.Success) throw new Error("saveDirty");
+  keep(dirtyStore.files.size);
+});
+
+// Ent 0 is a task in block 0. Each pass edits it in place, then writes that dirty set.
+let touch = listN;
+Deno.bench("PileDB.saveDirty update", heavy, async () => {
+  touch++;
+  const res = await list.apply([{
+    eid: eidAt(1_000),
+    off: touch,
+    ctr: touch,
+    type: "task",
+    body: repl,
+  }]);
+  if (res.stats[0] !== Status.Success) throw new Error("apply");
+  const saved = await list.saveDirty(dirtyStore);
+  if (saved[1] !== Status.Success) throw new Error("saveDirty");
+  keep(touch);
+});
+
+// Each pass appends one note past the 1mm, then writes that dirty set.
+let added = 0;
+Deno.bench("PileDB.saveDirty insert", heavy, async () => {
+  const res = await list.apply([{
+    eid: eidAt(1_000 + listN + added),
+    off: 0,
+    ctr: 1,
+    type: "note",
+    body,
+  }]);
+  added++;
+  if (res.stats[0] !== Status.Success) throw new Error("apply");
+  const saved = await list.saveDirty(dirtyStore);
+  if (saved[1] !== Status.Success) throw new Error("saveDirty");
+  keep(added);
 });

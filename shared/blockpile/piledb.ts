@@ -1,33 +1,87 @@
 // PileDB stores ent heads, the dicts those columns index, and the body blocks.
 
-import { encodeVarIntInBuf } from "../codec.ts";
+import {
+  Decoder,
+  encodeStruct,
+  encodeVarIntInBuf,
+  ICodecStruct,
+} from "../codec.ts";
 import { eidCreated } from "../codecs/eid.ts";
 import { checksumSet } from "../checksum.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, Hash, ICrypto, IOp, isMutateOp } from "../types.ts";
 import { err, ok, ValStat } from "../valstat.ts";
-import { putU32, readUvar, uvar, word4, words4 } from "./bytes.ts";
+import { putU32, readU32, readUvar, uvar, word4, words4 } from "./bytes.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
 import { Column } from "./column.ts";
 import { tagMapEntMaxNum } from "./consts.ts";
 import {
+  anyDirty,
+  DirtyFlags,
+  freshDirtyFlags,
+  nullDirtyFlags,
+} from "./dirty.ts";
+import {
+  blockCodec,
+  blockFilePath,
   blockPath,
   IPileStorage,
-  loadBlock,
-  saveBlock,
+  type PileFile,
 } from "./storage/block.ts";
-import { loadBlockMap, saveBlockMap } from "./storage/blockmap.ts";
-import { loadBytesDict, saveBytesDict } from "./storage/bytesdict.ts";
-import { loadColumn, saveColumn } from "./storage/column.ts";
-import { loadStrDict, saveStrDict } from "./storage/strdict.ts";
-import { loadTagMap, saveTagMap } from "./storage/tagmap.ts";
+import { blockMapCodec, blockmapPath } from "./storage/blockmap.ts";
+import { bytesDictCodec, bytesdictPath } from "./storage/bytesdict.ts";
+import { columnCodec, columnPath } from "./storage/column.ts";
+import { strDictCodec, strdictPath } from "./storage/strdict.ts";
+import { tagMapCodec, tagmapPath } from "./storage/tagmap.ts";
 import { StrDict } from "./strdict.ts";
 import { TagMap } from "./tagmap.ts";
+import { PileHeads } from "./types.ts";
 
 // u32Max is the largest value a four-byte column holds.
 const u32Max = 0xffffffff;
+
+// pileGen is the save counter file. It commits with the files of that save.
+const pileGen = "gen";
+
+// fileBytes is one readMany slot. A missing slot is DatabaseError.
+function fileBytes(vs: ValStat<Uint8Array> | undefined): ValStat<Uint8Array> {
+  if (vs === undefined) return err(Status.DatabaseError);
+  return vs;
+}
+
+// decoded opens bytes with codec. A missing file is that status.
+function decoded<T>(
+  vs: ValStat<Uint8Array> | undefined,
+  codec: ICodecStruct<T>,
+): ValStat<T> {
+  const [bytes, st] = fileBytes(vs);
+  if (st !== Status.Success) return err(st);
+  return new Decoder(bytes).readStruct(codec);
+}
+
+// genOf reads the save counter. A missing file is 0.
+function genOf(vs: ValStat<Uint8Array> | undefined): ValStat<number> {
+  const [bytes, st] = fileBytes(vs);
+  if (st === Status.NotFound) return ok(0);
+  if (st !== Status.Success) return err(st);
+  if (bytes.byteLength !== 4) return err(Status.InvalidMessage);
+  return ok(readU32(bytes, 0));
+}
+
+// pileFile encodes value with codec at the path from pathVs.
+function pileFile<T>(
+  pathVs: ValStat<string>,
+  codec: ICodecStruct<T>,
+  value: T,
+): ValStat<PileFile> {
+  const [path, pst] = pathVs;
+  if (pst !== Status.Success) return err(pst);
+  const [bytes, st] = encodeStruct(codec, value);
+  if (st !== Status.Success) return err(st);
+  return ok([path, bytes]);
+}
 
 // noneIdx means a pid or typ slot is absent.
 export const noneIdx = u32Max;
@@ -202,6 +256,12 @@ export class PileDB {
   // tags holds each ent's tag codes. A code is an index into tagDict.
   tags = new TagMap();
 
+  // gen is the last save counter written, or 0 before the first save.
+  #gen = 0;
+
+  // dirty means files changed since the last successful saveDirty.
+  #dirty = nullDirtyFlags();
+
   // apply stores each op. The body goes in a block. The other fields go in the columns.
   // An older time is NoChange. An equal time applies when its counter is greater.
   // A delete leaves a 0-length entry.
@@ -226,6 +286,8 @@ export class PileDB {
     this.typs = new Column(4, noneIdx);
     this.ctrs = new Column(4);
     this.tags = new TagMap();
+    // Every head is dirty. Leaving blocks empty keeps the old block files.
+    this.#dirty = freshDirtyFlags();
     return Status.Success;
   }
 
@@ -235,117 +297,228 @@ export class PileDB {
     const hi = this.blockMap.blockHi();
     const n = hi === undefined ? 0 : hi + 1;
     if (this.blocks.length !== n) return err(Status.DatabaseError);
-    const ready: Block[] = [];
+    const blocks: [number, Block][] = [];
     for (let i = 0; i < n; i++) {
       const block = this.blocks[i];
       if (block === undefined) return err(Status.DatabaseError);
-      ready.push(block);
+      blocks.push([i, block]);
     }
+    return this.#saveFiles(storage, undefined, blocks);
+  }
 
-    // Start every file before waiting, so storage can commit them together.
-    // typ means typDict. tag means tagDict. bodies means where each eid sits.
-    const writes: Promise<ValStat<void>>[] = [
-      saveColumn(storage, "crds", this.crds),
-      saveColumn(storage, "upds", this.upds),
-      saveColumn(storage, "pids", this.pids),
-      saveColumn(storage, "typs", this.typs),
-      saveColumn(storage, "ctrs", this.ctrs),
-      saveBytesDict(storage, "eids", this.eids),
-      saveStrDict(storage, "typ", this.typDict),
-      saveStrDict(storage, "tag", this.tagDict),
-      saveTagMap(storage, "tags", this.tags),
-      saveBlockMap(storage, "bodies", this.blockMap),
-    ];
-    for (const [i, block] of ready.entries()) {
-      writes.push(saveBlock(storage, i, block));
+  // saveDirty writes files changed since the last successful save. One transaction.
+  async saveDirty(storage: IPileStorage): Promise<ValStat<void>> {
+    const d = this.#dirty;
+    const blocks: [number, Block][] = [];
+    for (const i of d.blocks) {
+      const block = this.blocks[i];
+      if (block === undefined) return err(Status.DatabaseError);
+      blocks.push([i, block]);
     }
+    if (!anyDirty(d)) return ok(undefined);
 
-    // The first failed write is the result.
-    for (const [, st] of await Promise.all(writes)) {
-      if (st !== Status.Success) return err(st);
+    // The first save writes every head. A later load expects each file.
+    // Applies during the write record a new set. A failed write merges d back.
+    const base = this.#gen === 0;
+    this.#dirty = nullDirtyFlags();
+
+    // The counter commits in this same transaction as the files.
+    // 0 means this pile has never been saved, so a wrap lands on 1.
+    if (this.#gen === u32Max) this.#gen = 1;
+    else this.#gen = this.#gen + 1;
+    const gen = new Uint8Array(4);
+    putU32(gen, 0, this.#gen);
+    const [, st] = await this.#saveFiles(
+      storage,
+      base ? undefined : d,
+      blocks,
+      gen,
+    );
+    if (st !== Status.Success) {
+      if (base) this.#gen = 0;
+      this.#markAllDirty(d);
+      return err(st);
     }
     return ok(undefined);
   }
 
+  // saveFiles writes blocks, gen, and the heads d names. A missing d writes every head.
+  async #saveFiles(
+    storage: IPileStorage,
+    d: DirtyFlags | undefined,
+    blocks: readonly [number, Block][],
+    gen?: Uint8Array,
+  ): Promise<ValStat<void>> {
+    // typ means typDict. tag means tagDict. bodies means where each eid sits.
+    const parts: ValStat<PileFile>[] = [];
+    if (d === undefined || d.crds) {
+      parts.push(
+        pileFile(columnPath("crds"), columnCodec(clkBytes), this.crds),
+      );
+    }
+    if (d === undefined || d.upds) {
+      parts.push(
+        pileFile(columnPath("upds"), columnCodec(clkBytes), this.upds),
+      );
+    }
+    if (d === undefined || d.pids) {
+      parts.push(
+        pileFile(columnPath("pids"), columnCodec(4, noneIdx), this.pids),
+      );
+    }
+    if (d === undefined || d.typs) {
+      parts.push(
+        pileFile(columnPath("typs"), columnCodec(4, noneIdx), this.typs),
+      );
+    }
+    if (d === undefined || d.ctrs) {
+      parts.push(pileFile(columnPath("ctrs"), columnCodec(4), this.ctrs));
+    }
+    if (d === undefined || d.eids) {
+      parts.push(pileFile(bytesdictPath("eids"), bytesDictCodec, this.eids));
+    }
+    if (d === undefined || d.typ) {
+      parts.push(pileFile(strdictPath("typ"), strDictCodec, this.typDict));
+    }
+    if (d === undefined || d.tag) {
+      parts.push(pileFile(strdictPath("tag"), strDictCodec, this.tagDict));
+    }
+    if (d === undefined || d.tags) {
+      parts.push(pileFile(tagmapPath("tags"), tagMapCodec, this.tags));
+    }
+    if (d === undefined || d.map) {
+      parts.push(
+        pileFile(blockmapPath("bodies"), blockMapCodec, this.blockMap),
+      );
+    }
+    for (const [i, block] of blocks) {
+      parts.push(pileFile(blockFilePath(i), blockCodec, block));
+    }
+
+    // One write stores the encoded files and the counter.
+    const files: PileFile[] = [];
+    for (const [pair, st] of parts) {
+      if (st !== Status.Success) return err(st);
+      files.push(pair);
+    }
+    if (gen !== undefined) files.push([pileGen, gen]);
+    return storage.writeMany(files);
+  }
+
+  // markAllDirty marks d dirty again. saveDirty calls it when a write fails.
+  #markAllDirty(d: DirtyFlags): void {
+    const cur = this.#dirty;
+    if (d.crds) cur.crds = true;
+    if (d.upds) cur.upds = true;
+    if (d.pids) cur.pids = true;
+    if (d.typs) cur.typs = true;
+    if (d.ctrs) cur.ctrs = true;
+    if (d.eids) cur.eids = true;
+    if (d.typ) cur.typ = true;
+    if (d.tag) cur.tag = true;
+    if (d.tags) cur.tags = true;
+    if (d.map) cur.map = true;
+    for (const i of d.blocks) cur.blocks.add(i);
+  }
+
   // load replaces this pile with the files in storage.
   async load(storage: IPileStorage): Promise<ValStat<void>> {
-    // Start reads before waiting. A missing file leaves this pile unchanged.
-    // typ means typDict. tag means tagDict.
-    const crdsP = loadColumn(storage, "crds", clkBytes);
-    const updsP = loadColumn(storage, "upds", clkBytes);
-    const pidsP = loadColumn(storage, "pids", 4, noneIdx);
-    const typsP = loadColumn(storage, "typs", 4, noneIdx);
-    const ctrsP = loadColumn(storage, "ctrs", 4);
-    const eidsP = loadBytesDict(storage, "eids");
-    const typP = loadStrDict(storage, "typ");
-    const tagP = loadStrDict(storage, "tag");
-    const tagsP = loadTagMap(storage, "tags");
-    const mapP = loadBlockMap(storage, "bodies");
+    const [snap, st] = await this.#readHeads(storage);
+    if (st !== Status.Success) return err(st);
+    const [heads, gen] = snap;
 
-    const [crds, crdSt] = await crdsP;
-    if (crdSt !== Status.Success) return err(crdSt);
-    if (crds === undefined) return err(Status.InvalidMessage);
-    const [upds, updSt] = await updsP;
-    if (updSt !== Status.Success) return err(updSt);
-    if (upds === undefined) return err(Status.InvalidMessage);
-    const [pids, pidSt] = await pidsP;
-    if (pidSt !== Status.Success) return err(pidSt);
-    if (pids === undefined) return err(Status.InvalidMessage);
-    const [typs, typColSt] = await typsP;
-    if (typColSt !== Status.Success) return err(typColSt);
-    if (typs === undefined) return err(Status.InvalidMessage);
-    const [ctrs, ctrSt] = await ctrsP;
-    if (ctrSt !== Status.Success) return err(ctrSt);
-    if (ctrs === undefined) return err(Status.InvalidMessage);
-    const [eids, eidSt] = await eidsP;
-    if (eidSt !== Status.Success) return err(eidSt);
-    if (eids === undefined) return err(Status.InvalidMessage);
-    const [typDict, dictSt] = await typP;
-    if (dictSt !== Status.Success) return err(dictSt);
-    if (typDict === undefined) return err(Status.InvalidMessage);
-    const [tagDict, tagDictSt] = await tagP;
-    if (tagDictSt !== Status.Success) return err(tagDictSt);
-    if (tagDict === undefined) return err(Status.InvalidMessage);
-    const [tags, tagsSt] = await tagsP;
-    if (tagsSt !== Status.Success) return err(tagsSt);
-    if (tags === undefined) return err(Status.InvalidMessage);
-
-    // Read body blocks through the highest index the map stores.
-    const [blockMap, mapSt] = await mapP;
-    if (mapSt !== Status.Success) return err(mapSt);
-    if (blockMap === undefined) return err(Status.InvalidMessage);
-    const reads: Promise<ValStat<[number, Block]>>[] = [];
-    const hi = blockMap.blockHi();
+    // Read the body blocks the map names.
+    const blocks: Block[] = [];
+    const hi = heads.blockMap.blockHi();
     if (hi !== undefined) {
-      for (let i = 0; i <= hi; i++) {
-        reads.push(loadBlock(storage, blockPath(i)));
+      const paths: string[] = [];
+      for (let i = 0; i <= hi; i++) paths.push(blockPath(i));
+      const got = await storage.readMany(paths);
+      if (got.length !== paths.length) return err(Status.DatabaseError);
+      for (let i = 0; i < got.length; i++) {
+        const [block, dst] = decoded(got[i], blockCodec);
+        if (dst !== Status.Success) return err(dst);
+        blocks.push(block);
       }
     }
-    const blocks: Block[] = [];
-    let i = 0;
-    for (const read of reads) {
-      const [pair, bst] = await read;
-      if (bst !== Status.Success) return err(bst);
-      if (pair === undefined) return err(Status.InvalidMessage);
-      const [idx, block] = pair;
-      if (idx !== i) return err(Status.DatabaseError);
-      blocks.push(block);
-      i++;
-    }
 
-    // Install the loaded pile.
-    this.crds = crds;
-    this.upds = upds;
-    this.pids = pids;
-    this.typs = typs;
-    this.ctrs = ctrs;
-    this.eids = eids;
-    this.typDict = typDict;
-    this.tagDict = tagDict;
-    this.tags = tags;
-    this.blockMap = blockMap;
+    // Install the loaded pile. It matches disk, so nothing is dirty.
+    this.crds = heads.crds;
+    this.upds = heads.upds;
+    this.pids = heads.pids;
+    this.typs = heads.typs;
+    this.ctrs = heads.ctrs;
+    this.eids = heads.eids;
+    this.typDict = heads.typDict;
+    this.tagDict = heads.tagDict;
+    this.tags = heads.tags;
+    this.blockMap = heads.blockMap;
     this.blocks = blocks;
+    this.#gen = gen >>> 0;
+    this.#dirty = nullDirtyFlags();
     return ok(undefined);
+  }
+
+  // readHeads reads the head files and the save counter. A missing head leaves this pile unchanged.
+  async #readHeads(
+    storage: IPileStorage,
+  ): Promise<ValStat<[PileHeads, number]>> {
+    // typ means typDict. tag means tagDict. The decodes below follow this order.
+    const named = [
+      columnPath("crds"),
+      columnPath("upds"),
+      columnPath("pids"),
+      columnPath("typs"),
+      columnPath("ctrs"),
+      bytesdictPath("eids"),
+      strdictPath("typ"),
+      strdictPath("tag"),
+      tagmapPath("tags"),
+      blockmapPath("bodies"),
+    ];
+    const paths: string[] = [];
+    for (const [path, st] of named) {
+      if (st !== Status.Success) return err(st);
+      paths.push(path);
+    }
+    const got = await storage.readMany([...paths, pileGen]);
+    if (got.length !== paths.length + 1) return err(Status.DatabaseError);
+
+    const [crds, crdSt] = decoded(got[0], columnCodec(clkBytes));
+    if (crdSt !== Status.Success) return err(crdSt);
+    const [upds, updSt] = decoded(got[1], columnCodec(clkBytes));
+    if (updSt !== Status.Success) return err(updSt);
+    const [pids, pidSt] = decoded(got[2], columnCodec(4, noneIdx));
+    if (pidSt !== Status.Success) return err(pidSt);
+    const [typs, typColSt] = decoded(got[3], columnCodec(4, noneIdx));
+    if (typColSt !== Status.Success) return err(typColSt);
+    const [ctrs, ctrSt] = decoded(got[4], columnCodec(4));
+    if (ctrSt !== Status.Success) return err(ctrSt);
+    const [eids, eidSt] = decoded(got[5], bytesDictCodec);
+    if (eidSt !== Status.Success) return err(eidSt);
+    const [typDict, dictSt] = decoded(got[6], strDictCodec);
+    if (dictSt !== Status.Success) return err(dictSt);
+    const [tagDict, tagDictSt] = decoded(got[7], strDictCodec);
+    if (tagDictSt !== Status.Success) return err(tagDictSt);
+    const [tags, tagsSt] = decoded(got[8], tagMapCodec);
+    if (tagsSt !== Status.Success) return err(tagsSt);
+    const [blockMap, mapSt] = decoded(got[9], blockMapCodec);
+    if (mapSt !== Status.Success) return err(mapSt);
+
+    const [gen, gst] = genOf(got[paths.length]);
+    if (gst !== Status.Success) return err(gst);
+    return ok([{
+      crds,
+      upds,
+      pids,
+      typs,
+      ctrs,
+      eids,
+      typDict,
+      tagDict,
+      tags,
+      blockMap,
+    }, gen]);
   }
 
   // getEnt returns the live ent, or undefined when eid is missing or deleted.
@@ -687,8 +860,10 @@ export class PileDB {
     if (intInvalid(op.ctr, 0, u32Max)) return Status.InvalidParam;
 
     // Dictionary-code and store EID.
+    const eidHit = this.eids.idx(op.eid);
     const [eidx, eidSt] = this.eids.add(op.eid);
     if (eidSt !== Status.Success) return eidSt;
+    if (eidHit === undefined) this.#dirty.eids = true;
 
     // Past the ent cap, the row is not stored.
     if (eidx >= tagMapEntMaxNum) return Status.VarLimitExceeded;
@@ -720,14 +895,22 @@ export class PileDB {
       if (bst !== Status.Success) return bst;
 
       // Dictionary-code and store type.
+      const typHit = this.typDict.idx(op.type);
       const [tidx, typAdd] = this.typDict.add(op.type);
       if (typAdd !== Status.Success) return typAdd;
+      if (typHit === undefined) this.#dirty.typ = true;
       const [, typSt] = this.typs.setNum(eidx, tidx);
       if (typSt !== Status.Success) return typSt;
 
-      // Dictionary-code and store tags.
-      const [tagCodes, tagCodeSt] = this.tags.internTags(op.tags, this.tagDict);
+      // Dictionary-code and store tags. A new string dirties the tag dict.
+      const [tagged, tagCodeSt] = this.tags.internTags(
+        op.tags,
+        this.tagDict,
+      );
       if (tagCodeSt !== Status.Success) return tagCodeSt;
+      if (tagged === undefined) return Status.InvalidMessage;
+      const [tagCodes, tagGrew] = tagged;
+      if (tagGrew) this.#dirty.tag = true;
       const [, tagSt] = this.tags.setTags(eidx, tagCodes);
       if (tagSt !== Status.Success) return tagSt;
     } else {
@@ -742,8 +925,10 @@ export class PileDB {
 
     // Dictionary-code and store PID. A delete or a mutate with no pid clears it.
     if (isMutateOp(op) && op.pid !== undefined) {
+      const pidHit = this.eids.idx(op.pid);
       const [pidx, pidAdd] = this.eids.add(op.pid);
       if (pidAdd !== Status.Success) return pidAdd;
+      if (pidHit === undefined) this.#dirty.eids = true;
       const [, pidSt] = this.pids.setNum(eidx, pidx);
       if (pidSt !== Status.Success) return pidSt;
     } else {
@@ -768,6 +953,14 @@ export class PileDB {
     const [, updSt] = this.upds.setNum(eidx, updated);
     if (updSt !== Status.Success) return updSt;
 
+    // These files changed. saveDirty writes them and skips the other blocks.
+    this.#dirty.crds = true;
+    this.#dirty.upds = true;
+    this.#dirty.pids = true;
+    this.#dirty.typs = true;
+    this.#dirty.ctrs = true;
+    this.#dirty.tags = true;
+
     // Return (with signals on data updates).
     if (prevTyp !== undefined) types.add(prevTyp);
     if (isMutateOp(op)) types.add(op.type);
@@ -789,6 +982,7 @@ export class PileDB {
       if (block === undefined) return Status.DatabaseError;
       const [, modSt] = block.modify(coords[1], stored);
       if (modSt !== Status.Success) return modSt;
+      this.#dirty.blocks.add(coords[0]);
       return Status.Success;
     }
 
@@ -799,6 +993,8 @@ export class PileDB {
     const bi = this.blocks.length - 1;
     const [, placeSt] = this.blockMap.place(eidx, bi, entry);
     if (placeSt !== Status.Success) return placeSt;
+    this.#dirty.blocks.add(bi);
+    this.#dirty.map = true;
     return Status.Success;
   }
 

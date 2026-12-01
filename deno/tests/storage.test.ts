@@ -11,7 +11,9 @@ import { TagMap } from "../../shared/blockpile/tagmap.ts";
 import {
   IPileStorage,
   loadBlock,
+  readEach,
   saveBlock,
+  writeEach,
 } from "../../shared/blockpile/storage/block.ts";
 import {
   loadBlockMap,
@@ -51,6 +53,16 @@ class MemPileStorage implements IPileStorage {
     const bytes = this.files.get(path);
     if (bytes === undefined) return err(Status.NotFound);
     return ok(bytes);
+  }
+
+  // writeMany stores every file through write.
+  writeMany(files: readonly [string, Uint8Array][]): Promise<ValStat<void>> {
+    return writeEach(this, files);
+  }
+
+  // readMany reads every path through read.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    return readEach(this, paths);
   }
 }
 

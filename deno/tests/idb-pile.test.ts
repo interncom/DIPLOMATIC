@@ -110,6 +110,28 @@ Deno.test("IDBPileStorage commits a run of writes, then reads them", async () =>
   }
 });
 
+Deno.test("IDBPileStorage reads and writes a batch as one result", async () => {
+  const [name, store] = await fresh();
+  try {
+    assertEquals(await store.writeMany([]), [undefined, Status.Success]);
+    assertEquals(
+      await store.writeMany([
+        ["a", new Uint8Array([1])],
+        ["b", new Uint8Array([2])],
+      ]),
+      [undefined, Status.Success],
+    );
+    const got = await store.readMany(["b", "missing", "a"]);
+    assertEquals(got, [
+      [new Uint8Array([2]), Status.Success],
+      [undefined, Status.NotFound],
+      [new Uint8Array([1]), Status.Success],
+    ]);
+  } finally {
+    await drop(name, store);
+  }
+});
+
 Deno.test("IDBPileStorage stores a long file as bytes the caller can keep", async () => {
   const [name, store] = await fresh();
   try {

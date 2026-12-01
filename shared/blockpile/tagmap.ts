@@ -281,19 +281,20 @@ export class TagMap {
     return ok(e);
   }
 
-  // internTags maps tag values to codes in dict. Non-strings, empties, and later duplicates are dropped.
-  internTags(tags: unknown, dict: StrDict): ValStat<TagCode[]> {
+  // internTags maps tag values to codes and reports whether a new string was stored.
+  internTags(tags: unknown, dict: StrDict): ValStat<[TagCode[], boolean]> {
     const names = tagNames(tags);
     if (names.length > this.maxTags) return err(Status.VarLimitExceeded);
 
     // A full dict is VarLimitExceeded. Names already stored keep their codes.
+    const before = dict.block.num;
     const codes: TagCode[] = [];
     for (const s of names) {
       const [c, addSt] = dict.add(s);
       if (addSt !== Status.Success) return err(addSt);
       codes.push(c);
     }
-    return ok(codes);
+    return ok([codes, dict.block.num !== before]);
   }
 
   // seek returns the tagged slot of e, and whether that slot is e.

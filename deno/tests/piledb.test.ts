@@ -6,8 +6,13 @@ import {
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
+import { readU32 } from "../../shared/blockpile/bytes.ts";
 import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
-import { IPileStorage } from "../../shared/blockpile/storage/block.ts";
+import {
+  IPileStorage,
+  readEach,
+  writeEach,
+} from "../../shared/blockpile/storage/block.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
 import { checksumEntRevs } from "../../shared/checksum.ts";
 import { clkBytes, Status } from "../../shared/consts.ts";
@@ -30,6 +35,16 @@ class MemPileStorage implements IPileStorage {
     const bytes = this.files.get(path);
     if (bytes === undefined) return err(Status.NotFound);
     return ok(bytes);
+  }
+
+  // writeMany stores every file through write.
+  writeMany(files: readonly [string, Uint8Array][]): Promise<ValStat<void>> {
+    return writeEach(this, files);
+  }
+
+  // readMany reads every path through read.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    return readEach(this, paths);
   }
 }
 
@@ -844,4 +859,224 @@ Deno.test("PileDB load keeps the pile when a file is missing", async () => {
   assertEquals(ent.type, "task");
   assertEquals(ent.ctr, 4);
   assertEquals(ent.body, new Uint8Array([9]));
+});
+
+// FailPileStorage drops writes while fail is set.
+class FailPileStorage implements IPileStorage {
+  files = new Map<string, Uint8Array>();
+  fail = true;
+
+  // write stores bytes unless fail is set.
+  async write(path: string, bytes: Uint8Array): Promise<ValStat<void>> {
+    if (this.fail) return err(Status.StorageError);
+    this.files.set(path, bytes.slice());
+    return ok(undefined);
+  }
+
+  // read returns the bytes at path, or NotFound when path was never written.
+  async read(path: string): Promise<ValStat<Uint8Array>> {
+    const bytes = this.files.get(path);
+    if (bytes === undefined) return err(Status.NotFound);
+    return ok(bytes);
+  }
+
+  // writeMany stores every file through write.
+  writeMany(files: readonly [string, Uint8Array][]): Promise<ValStat<void>> {
+    return writeEach(this, files);
+  }
+
+  // readMany reads every path through read.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    return readEach(this, paths);
+  }
+}
+
+// headFiles are the pile files a load expects, besides body blocks and gen.
+const headFiles = [
+  "blockmap-bodies.map",
+  "bytesdict-eids.byt",
+  "column-crds.col",
+  "column-ctrs.col",
+  "column-pids.col",
+  "column-typs.col",
+  "column-upds.col",
+  "strdict-tag.str",
+  "strdict-typ.str",
+  "tagmap-tags.tag",
+];
+
+Deno.test("saveDirty writes changed files and keeps the save counter", async () => {
+  const db = new PileDB();
+  const store = new MemPileStorage();
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertEquals(store.files.size, 0);
+
+  const big = new Uint8Array(blockSoftMaxLen);
+  big[0] = 7;
+  const wide = eidAt(1, 1_000);
+  const small = eidAt(2, 2_000);
+  const first = await db.apply([{
+    eid: wide,
+    off: 1,
+    ctr: 1,
+    type: "note",
+    body: big,
+  }]);
+  assertEquals(first.stats, [Status.Success]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertEquals(
+    [...store.files.keys()].sort(),
+    [
+      ...headFiles,
+      "block00000000.blk",
+      "gen",
+    ].sort(),
+  );
+  const gen1 = store.files.get("gen");
+  const block0 = store.files.get("block00000000.blk");
+  const tags = store.files.get("strdict-tag.str");
+  const typs = store.files.get("strdict-typ.str");
+  if (
+    gen1 === undefined || block0 === undefined || tags === undefined ||
+    typs === undefined
+  ) {
+    throw new Error("files");
+  }
+  assertEquals(readU32(gen1, 0), 1);
+
+  // The full block stays. A new ent of the same type takes the next block.
+  const second = await db.apply([{
+    eid: small,
+    off: 1,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([1]),
+  }]);
+  assertEquals(second.stats, [Status.Success]);
+  assertEquals(db.blockMap.get(1), [1, 0]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("block00000000.blk"), block0);
+  assertStrictEquals(store.files.get("strdict-tag.str"), tags);
+  assertStrictEquals(store.files.get("strdict-typ.str"), typs);
+  if (store.files.get("block00000001.blk") === undefined) {
+    throw new Error("block1");
+  }
+  const gen2 = store.files.get("gen");
+  const map = store.files.get("blockmap-bodies.map");
+  if (gen2 === undefined || map === undefined) throw new Error("gen");
+  assertEquals(readU32(gen2, 0), 2);
+
+  // Nothing new, and an older op, leave the counter where it is.
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("gen"), gen2);
+  const stale = await db.apply([{
+    eid: small,
+    off: 0,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([9]),
+  }]);
+  assertEquals(stale.stats, [Status.NoChange]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("gen"), gen2);
+
+  // Load learns the counter, so the next save still skips a quiet file.
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  const [ent, entSt] = await loaded.getEnt(small);
+  assertEquals(entSt, Status.Success);
+  assertEquals(ent?.body, new Uint8Array([1]));
+  const edited = await loaded.apply([{
+    eid: small,
+    off: 4,
+    ctr: 2,
+    type: "note",
+    body: new Uint8Array([3]),
+  }]);
+  assertEquals(edited.stats, [Status.Success]);
+  assertEquals(await loaded.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("block00000000.blk"), block0);
+  assertStrictEquals(store.files.get("strdict-tag.str"), tags);
+  assertStrictEquals(store.files.get("strdict-typ.str"), typs);
+  assertStrictEquals(store.files.get("blockmap-bodies.map"), map);
+  const gen3 = store.files.get("gen");
+  if (gen3 === undefined) throw new Error("gen");
+  assertEquals(readU32(gen3, 0), 3);
+});
+
+Deno.test("a failed saveDirty keeps the dirty files and the counter", async () => {
+  const db = new PileDB();
+  const store = new FailPileStorage();
+  const eid = eidAt(1, 1_000);
+  const applied = await db.apply([{
+    eid,
+    off: 1,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([1]),
+  }]);
+  assertEquals(applied.stats, [Status.Success]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.StorageError]);
+  assertEquals(store.files.size, 0);
+
+  // The retry is still the first save, so the empty tag dict is written.
+  store.fail = false;
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  if (store.files.get("strdict-tag.str") === undefined) throw new Error("tag");
+  const gen1 = store.files.get("gen");
+  if (gen1 === undefined) throw new Error("gen");
+  assertEquals(readU32(gen1, 0), 1);
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  const [ent, entSt] = await loaded.getEnt(eid);
+  assertEquals(entSt, Status.Success);
+  assertEquals(ent?.body, new Uint8Array([1]));
+
+  // A later failure must not make the next save look like the first.
+  const tag = store.files.get("strdict-tag.str");
+  store.fail = true;
+  const again = await db.apply([{
+    eid,
+    off: 4,
+    ctr: 2,
+    type: "note",
+    body: new Uint8Array([2]),
+  }]);
+  assertEquals(again.stats, [Status.Success]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.StorageError]);
+  assertStrictEquals(store.files.get("gen"), gen1);
+  store.fail = false;
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("strdict-tag.str"), tag);
+  // The failed attempt consumed a counter value. The retry writes the next.
+  const gen2 = store.files.get("gen");
+  if (gen2 === undefined) throw new Error("gen");
+  assertEquals(readU32(gen2, 0), 3);
+});
+
+Deno.test("saveDirty after clear writes the heads and leaves old blocks", async () => {
+  const db = new PileDB();
+  const store = new MemPileStorage();
+  const eid = eidAt(1, 1_000);
+  await db.apply([{
+    eid,
+    off: 1,
+    ctr: 1,
+    type: "note",
+    body: new Uint8Array([1]),
+  }]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  const block0 = store.files.get("block00000000.blk");
+  if (block0 === undefined) throw new Error("block0");
+  assertEquals(await db.clear(), Status.Success);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("block00000000.blk"), block0);
+
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  assertEquals(loaded.eids.num, 0);
+  assertEquals(loaded.blocks.length, 0);
+  const [ent, st] = await loaded.getEnt(eid);
+  assertEquals(st, Status.Success);
+  assertEquals(ent, undefined);
 });

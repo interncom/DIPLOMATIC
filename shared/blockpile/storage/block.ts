@@ -1,11 +1,14 @@
 // Block files for a pile, one file per body block.
 
-import { Decoder, encodeStruct } from "../../codec.ts";
-import { blockCodec } from "../../codecs/block.ts";
+import { Decoder, encodeStruct, ICodecStruct } from "../../codec.ts";
+import { blockCodec as bodyCodec } from "../../codecs/block.ts";
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { Block } from "../block.ts";
 import { tagMapEntMaxNum } from "../consts.ts";
+
+// PileFile is one path and the bytes stored there.
+export type PileFile = [string, Uint8Array];
 
 // IPileStorage reads and writes pile bytes at a filepath.
 export interface IPileStorage {
@@ -14,7 +17,53 @@ export interface IPileStorage {
 
   // read returns bytes the caller may keep. A missing file is NotFound.
   read(path: string): Promise<ValStat<Uint8Array>>;
+
+  // writeMany stores every file in one transaction. An empty list is Success.
+  writeMany(files: readonly PileFile[]): Promise<ValStat<void>>;
+
+  // readMany reads every path in one transaction. Each slot is that path.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]>;
 }
+
+// writeEach stores files through write, in order. The first failure stops it.
+export async function writeEach(
+  storage: IPileStorage,
+  files: readonly PileFile[],
+): Promise<ValStat<void>> {
+  for (const [path, bytes] of files) {
+    const [, st] = await storage.write(path, bytes);
+    if (st !== Status.Success) return err(st);
+  }
+  return ok(undefined);
+}
+
+// readEach reads paths through read, in order. Each slot keeps that read's status.
+export async function readEach(
+  storage: IPileStorage,
+  paths: readonly string[],
+): Promise<ValStat<Uint8Array>[]> {
+  const out: ValStat<Uint8Array>[] = [];
+  for (const path of paths) out.push(await storage.read(path));
+  return out;
+}
+
+const body = bodyCodec();
+
+// blockCodec reads and writes one body-block file.
+export const blockCodec: ICodecStruct<Block> = {
+  encode(enc, block) {
+    return body.encode(enc, block);
+  },
+
+  decode(dec) {
+    const [block, st] = body.decode(dec);
+    if (st !== Status.Success) return err(st);
+
+    // Bytes after the block are ExtraBodyContent.
+    if (!dec.done()) return err(Status.ExtraBodyContent);
+    return ok(block);
+  },
+};
 
 // blockNameWidth is the digits in a block filename, as in block00000001.blk.
 const blockNameWidth = 8;
@@ -22,6 +71,14 @@ const blockNameWidth = 8;
 // blockPath is the filename for block index i.
 export function blockPath(i: number): string {
   return `block${i.toString().padStart(blockNameWidth, "0")}.blk`;
+}
+
+// blockFilePath is the filename for index i. Past the ent cap is OutOfBounds.
+export function blockFilePath(i: number): ValStat<string> {
+  if (!Number.isInteger(i) || i < 0 || i >= tagMapEntMaxNum) {
+    return err(Status.OutOfBounds);
+  }
+  return ok(blockPath(i));
 }
 
 // blockIndex reads a block filename's index, or undefined if it does not match.
@@ -46,16 +103,11 @@ export async function saveBlock(
   i: number,
   block: Block,
 ): Promise<ValStat<void>> {
-  // A bad index, or one past the ent cap, is OutOfBounds.
-  if (!Number.isInteger(i) || i < 0 || i >= tagMapEntMaxNum) {
-    return err(Status.OutOfBounds);
-  }
-
-  // Encode the block, then write those bytes under its index.
-  const [bytes, st] = encodeStruct(blockCodec(), block);
+  const [path, pst] = blockFilePath(i);
+  if (pst !== Status.Success) return err(pst);
+  const [bytes, st] = encodeStruct(blockCodec, block);
   if (st !== Status.Success) return err(st);
-  if (bytes === undefined) return err(Status.InvalidMessage);
-  return await storage.write(blockPath(i), bytes);
+  return storage.write(path, bytes);
 }
 
 // loadBlock reads path and returns that file's block index and block.
@@ -68,16 +120,10 @@ export async function loadBlock(
   if (i === undefined) return err(Status.InvalidParam);
   if (i >= tagMapEntMaxNum) return err(Status.OutOfBounds);
 
-  // Read the file.
+  // Read the file and open the block. soft is not in the file.
   const [bytes, st] = await storage.read(path);
   if (st !== Status.Success) return err(st);
-  if (bytes === undefined) return err(Status.InvalidMessage);
-
-  // Open the block. soft is not in the file, so the default cap applies.
-  const dec = new Decoder(bytes);
-  const [block, bst] = dec.readStruct(blockCodec());
+  const [block, bst] = new Decoder(bytes).readStruct(blockCodec);
   if (bst !== Status.Success) return err(bst);
-  if (block === undefined) return err(Status.InvalidMessage);
-  if (!dec.done()) return err(Status.ExtraBodyContent);
   return ok([i, block]);
 }

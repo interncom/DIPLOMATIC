@@ -137,11 +137,14 @@ Deno.test("TagMap setTags updates both sets", () => {
 Deno.test("TagMap internTags drops blanks and maps names to codes", () => {
   const map = new TagMap(4, 2);
   const dict = new StrDict();
-  assertEquals(must(map.internTags(["a", "", "b", "a", 1], dict)), [0, 1]);
+  assertEquals(must(map.internTags(["a", "", "b", "a", 1], dict)), [
+    [0, 1],
+    true,
+  ]);
   assertEquals(dict.get(0), "a");
   assertEquals(dict.get(1), "b");
-  assertEquals(must(map.internTags(["b", "a"], dict)), [1, 0]);
-  assertEquals(must(map.internTags("nope", dict)), []);
+  assertEquals(must(map.internTags(["b", "a"], dict)), [[1, 0], false]);
+  assertEquals(must(map.internTags("nope", dict)), [[], false]);
   assertEquals(map.internTags(["c", "d", "e"], dict), [
     undefined,
     Status.VarLimitExceeded,

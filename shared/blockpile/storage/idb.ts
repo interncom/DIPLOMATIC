@@ -1,7 +1,7 @@
 // IndexedDB files for a pile, one record per path.
 
 import { Status } from "../../consts.ts";
-import { err, ok, ValStat } from "../../valstat.ts";
+import { err, ok, type StatusNOK, ValStat } from "../../valstat.ts";
 import { IPileStorage } from "./block.ts";
 
 // fileStore is the only object store. The key is the path.
@@ -94,6 +94,62 @@ export class IDBPileStorage implements IPileStorage {
     if (this.#closed) return Promise.resolve(err(Status.DatabaseClosed));
     return new Promise((resolve) => {
       this.#enqueue({ get: [{ path, done: resolve }] });
+    });
+  }
+
+  // writeMany stores every file in one transaction. An empty list is Success.
+  writeMany(
+    files: readonly [string, Uint8Array][],
+  ): Promise<ValStat<void>> {
+    if (files.length === 0) return Promise.resolve(ok(undefined));
+    if (this.#closed) return Promise.resolve(err(Status.DatabaseClosed));
+    return new Promise((resolve) => {
+      let left = files.length;
+      let failed: StatusNOK | undefined;
+      const puts: Put[] = [];
+      for (const [path, bytes] of files) {
+        puts.push({
+          path,
+          body: pack(bytes),
+          done: (vs) => {
+            if (vs[1] !== Status.Success && failed === undefined) {
+              failed = vs[1];
+            }
+            left--;
+            if (left > 0) return;
+            resolve(failed === undefined ? ok(undefined) : err(failed));
+          },
+        });
+      }
+      this.#enqueue({ put: puts });
+    });
+  }
+
+  // readMany reads every path in one transaction. Each slot is that path.
+  readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    if (paths.length === 0) return Promise.resolve([]);
+    if (this.#closed) {
+      const closed = err<Uint8Array>(Status.DatabaseClosed);
+      return Promise.resolve(paths.map(() => closed));
+    }
+    return new Promise((resolve) => {
+      const out: ValStat<Uint8Array>[] = [];
+      let left = paths.length;
+      const gets: Get[] = paths.map((path, i) => ({
+        path,
+        done: (vs) => {
+          out[i] = vs;
+          left--;
+          if (left > 0) return;
+          const ready: ValStat<Uint8Array>[] = [];
+          for (let n = 0; n < paths.length; n++) {
+            const vs = out[n];
+            ready.push(vs === undefined ? err(Status.DatabaseError) : vs);
+          }
+          resolve(ready);
+        },
+      }));
+      this.#enqueue({ get: gets });
     });
   }
 

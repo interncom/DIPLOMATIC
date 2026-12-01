@@ -1,16 +1,37 @@
 // Column files for a pile, one file per head column.
 
-import { encodeStruct } from "../../codec.ts";
-import { columnCodec } from "../../codecs/column.ts";
+import { Decoder, encodeStruct, ICodecStruct } from "../../codec.ts";
+import { columnCodec as slotCodec } from "../../codecs/column.ts";
 import { Status } from "../../consts.ts";
-import { err, ok, ValStat } from "../../valstat.ts";
+import { err, ValStat } from "../../valstat.ts";
 import { Column } from "../column.ts";
 import { IPileStorage } from "./block.ts";
 import { pilePath } from "./name.ts";
 
 // columnPath is the filename for name, like column-pids.col.
-function columnPath(name: string): ValStat<string> {
+export function columnPath(name: string): ValStat<string> {
   return pilePath("column", name, "col");
+}
+
+// columnCodec reads and writes a column file. blank fills a gap on a later append.
+export function columnCodec(
+  width: number,
+  blank = 0,
+): ICodecStruct<Column> {
+  const slots = slotCodec(width);
+  return {
+    encode(enc, col) {
+      return slots.encode(enc, col);
+    },
+
+    decode(dec) {
+      const [col, st] = slots.decode(dec);
+      if (st !== Status.Success) return err(st);
+
+      // blank is not in the file. A later gap uses this value.
+      return Column.open(width, col.bytes(), blank);
+    },
+  };
 }
 
 // saveColumn writes column to the file for name.
@@ -21,13 +42,12 @@ export async function saveColumn(
 ): Promise<ValStat<void>> {
   const [path, pst] = columnPath(name);
   if (pst !== Status.Success) return err(pst);
-  if (path === undefined) return err(Status.InvalidParam);
-
-  // Encode the packed slots, then write those bytes under the name.
-  const [bytes, st] = encodeStruct(columnCodec(column.width), column);
+  const [bytes, st] = encodeStruct(
+    columnCodec(column.width, column.blank),
+    column,
+  );
   if (st !== Status.Success) return err(st);
-  if (bytes === undefined) return err(Status.InvalidMessage);
-  return await storage.write(path, bytes);
+  return storage.write(path, bytes);
 }
 
 // loadColumn reads the file for name and returns that column.
@@ -39,16 +59,9 @@ export async function loadColumn(
 ): Promise<ValStat<Column>> {
   const [path, pst] = columnPath(name);
   if (pst !== Status.Success) return err(pst);
-  if (path === undefined) return err(Status.InvalidParam);
 
-  // Read the file.
+  // Read the file and open the slots. width and blank are not in the file.
   const [bytes, st] = await storage.read(path);
   if (st !== Status.Success) return err(st);
-  if (bytes === undefined) return err(Status.InvalidMessage);
-
-  // Open the slots. width and blank are not in the file.
-  const [column, cst] = Column.open(width, bytes, blank);
-  if (cst !== Status.Success) return err(cst);
-  if (column === undefined) return err(Status.InvalidMessage);
-  return ok(column);
+  return new Decoder(bytes).readStruct(columnCodec(width, blank));
 }

@@ -7,6 +7,7 @@ import {
 import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { readU32 } from "../../shared/blockpile/bytes.ts";
+import { unsetClk } from "../../shared/blockpile/column.ts";
 import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
 import {
   IPileStorage,
@@ -238,13 +239,14 @@ Deno.test("PileDB apply interns a new pid and spills a full block", async () => 
   assertEquals(db.eids.idx(child), 0);
   assertEquals(db.eids.idx(parent), 1);
   assertEquals(db.pids.getNum(0), 1);
-  assertEquals(db.blockMap.get(1), undefined);
-  assertEquals(db.typs.getNum(1), undefined);
-  assertEquals(db.crds.getNum(1), undefined);
-  assertEquals(db.ctrs.getNum(1), undefined);
+  assertEquals(db.blockMap.get(1), [0, 1]);
+  assertEquals(db.typs.getNum(1), noneIdx);
+  assertEquals(db.crds.getNum(1), unsetClk);
+  assertEquals(db.upds.getNum(1), unsetClk);
+  assertEquals(db.ctrs.getNum(1), noneIdx);
   assertEquals(db.tags.getTags(1), undefined);
-  assertEquals(db.blocks[0]?.num, 1);
-  assertEquals(db.crds.num, 1);
+  assertEquals(db.blocks[0]?.num, 2);
+  assertEquals(db.crds.num, 2);
 
   const parentBody = new Uint8Array([9]);
   const second = await db.apply([{
@@ -319,7 +321,7 @@ Deno.test("PileDB getEnt returns a live ent and getRow keeps a tombstone", async
   ]);
   assertEquals(stored.stats, [Status.Success, Status.Success]);
 
-  // The parent was only interned, then a later row covered its columns.
+  // The parent index is reserved. Its times stay unset, so it has no row.
   const [bare, bareSt] = await db.getRow(parent);
   const [bareEnt, bareEntSt] = await db.getEnt(parent);
   assertEquals(bareSt, Status.Success);
@@ -560,7 +562,7 @@ Deno.test("PileDB checksum covers live rows and tombstones", async () => {
   assertEquals(stored.stats, [Status.Success, Status.Success]);
   const bareIdx = db.eids.idx(bare);
   assertEquals(bareIdx !== undefined, true);
-  assertEquals(db.blockMap.get(bareIdx ?? -1), undefined);
+  assertEquals(db.blockMap.get(bareIdx ?? -1), [0, 2]);
 
   // Expected revs are reversed, so the digest does not depend on row order.
   const [live, liveSt] = await db.checksum(crypto);
@@ -740,15 +742,19 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
   assertEquals(loaded.eids.num, db.eids.num);
   assertEquals(loaded.blocks.length, 2);
   assertEquals(loaded.blockMap.get(loaded.eids.idx(child) ?? -1), [0, 0]);
-  assertEquals(loaded.blockMap.get(loaded.eids.idx(parent) ?? -1), undefined);
-  assertEquals(loaded.blockMap.get(loaded.eids.idx(wide) ?? -1), [0, 2]);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(parent) ?? -1), [0, 1]);
+  assertEquals(loaded.blockMap.get(loaded.eids.idx(wide) ?? -1), [0, 3]);
   assertEquals(loaded.blockMap.get(loaded.eids.idx(last) ?? -1), [1, 0]);
   assertEquals(loaded.pids.getNum(0), loaded.eids.idx(parent));
   assertEquals(loaded.typs.getNum(loaded.eids.idx(parent) ?? -1), noneIdx);
-  assertEquals(loaded.crds.getNum(loaded.eids.idx(parent) ?? -1), 0);
+  assertEquals(loaded.crds.getNum(loaded.eids.idx(parent) ?? -1), unsetClk);
+  assertEquals(loaded.upds.getNum(loaded.eids.idx(parent) ?? -1), unsetClk);
+  assertEquals(loaded.ctrs.getNum(loaded.eids.idx(parent) ?? -1), noneIdx);
   assertEquals(loaded.pids.blank, noneIdx);
   assertEquals(loaded.typs.blank, noneIdx);
-  assertEquals(loaded.crds.blank, 0);
+  assertEquals(loaded.ctrs.blank, noneIdx);
+  assertEquals(loaded.crds.blank, unsetClk);
+  assertEquals(loaded.upds.blank, unsetClk);
 
   const [ent, entSt] = await loaded.getEnt(child);
   assertEquals(entSt, Status.Success);

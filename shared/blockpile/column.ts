@@ -13,6 +13,10 @@ import {
   words4,
 } from "./bytes.ts";
 
+// unsetClk is a created or updated time that means the row was never written.
+// Apply only stores a safe integer, so this value stays free.
+export const unsetClk = 2 ** 53;
+
 // Column holds one slot per eid index.
 // Slot i belongs to eid index i. Slots may repeat.
 // width is the byte length of one slot.
@@ -32,6 +36,11 @@ export class Column {
   // num is how many slots the column holds.
   get num(): number {
     return this.#num;
+  }
+
+  // cover grows the column to n slots. A new slot is blank.
+  cover(n: number): Status {
+    return this.#cover(n);
   }
 
   // open builds a column from packed slots and keeps raw as that storage.
@@ -84,7 +93,8 @@ export class Column {
     const width = this.width;
     const u32 = width === 4 && Number.isInteger(blank) && blank > 0 &&
       blank <= 0xffffffff;
-    const u64 = width === 8 && Number.isSafeInteger(blank) && blank > 0;
+    const u64 = width === 8 && Number.isInteger(blank) && blank > 0 &&
+      blank <= unsetClk;
     if (blank !== 0 && !u32 && !u64) return Status.InvalidParam;
     this.#fit(n * width);
     if (blank !== 0) {

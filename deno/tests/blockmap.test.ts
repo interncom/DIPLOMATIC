@@ -29,24 +29,42 @@ Deno.test("BlockMap load records each block's entries in order", () => {
   assertEquals(map.get(5), undefined);
   assertEquals(map.load([8]), [4, Status.Success]);
   assertEquals(map.get(5), [4, 0]);
+
+  // The file is one count per block. open rebuilds the same coords.
+  const [opened, ost] = BlockMap.open(map.bytes());
+  assertEquals(ost, Status.Success);
+  if (opened === undefined) throw new Error("open");
+  assertEquals(opened.get(0), [0, 0]);
+  assertEquals(opened.get(4), [3, 0]);
+  assertEquals(opened.get(5), [4, 0]);
+  assertEquals(opened.blockHi(), 4);
 });
 
-Deno.test("BlockMap place records one index and leaves a hole unset", () => {
+Deno.test("BlockMap place records the next index in order", () => {
   const map = new BlockMap();
   assertEquals(map.blockHi(), undefined);
+  assertEquals(map.bytes().byteLength, 0);
+  const [empty, est] = BlockMap.open(map.bytes());
+  assertEquals(est, Status.Success);
+  if (empty === undefined) throw new Error("open");
+  assertEquals(empty.blockHi(), undefined);
   assertEquals(map.place(0, 0, 0), [0, Status.Success]);
   assertEquals(map.blockHi(), 0);
-  assertEquals(map.place(2, 1, 4), [2, Status.Success]);
-  assertEquals(map.blockHi(), 1);
   assertEquals(map.get(0), [0, 0]);
-  assertEquals(map.get(1), undefined);
-  assertEquals(map.get(2), [1, 4]);
+  assertEquals(map.place(2, 1, 4), [undefined, Status.InvalidParam]);
+  assertEquals(map.place(1, 0, 1), [1, Status.Success]);
+  assertEquals(map.get(1), [0, 1]);
+  assertEquals(map.place(2, 1, 0), [2, Status.Success]);
+  assertEquals(map.blockHi(), 1);
+  assertEquals(map.get(2), [1, 0]);
   assertEquals(map.place(2, 0, 1), [undefined, Status.InvalidParam]);
-  assertEquals(map.place(1, 3, 0), [1, Status.Success]);
-  assertEquals(map.get(1), [3, 0]);
+  assertEquals(map.place(1, 3, 0), [undefined, Status.InvalidParam]);
   assertEquals(map.place(-1, 0, 0), [undefined, Status.InvalidParam]);
   assertEquals(map.place(0.5, 0, 0), [undefined, Status.InvalidParam]);
   assertEquals(map.place(3, 0xffffffff, 0), [undefined, Status.InvalidParam]);
   assertEquals(map.place(3, 0, -1), [undefined, Status.InvalidParam]);
+  assertEquals(map.place(3, 1, 2), [undefined, Status.InvalidParam]);
   assertEquals(map.get(3), undefined);
+  assertEquals(map.place(3, 1, 1), [3, Status.Success]);
+  assertEquals(map.get(3), [1, 1]);
 });

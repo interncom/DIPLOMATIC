@@ -15,7 +15,7 @@ import { putU32, readU32, readUvar, uvar, word4, words4 } from "./bytes.ts";
 import { Block } from "./block.ts";
 import { BlockMap } from "./blockmap.ts";
 import { BytesDict } from "./bytesdict.ts";
-import { Column } from "./column.ts";
+import { Column, unsetClk } from "./column.ts";
 import { tagMapEntMaxNum } from "./consts.ts";
 import {
   anyDirty,
@@ -224,7 +224,7 @@ export type EntitiesQuery =
 // Slot i of each column belongs to eids index i.
 // A pid is an index into eids. A typ is an index into typDict.
 // A tag code is an index into tagDict.
-// blockMap places each eid index that has a body. A pid seen first has no body yet.
+// blockMap places every eid index. A pid with no row keeps an empty entry.
 export class PileDB {
   // PileDB is a columnar store.
   // We store the attributes from an ent's head in separate columns.
@@ -243,16 +243,16 @@ export class PileDB {
   blockMap = new BlockMap();
 
   // Head columns.
-  // crds holds each ent's created time, eight bytes, milliseconds. A new slot is 0.
-  crds = new Column(clkBytes);
-  // upds holds each ent's updated time, eight bytes, milliseconds. A new slot is 0.
-  upds = new Column(clkBytes);
+  // crds holds each ent's created time, eight bytes, milliseconds. A new slot is unset.
+  crds = new Column(clkBytes, unsetClk);
+  // upds holds each ent's updated time, eight bytes, milliseconds. A new slot is unset.
+  upds = new Column(clkBytes, unsetClk);
   // pids holds each ent's parent (if any), as an index into eids. A new slot is absent.
   pids = new Column(4, noneIdx);
   // typs holds each ent's type, as an index into typDict. A new slot is absent.
   typs = new Column(4, noneIdx);
-  // ctrs holds each ent's message counter, four bytes. A new slot is 0.
-  ctrs = new Column(4);
+  // ctrs holds each ent's message counter, four bytes. A new slot is absent.
+  ctrs = new Column(4, noneIdx);
   // tags holds each ent's tag codes. A code is an index into tagDict.
   tags = new TagMap();
 
@@ -280,11 +280,11 @@ export class PileDB {
     this.tagDict = new StrDict();
     this.blocks = [];
     this.blockMap = new BlockMap();
-    this.crds = new Column(clkBytes);
-    this.upds = new Column(clkBytes);
+    this.crds = new Column(clkBytes, unsetClk);
+    this.upds = new Column(clkBytes, unsetClk);
     this.pids = new Column(4, noneIdx);
     this.typs = new Column(4, noneIdx);
-    this.ctrs = new Column(4);
+    this.ctrs = new Column(4, noneIdx);
     this.tags = new TagMap();
     // Every head is dirty. Leaving blocks empty keeps the old block files.
     this.#dirty = freshDirtyFlags();
@@ -353,12 +353,20 @@ export class PileDB {
     const parts: ValStat<PileFile>[] = [];
     if (d === undefined || d.crds) {
       parts.push(
-        pileFile(columnPath("crds"), columnCodec(clkBytes), this.crds),
+        pileFile(
+          columnPath("crds"),
+          columnCodec(clkBytes, unsetClk),
+          this.crds,
+        ),
       );
     }
     if (d === undefined || d.upds) {
       parts.push(
-        pileFile(columnPath("upds"), columnCodec(clkBytes), this.upds),
+        pileFile(
+          columnPath("upds"),
+          columnCodec(clkBytes, unsetClk),
+          this.upds,
+        ),
       );
     }
     if (d === undefined || d.pids) {
@@ -372,7 +380,9 @@ export class PileDB {
       );
     }
     if (d === undefined || d.ctrs) {
-      parts.push(pileFile(columnPath("ctrs"), columnCodec(4), this.ctrs));
+      parts.push(
+        pileFile(columnPath("ctrs"), columnCodec(4, noneIdx), this.ctrs),
+      );
     }
     if (d === undefined || d.eids) {
       parts.push(pileFile(bytesdictPath("eids"), bytesDictCodec, this.eids));
@@ -484,15 +494,15 @@ export class PileDB {
     const got = await storage.readMany([...paths, pileGen]);
     if (got.length !== paths.length + 1) return err(Status.DatabaseError);
 
-    const [crds, crdSt] = decoded(got[0], columnCodec(clkBytes));
+    const [crds, crdSt] = decoded(got[0], columnCodec(clkBytes, unsetClk));
     if (crdSt !== Status.Success) return err(crdSt);
-    const [upds, updSt] = decoded(got[1], columnCodec(clkBytes));
+    const [upds, updSt] = decoded(got[1], columnCodec(clkBytes, unsetClk));
     if (updSt !== Status.Success) return err(updSt);
     const [pids, pidSt] = decoded(got[2], columnCodec(4, noneIdx));
     if (pidSt !== Status.Success) return err(pidSt);
     const [typs, typColSt] = decoded(got[3], columnCodec(4, noneIdx));
     if (typColSt !== Status.Success) return err(typColSt);
-    const [ctrs, ctrSt] = decoded(got[4], columnCodec(4));
+    const [ctrs, ctrSt] = decoded(got[4], columnCodec(4, noneIdx));
     if (ctrSt !== Status.Success) return err(ctrSt);
     const [eids, eidSt] = decoded(got[5], bytesDictCodec);
     if (eidSt !== Status.Success) return err(eidSt);
@@ -564,9 +574,9 @@ export class PileDB {
 
     // A bare pid is interned and has no head, so it is not a row.
     for (let i = 0; i < n; i++) {
-      if (this.blockMap.get(i) === undefined) continue;
-      const raw = this.eids.get(i);
       const ms = this.upds.getNum(i);
+      if (ms === undefined || ms === unsetClk) continue;
+      const raw = this.eids.get(i);
       const ctr = this.ctrs.getNum(i);
 
       // A placed head with a broken eid or column is corrupt.
@@ -771,9 +781,13 @@ export class PileDB {
     tidx?: number,
     typeName?: string,
   ): ValStat<EntRow | undefined> {
-    // A body slot means a head was stored. A bare pid has none.
+    // unsetClk means the index was reserved for a pid and has no row yet.
+    const updated = this.upds.getNum(eidx);
+    if (updated === undefined || updated === unsetClk) return ok(undefined);
+
+    // A stored head has a body slot. A missing one is corrupt.
     const coords = this.blockMap.get(eidx);
-    if (coords === undefined) return ok(undefined);
+    if (coords === undefined) return err(Status.DatabaseError);
     const [blockIdx, entryIdx] = coords;
     const block = this.blocks[blockIdx];
     if (block === undefined) return err(Status.DatabaseError);
@@ -781,7 +795,6 @@ export class PileDB {
     if (blen === undefined) return err(Status.DatabaseError);
 
     // Read the head. Updated at is written last, so a placed body has it.
-    const updated = this.upds.getNum(eidx);
     const ctr = this.ctrs.getNum(eidx);
     const typIdx = this.typs.getNum(eidx);
     if (updated === undefined || ctr === undefined || typIdx === undefined) {
@@ -870,9 +883,12 @@ export class PileDB {
 
     // Reject an op that is not newer than the stored upd.
     // An equal time loses unless its counter is greater.
+    // unsetClk means the slot was reserved, so it is not a stored time.
     const prevUpd = this.upds.getNum(eidx);
-    if (prevUpd !== undefined && updated < prevUpd) return Status.NoChange;
-    if (prevUpd !== undefined && updated === prevUpd) {
+    if (prevUpd !== undefined && prevUpd !== unsetClk && updated < prevUpd) {
+      return Status.NoChange;
+    }
+    if (prevUpd !== undefined && prevUpd !== unsetClk && updated === prevUpd) {
       const prevCtr = this.ctrs.getNum(eidx);
       if (prevCtr !== undefined && op.ctr <= prevCtr) return Status.NoChange;
     }
@@ -931,6 +947,12 @@ export class PileDB {
       if (pidHit === undefined) this.#dirty.eids = true;
       const [, pidSt] = this.pids.setNum(eidx, pidx);
       if (pidSt !== Status.Success) return pidSt;
+
+      // A pid seen for the first time takes the next block entry, still unset.
+      if (this.blockMap.get(pidx) === undefined) {
+        const reserveSt = this.#reserve(pidx);
+        if (reserveSt !== Status.Success) return reserveSt;
+      }
     } else {
       const [, pidSt] = this.pids.setNum(eidx, noneIdx);
       if (pidSt !== Status.Success) return pidSt;
@@ -965,6 +987,31 @@ export class PileDB {
     if (prevTyp !== undefined) types.add(prevTyp);
     if (isMutateOp(op)) types.add(op.type);
     applied.push(op.eid);
+    return Status.Success;
+  }
+
+  // reserve gives eidx an empty body and unset heads. A later row fills them.
+  #reserve(eidx: number): Status {
+    // Append an empty body so eidx owns the next entry.
+    const bst = this.#storeBody(eidx, undefined);
+    if (bst !== Status.Success) return bst;
+
+    // Grow each head through eidx. A new slot keeps that column's blank.
+    const n = eidx + 1;
+    for (const col of [this.crds, this.upds, this.pids, this.typs, this.ctrs]) {
+      const st = col.cover(n);
+      if (st !== Status.Success) return st;
+    }
+    const [, tagSt] = this.tags.setTags(eidx, []);
+    if (tagSt !== Status.Success) return tagSt;
+
+    // These files grew. saveDirty writes them.
+    this.#dirty.crds = true;
+    this.#dirty.upds = true;
+    this.#dirty.pids = true;
+    this.#dirty.typs = true;
+    this.#dirty.ctrs = true;
+    this.#dirty.tags = true;
     return Status.Success;
   }
 

@@ -36,6 +36,7 @@ function fill(): BlockMap {
 }
 
 const ones = fill();
+const saved = ones.bytes();
 
 Deno.bench("BlockMap.get", () => {
   const hit = ones.get(at);
@@ -56,6 +57,16 @@ Deno.bench(`BlockMap.load ${million}`, bulkOpts, () => {
     if (st === Status.Success && block !== undefined) n += block;
   }
   keep(n);
+});
+
+Deno.bench("BlockMap.bytes", bulkOpts, () => {
+  keep(ones.bytes().byteLength);
+});
+
+Deno.bench("BlockMap.open", bulkOpts, () => {
+  const [map, st] = BlockMap.open(saved);
+  if (st !== Status.Success || map === undefined) throw new Error("open");
+  keep(map.blockHi() ?? -1);
 });
 
 Deno.bench(`BlockMap.load ${million} sized`, bulkOpts, () => {

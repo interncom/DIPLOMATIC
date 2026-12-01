@@ -306,16 +306,16 @@ Deno.test("saveBlockMap and loadBlockMap round-trip a block map", async () => {
   const store = new MemPileStorage();
   const map = new BlockMap();
   assertEquals(map.load([6, 4]), [0, Status.Success]);
-  assertEquals(map.place(3, 2, 1), [3, Status.Success]);
-  assertEquals(map.load([9]), [1, Status.Success]);
+  assertEquals(map.place(2, 1, 0), [2, Status.Success]);
+  assertEquals(map.load([9]), [2, Status.Success]);
   assertEquals(
     await saveBlockMap(store, "bodies", map),
     [undefined, Status.Success],
   );
   assertEquals([...store.files.keys()], ["blockmap-bodies.map"]);
 
-  // The file keeps the pairs from save time.
-  assertEquals(map.place(5, 0, 0), [5, Status.Success]);
+  // The file keeps the counts from save time.
+  assertEquals(map.place(4, 2, 1), [4, Status.Success]);
 
   const [loaded, st] = await loadBlockMap(store, "bodies");
   assertEquals(st, Status.Success);
@@ -323,12 +323,11 @@ Deno.test("saveBlockMap and loadBlockMap round-trip a block map", async () => {
   assertEquals(loaded === map, false);
   assertEquals(loaded.get(0), [0, 0]);
   assertEquals(loaded.get(1), [0, 1]);
-  assertEquals(loaded.get(2), undefined);
-  assertEquals(loaded.get(3), [2, 1]);
-  assertEquals(loaded.get(4), [1, 0]);
-  assertEquals(loaded.get(5), undefined);
-  assertEquals(loaded.load([8]), [2, Status.Success]);
-  assertEquals(loaded.get(5), [2, 0]);
+  assertEquals(loaded.get(2), [1, 0]);
+  assertEquals(loaded.get(3), [2, 0]);
+  assertEquals(loaded.get(4), undefined);
+  assertEquals(loaded.load([8]), [3, Status.Success]);
+  assertEquals(loaded.get(4), [3, 0]);
 });
 
 Deno.test("saveTagMap and loadTagMap round-trip a tag map", async () => {

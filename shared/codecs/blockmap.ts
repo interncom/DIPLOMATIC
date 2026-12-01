@@ -1,4 +1,4 @@
-// Encodes a BlockMap as a block count, then each pair.
+// Encodes a BlockMap as one count per block.
 
 import { BlockMap } from "../blockpile/blockmap.ts";
 import { ICodecStruct } from "../codec.ts";
@@ -17,7 +17,6 @@ export function blockMapCodec(): ICodecStruct<BlockMap> {
       const n = dec.remaining();
       const [raw, st] = dec.readBytes(n, { zeroCopy: true });
       if (st !== Status.Success) return err(st);
-      if (raw === undefined) return err(Status.InvalidMessage);
       return BlockMap.open(raw);
     },
   };

@@ -8,7 +8,7 @@ import {
   tagMapTagsMaxNum,
 } from "../../shared/blockpile/consts.ts";
 import { StrDict } from "../../shared/blockpile/strdict.ts";
-import { TagMap } from "../../shared/blockpile/tagmap.ts";
+import { tagChunkSlots, TagMap } from "../../shared/blockpile/tagmap.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { tagMapCodec } from "../../shared/codecs/tagmap.ts";
 import { Status } from "../../shared/consts.ts";
@@ -389,4 +389,51 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   const [ents, entsSt] = encodeStruct(tagMapCodec(0, 4), grown);
   assertEquals(entsSt, Status.VarLimitExceeded);
   assertEquals(ents, undefined);
+});
+
+Deno.test("TagMap chunks ents and skips an unchanged setTags", () => {
+  const per = tagChunkSlots();
+  const map = new TagMap();
+  assertEquals(map.chunkCount, 0);
+  assertEquals(map.takeDirty(), []);
+  assertEquals(must(map.setTags(per, [2])), per);
+  assertEquals(map.num, per + 1);
+  assertEquals(map.chunkCount, 2);
+  assertEquals(map.chunkOf(0), 0);
+  assertEquals(map.chunkOf(per - 1), 0);
+  assertEquals(map.chunkOf(per), 1);
+  assertEquals(map.chunkOf(per + 1), undefined);
+  assertEquals(map.takeDirty(), [0, 1]);
+  assertEquals(map.takeDirty(), []);
+
+  // The same codes stay in place and leave the chunk clean.
+  assertEquals(must(map.setTags(0, [1])), 0);
+  assertEquals(map.takeDirty(), [0]);
+  assertEquals(must(map.setTags(per, [1, 2])), per);
+  assertEquals(entsOf(map, 1), [0, per]);
+  assertEquals(map.takeDirty(), [1]);
+  assertEquals(must(map.setTags(0, [1])), 0);
+  assertEquals(entsOf(map, 1), [0, per]);
+  assertEquals(map.takeDirty(), []);
+
+  const head = must(map.writeChunk(0));
+  assertEquals(head.byteLength, per + 2);
+  assertEquals(head[0], 1);
+  assertEquals(head[per], 1);
+  assertEquals(head[per + 1], 1);
+  assertEquals(must(map.writeChunk(1)), new Uint8Array([2, 2, 1, 2]));
+  assertEquals(map.writeChunk(2), [undefined, Status.InvalidParam]);
+  assertEquals(map.writeChunk(-1), [undefined, Status.InvalidParam]);
+
+  // A chunk that already ends at num is left clean when the map grows past it.
+  const exact = new TagMap();
+  assertEquals(must(exact.setTags(per - 1, [])), per - 1);
+  assertEquals(exact.chunkCount, 1);
+  assertEquals(exact.takeDirty(), [0]);
+  const zero = must(exact.writeChunk(0));
+  assertEquals(zero.byteLength, per + 1);
+  assertEquals(zero[per], 0);
+  assertEquals(must(exact.setTags(per, [2])), per);
+  assertEquals(exact.takeDirty(), [1]);
+  assertEquals(must(exact.writeChunk(1)), new Uint8Array([1, 1, 2]));
 });

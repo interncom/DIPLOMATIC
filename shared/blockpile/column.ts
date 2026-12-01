@@ -12,15 +12,16 @@ import {
   word4,
   words4,
 } from "./bytes.ts";
+import { colChunkBytes } from "./consts.ts";
 
 // unsetClk is a created or updated time that means the row was never written.
 // Apply only stores a safe integer, so this value stays free.
 export const unsetClk = 2 ** 53;
 
-// colChunkBytes is the packed bytes one column chunk holds.
-export const colChunkBytes = 128 * 1024;
+// colChunkBytes is the packed bytes one column chunk holds. Edit it in consts.ts.
+export { colChunkBytes };
 
-// colChunkSlots is how many slots fit in one 128KB chunk.
+// colChunkSlots is how many slots fit in one column chunk.
 export function colChunkSlots(width: number): number {
   if (!Number.isInteger(width) || width < 1) return 0;
   const n = Math.floor(colChunkBytes / width);

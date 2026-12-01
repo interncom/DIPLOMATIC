@@ -3,12 +3,13 @@
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { ByteOrder } from "./byteorder.ts";
+import { eidChunkBytes } from "./consts.ts";
 
 // u32Max is the largest length or start that fits in one slot.
 const u32Max = 0xffffffff;
 
-// eidChunkBytes is the packed bytes one pile eid chunk holds.
-export const eidChunkBytes = 128 * 1024;
+// eidChunkBytes is the packed bytes one eid chunk holds. Edit it in consts.ts.
+export { eidChunkBytes };
 
 // BytesDict assigns each distinct byte string an index.
 // The first entry is 0. A repeat keeps its index.

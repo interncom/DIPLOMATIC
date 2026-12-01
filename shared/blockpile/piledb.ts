@@ -34,7 +34,7 @@ import { blockMapCodec, blockmapPath } from "./storage/blockmap.ts";
 import { eidFiles, eidOrderPath, loadEids } from "./storage/eid.ts";
 import { colCountPath, colFiles, loadCols } from "./storage/column.ts";
 import { strDictCodec, strdictPath } from "./storage/strdict.ts";
-import { tagMapCodec, tagmapPath } from "./storage/tagmap.ts";
+import { loadTags, tagCountPath, tagFiles } from "./storage/tagmap.ts";
 import { StrDict } from "./strdict.ts";
 import { TagMap } from "./tagmap.ts";
 import { PileHeads } from "./types.ts";
@@ -320,9 +320,17 @@ export class PileDB {
     // eidNum is the entry count this write includes. A later add stays unsaved.
     const eidNum = this.eids.num;
     const cols = this.#takeCols(undefined);
-    const [, st] = await this.#saveFiles(storage, undefined, blocks, cols);
+    const tags = this.#takeTags(undefined);
+    const [, st] = await this.#saveFiles(
+      storage,
+      undefined,
+      blocks,
+      cols,
+      tags,
+    );
     if (st !== Status.Success) {
       this.#keepCols(cols);
+      this.#keepTags(tags);
       return err(st);
     }
     this.#eidSaved = eidNum;
@@ -357,17 +365,20 @@ export class PileDB {
     const wroteEids = base || d.eids;
     const eidNum = this.eids.num;
     const cols = this.#takeCols(base ? undefined : d);
+    const tags = this.#takeTags(base ? undefined : d);
     const [, st] = await this.#saveFiles(
       storage,
       base ? undefined : d,
       blocks,
       cols,
+      tags,
       gen,
     );
     if (st !== Status.Success) {
       if (base) this.#gen = 0;
       this.#markAllDirty(d);
       this.#keepCols(cols);
+      this.#keepTags(tags);
       return err(st);
     }
     if (wroteEids) this.#eidSaved = eidNum;
@@ -402,6 +413,17 @@ export class PileDB {
     };
   }
 
+  // takeTags returns the dirty tag chunks this save writes and clears them.
+  #takeTags(which: DirtyFlags | undefined): number[] | undefined {
+    if (which !== undefined && !which.tags) return undefined;
+    return this.tags.takeDirty();
+  }
+
+  // keepTags marks taken tag chunks dirty again. A failed save calls it.
+  #keepTags(taken: number[] | undefined): void {
+    if (taken !== undefined) this.tags.keepDirty(taken);
+  }
+
   // keepCols marks taken chunks dirty again. A failed save calls it.
   #keepCols(taken: ColChunks): void {
     if (taken.crds !== undefined) this.crds.keepDirty(taken.crds);
@@ -409,6 +431,17 @@ export class PileDB {
     if (taken.pids !== undefined) this.pids.keepDirty(taken.pids);
     if (taken.typs !== undefined) this.typs.keepDirty(taken.typs);
     if (taken.ctrs !== undefined) this.ctrs.keepDirty(taken.ctrs);
+  }
+
+  // writeTags appends the tag chunks and the ent count.
+  #writeTags(
+    parts: ValStat<PileFile>[],
+    chunks: readonly number[] | undefined,
+  ): Status {
+    const [files, fst] = tagFiles("tags", this.tags, chunks);
+    if (fst !== Status.Success) return fst;
+    for (const file of files) parts.push(ok(file));
+    return Status.Success;
   }
 
   // writeCol appends name's chunks and its slot count.
@@ -430,6 +463,7 @@ export class PileDB {
     d: DirtyFlags | undefined,
     blocks: readonly [number, Block][],
     cols: ColChunks,
+    tags: number[] | undefined,
     gen?: Uint8Array,
   ): Promise<ValStat<void>> {
     // typ means typDict. tag means tagDict. bodies means where each eid sits.
@@ -492,7 +526,11 @@ export class PileDB {
       parts.push(pileFile(strdictPath("tag"), strDictCodec, this.tagDict));
     }
     if (d === undefined || d.tags) {
-      parts.push(pileFile(tagmapPath("tags"), tagMapCodec, this.tags));
+      const st = this.#writeTags(
+        parts,
+        d === undefined ? undefined : tags ?? [],
+      );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.map) {
       parts.push(
@@ -582,7 +620,7 @@ export class PileDB {
       ok(eidOrderPath),
       strdictPath("typ"),
       strdictPath("tag"),
-      tagmapPath("tags"),
+      tagCountPath("tags"),
       blockmapPath("bodies"),
     ];
     const paths: string[] = [];
@@ -629,7 +667,9 @@ export class PileDB {
     if (dictSt !== Status.Success) return err(dictSt);
     const [tagDict, tagDictSt] = decoded(got[7], strDictCodec);
     if (tagDictSt !== Status.Success) return err(tagDictSt);
-    const [tags, tagsSt] = decoded(got[8], tagMapCodec);
+    const [tagCnt, tagCntSt] = fileBytes(got[8]);
+    if (tagCntSt !== Status.Success) return err(tagCntSt);
+    const [tags, tagsSt] = await loadTags(storage, "tags", tagCnt);
     if (tagsSt !== Status.Success) return err(tagsSt);
     const [blockMap, mapSt] = decoded(got[9], blockMapCodec);
     if (mapSt !== Status.Success) return err(mapSt);
@@ -1100,7 +1140,7 @@ export class PileDB {
     this.#dirty.pids = true;
     this.#dirty.typs = true;
     this.#dirty.ctrs = true;
-    this.#dirty.tags = true;
+    if (this.tags.hasDirty()) this.#dirty.tags = true;
 
     // Return (with signals on data updates).
     if (prevTyp !== undefined) types.add(prevTyp);
@@ -1130,7 +1170,7 @@ export class PileDB {
     this.#dirty.pids = true;
     this.#dirty.typs = true;
     this.#dirty.ctrs = true;
-    this.#dirty.tags = true;
+    if (this.tags.hasDirty()) this.#dirty.tags = true;
     return Status.Success;
   }
 

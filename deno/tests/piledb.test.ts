@@ -736,7 +736,8 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
     "pids00000000.col",
     "strdict-tag.str",
     "strdict-typ.str",
-    "tagmap-tags.tag",
+    "tags.cnt",
+    "tags00000000.tag",
     "typs.cnt",
     "typs00000000.col",
     "upds.cnt",
@@ -916,7 +917,8 @@ const headFiles = [
   "pids00000000.col",
   "strdict-tag.str",
   "strdict-typ.str",
-  "tagmap-tags.tag",
+  "tags.cnt",
+  "tags00000000.tag",
   "typs.cnt",
   "typs00000000.col",
   "upds.cnt",
@@ -983,9 +985,10 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   const map = store.files.get("blockmap-bodies.map");
   const eidFile = store.files.get("eids00000000.eid");
   const eidOrder = store.files.get("eidorder.ord");
+  const tagChunk = store.files.get("tags00000000.tag");
   if (
     gen2 === undefined || map === undefined || eidFile === undefined ||
-    eidOrder === undefined
+    eidOrder === undefined || tagChunk === undefined
   ) {
     throw new Error("gen");
   }
@@ -1026,6 +1029,7 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   assertStrictEquals(store.files.get("blockmap-bodies.map"), map);
   assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
   assertStrictEquals(store.files.get("eidorder.ord"), eidOrder);
+  assertStrictEquals(store.files.get("tags00000000.tag"), tagChunk);
   const gen3 = store.files.get("gen");
   if (gen3 === undefined) throw new Error("gen");
   assertEquals(readU32(gen3, 0), 3);
@@ -1099,19 +1103,23 @@ Deno.test("saveDirty after clear writes the heads and leaves old blocks", async 
   const block0 = store.files.get("block00000000.blk");
   const eidFile = store.files.get("eids00000000.eid");
   const crds0 = store.files.get("crds00000000.col");
+  const tags0 = store.files.get("tags00000000.tag");
   if (
-    block0 === undefined || eidFile === undefined || crds0 === undefined
+    block0 === undefined || eidFile === undefined || crds0 === undefined ||
+    tags0 === undefined
   ) throw new Error("block0");
   assertEquals(await db.clear(), Status.Success);
   assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
   assertStrictEquals(store.files.get("block00000000.blk"), block0);
   assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
   assertStrictEquals(store.files.get("crds00000000.col"), crds0);
+  assertStrictEquals(store.files.get("tags00000000.tag"), tags0);
 
   const loaded = new PileDB();
   assertEquals(await loaded.load(store), [undefined, Status.Success]);
   assertEquals(loaded.eids.num, 0);
   assertEquals(loaded.crds.num, 0);
+  assertEquals(loaded.tags.num, 0);
   assertEquals(loaded.blocks.length, 0);
   const [ent, st] = await loaded.getEnt(eid);
   assertEquals(st, Status.Success);

@@ -10,9 +10,21 @@ import {
   varU32Bytes,
   writeVarU32,
 } from "./bytes.ts";
-import { tagIdxBytes, tagMapEntMaxNum, tagMapTagsMaxNum } from "./consts.ts";
+import {
+  tagChunkBytes,
+  tagIdxBytes,
+  tagMapEntMaxNum,
+  tagMapTagsMaxNum,
+} from "./consts.ts";
 import { StrDict } from "./strdict.ts";
 import { EntIndex, TagCode } from "./types.ts";
+
+// tagChunkSlots is how many ents fit in one tag chunk.
+export function tagChunkSlots(): number {
+  if (!Number.isInteger(tagIdxBytes) || tagIdxBytes < 1) return 0;
+  const n = Math.floor(tagChunkBytes / tagIdxBytes);
+  return n > 0 ? n : 1;
+}
 
 // u32Max is the largest tag code.
 const u32Max = 0xffffffff;
@@ -59,6 +71,8 @@ export class TagMap {
   #tag2ents = new Map<TagCode, Post>();
   // totalEnts is how many ents the map holds, including ones with no tags.
   #totalEnts = 0;
+  // dirty is the chunk indexes changed since the last take.
+  #dirty = new Set<number>();
 
   // constructor sets maxEnts and maxTags, the caps open and setTags enforce.
   constructor(
@@ -69,6 +83,40 @@ export class TagMap {
   // num is how many ents the map holds.
   get num(): number {
     return this.#totalEnts;
+  }
+
+  // chunkCount is how many ent-index chunks the map fills.
+  get chunkCount(): number {
+    if (this.#totalEnts === 0) return 0;
+    const per = tagChunkSlots();
+    if (per < 1) return 0;
+    return Math.floor((this.#totalEnts - 1) / per) + 1;
+  }
+
+  // chunkOf returns the chunk that holds ent e.
+  chunkOf(e: number): number | undefined {
+    if (!Number.isInteger(e) || e < 0 || e >= this.#totalEnts) return undefined;
+    const per = tagChunkSlots();
+    if (per < 1) return undefined;
+    return Math.floor(e / per);
+  }
+
+  // hasDirty reports whether a chunk changed since the last take.
+  hasDirty(): boolean {
+    return this.#dirty.size > 0;
+  }
+
+  // takeDirty returns the dirty chunk indexes and clears them.
+  takeDirty(): number[] {
+    const xs = [...this.#dirty];
+    xs.sort((a, b) => a - b);
+    this.#dirty.clear();
+    return xs;
+  }
+
+  // keepDirty marks these chunks dirty again. A failed save calls it.
+  keepDirty(xs: readonly number[]) {
+    for (const i of xs) this.#dirty.add(i);
   }
 
   // open loads each ent's varints from raw and builds both lists.
@@ -258,7 +306,15 @@ export class TagMap {
       if (!u32(c)) return err(Status.InvalidParam);
       if (next.indexOf(c) < 0) next.push(c);
     }
-    if (e >= this.#totalEnts) this.#totalEnts = e + 1;
+
+    // The same codes leave this chunk clean. A new ent still grows the map.
+    if (e < this.#totalEnts && this.#same(e, next)) return ok(e);
+    const from = this.#totalEnts;
+    if (e >= from) {
+      this.#totalEnts = e + 1;
+      this.#touchSpan(from, e + 1);
+    }
+    if (e < from) this.#touch(e);
 
     // Drop e from its current tags, then store the new list.
     const [at, found] = this.#seek(e);
@@ -295,6 +351,78 @@ export class TagMap {
       codes.push(c);
     }
     return ok([codes, dict.block.num !== before]);
+  }
+
+  // writeChunk encodes chunk i. Counts are fixed width, then that range's codes.
+  writeChunk(i: number): ValStat<Uint8Array> {
+    const per = tagChunkSlots();
+    if (per < 1 || !Number.isInteger(i) || i < 0 || i >= this.chunkCount) {
+      return err(Status.InvalidParam);
+    }
+    const lo = i * per;
+    const hi = Math.min(this.#totalEnts, lo + per);
+    const n = hi - lo;
+    const width = tagIdxBytes;
+    const counts = new Uint8Array(n * width);
+
+    // Measure the codes of tagged ents in this range. A missing ent counts as zero.
+    const [k0] = this.#seek(lo);
+    let k1 = k0;
+    let codeBytes = 0;
+    while (k1 < this.#numEnts) {
+      const ent = this.#entIdxs[k1] ?? 0;
+      if (ent >= hi) break;
+      const cnt = readWidth(this.#counts, k1 * width, width);
+      putWidth(counts, (ent - lo) * width, cnt, width);
+      const start = this.#offsets[k1] ?? 0;
+      for (let j = 0; j < cnt; j++) {
+        codeBytes += varU32Bytes(this.#ent2tags[start + j] ?? 0);
+      }
+      k1++;
+    }
+    if (codeBytes > 0xffffffff) return err(Status.VarLimitExceeded);
+
+    // Counts, the payload length, then the codes.
+    const lenBytes = varU32Bytes(codeBytes);
+    const out = new Uint8Array(counts.byteLength + lenBytes + codeBytes);
+    out.set(counts, 0);
+    let p = counts.byteLength + writeVarU32(out, counts.byteLength, codeBytes);
+    for (let k = k0; k < k1; k++) {
+      const start = this.#offsets[k] ?? 0;
+      const cnt = readWidth(this.#counts, k * width, width);
+      for (let j = 0; j < cnt; j++) {
+        p += writeVarU32(out, p, this.#ent2tags[start + j] ?? 0);
+      }
+    }
+    return ok(out);
+  }
+
+  // same reports whether ent e already stores next, in this order.
+  #same(e: number, next: TagCode[]): boolean {
+    const [at, found] = this.#seek(e);
+    if (!found) return next.length === 0;
+    const n = readWidth(this.#counts, at * tagIdxBytes, tagIdxBytes);
+    if (n !== next.length) return false;
+    const start = this.#offsets[at] ?? 0;
+    for (let j = 0; j < n; j++) {
+      if ((this.#ent2tags[start + j] ?? 0) !== next[j]) return false;
+    }
+    return true;
+  }
+
+  // touchSpan marks each chunk that holds an ent in from .. to-1.
+  #touchSpan(from: number, to: number) {
+    if (to <= from) return;
+    const per = tagChunkSlots();
+    if (per < 1) return;
+    const a = Math.floor(from / per);
+    const b = Math.floor((to - 1) / per);
+    for (let c = a; c <= b; c++) this.#dirty.add(c);
+  }
+
+  // touch marks the chunk that holds ent e.
+  #touch(e: number) {
+    this.#touchSpan(e, e + 1);
   }
 
   // seek returns the tagged slot of e, and whether that slot is e.

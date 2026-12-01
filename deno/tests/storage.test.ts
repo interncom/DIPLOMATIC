@@ -8,7 +8,7 @@ import { BytesDict, eidChunkBytes } from "../../shared/blockpile/bytesdict.ts";
 import { colChunkBytes, Column } from "../../shared/blockpile/column.ts";
 import { tagMapEntMaxNum } from "../../shared/blockpile/consts.ts";
 import { StrDict } from "../../shared/blockpile/strdict.ts";
-import { TagMap } from "../../shared/blockpile/tagmap.ts";
+import { tagChunkSlots, TagMap } from "../../shared/blockpile/tagmap.ts";
 import {
   IPileStorage,
   loadBlock,
@@ -43,7 +43,10 @@ import {
 } from "../../shared/blockpile/storage/strdict.ts";
 import {
   loadTagMap,
+  loadTags,
   saveTagMap,
+  tagChunkPath,
+  tagFiles,
 } from "../../shared/blockpile/storage/tagmap.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
@@ -445,6 +448,85 @@ Deno.test("saveTagMap and loadTagMap round-trip a tag map", async () => {
   assertEquals(loaded.getTags(2), [1]);
   assertEquals(Array.from(loaded.getEnts(1) ?? []), [0, 2]);
   assertEquals(Array.from(loaded.getEnts(3) ?? []), [0]);
+});
+
+Deno.test("tag chunks round-trip and a later save rewrites one chunk", async () => {
+  const empty = new TagMap();
+  const [emptyFiles, emptySt] = tagFiles("tags", empty, undefined);
+  assertEquals(emptySt, Status.Success);
+  if (emptyFiles === undefined) throw new Error("empty");
+  assertEquals(emptyFiles.map((file) => file[0]), ["tags.cnt"]);
+  assertEquals(emptyFiles[0]?.[1], new Uint8Array(4));
+
+  const map = new TagMap();
+  const per = tagChunkSlots();
+  assertEquals(map.setTags(per, [2]), [per, Status.Success]);
+  assertEquals(map.setTags(0, [7]), [0, Status.Success]);
+  const [tail, tailSt] = tagFiles("tags", map, [1]);
+  assertEquals(tailSt, Status.Success);
+  if (tail === undefined) throw new Error("tail");
+  assertEquals(tail.map((file) => file[0]), [
+    "tags00000001.tag",
+    "tags.cnt",
+  ]);
+  const copied = tail[0]?.[1];
+  if (copied === undefined) throw new Error("copy");
+  assertEquals(map.setTags(per, [99]), [per, Status.Success]);
+  assertEquals(copied[2], 2);
+  assertEquals(tagFiles("TAGS", map, undefined)[1], Status.InvalidParam);
+  assertEquals(tagFiles("tags", map, [2])[1], Status.InvalidParam);
+  assertEquals(tagFiles("tags", map, [-1])[1], Status.InvalidParam);
+  assertEquals(tagChunkPath("tags", -1)[1], Status.OutOfBounds);
+  const [dup, dupSt] = tagFiles("tags", map, [1, 1]);
+  assertEquals(dupSt, Status.Success);
+  assertEquals(dup?.map((file) => file[0]), ["tags00000001.tag", "tags.cnt"]);
+  const [only, onlySt] = tagFiles("tags", map, []);
+  assertEquals(onlySt, Status.Success);
+  assertEquals(only?.map((file) => file[0]), ["tags.cnt"]);
+
+  const [files, fst] = tagFiles("tags", map, undefined);
+  assertEquals(fst, Status.Success);
+  if (files === undefined) throw new Error("files");
+  assertEquals(files.map((file) => file[0]), [
+    "tags00000000.tag",
+    "tags00000001.tag",
+    "tags.cnt",
+  ]);
+  const store = new MemPileStorage();
+  assertEquals(await store.writeMany(files), [undefined, Status.Success]);
+  const count = store.files.get("tags.cnt");
+  if (count === undefined) throw new Error("count");
+  const [loaded, st] = await loadTags(store, "tags", count);
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("map");
+  assertEquals(loaded.num, per + 1);
+  assertEquals(loaded.chunkCount, 2);
+  assertEquals(loaded.getTags(0), [7]);
+  assertEquals(loaded.getTags(per), [99]);
+
+  // A trailing byte is not part of the chunk. A missing chunk is NotFound.
+  const chunk = store.files.get("tags00000000.tag");
+  if (chunk === undefined) throw new Error("chunk");
+  const extra = new Uint8Array(chunk.byteLength + 1);
+  extra.set(chunk);
+  store.files.set("tags00000000.tag", extra);
+  assertEquals(
+    (await loadTags(store, "tags", count))[1],
+    Status.ExtraBodyContent,
+  );
+  store.files.set("tags00000000.tag", chunk);
+  store.files.delete("tags00000001.tag");
+  assertEquals((await loadTags(store, "tags", count))[1], Status.NotFound);
+  assertEquals(
+    (await loadTags(store, "tags", new Uint8Array(3)))[1],
+    Status.InvalidMessage,
+  );
+  const over = new Uint8Array(4);
+  putU32(over, 0, tagMapEntMaxNum + 1);
+  assertEquals(
+    (await loadTags(store, "tags", over))[1],
+    Status.VarLimitExceeded,
+  );
 });
 
 Deno.test("named pile files reject a bad name or file", async () => {

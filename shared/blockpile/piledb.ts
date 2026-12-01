@@ -54,6 +54,12 @@ type ColChunks = {
   ctrs: number[] | undefined;
 };
 
+// LeafTake is the leaf ids cleared for one save. all rewrites every group.
+type LeafTake = {
+  all: boolean;
+  ids: number[];
+};
+
 // fileBytes is one readMany slot. A missing slot is DatabaseError.
 function fileBytes(vs: ValStat<Uint8Array> | undefined): ValStat<Uint8Array> {
   if (vs === undefined) return err(Status.DatabaseError);
@@ -271,8 +277,16 @@ export class PileDB {
   // eidSaved is how many eid entries the last successful save wrote.
   #eidSaved = 0;
 
+  // eidOrder means the key order is stored. False rebuilds it when the pile loads.
+  #eidOrder = true;
+
   // dirty means files changed since the last successful saveDirty.
   #dirty = nullDirtyFlags();
+
+  // constructor stores the eid key order unless opts.eidOrder is false.
+  constructor(opts?: { eidOrder?: boolean }) {
+    if (opts !== undefined && opts.eidOrder === false) this.#eidOrder = false;
+  }
 
   // apply stores each op. The body goes in a block. The other fields go in the columns.
   // An older time is NoChange. An equal time applies when its counter is greater.
@@ -321,16 +335,19 @@ export class PileDB {
     const eidNum = this.eids.num;
     const cols = this.#takeCols(undefined);
     const tags = this.#takeTags(undefined);
+    const leaves = this.#takeLeaves(undefined);
     const [, st] = await this.#saveFiles(
       storage,
       undefined,
       blocks,
       cols,
       tags,
+      undefined,
     );
     if (st !== Status.Success) {
       this.#keepCols(cols);
       this.#keepTags(tags);
+      this.#keepLeaves(leaves);
       return err(st);
     }
     this.#eidSaved = eidNum;
@@ -366,12 +383,17 @@ export class PileDB {
     const eidNum = this.eids.num;
     const cols = this.#takeCols(base ? undefined : d);
     const tags = this.#takeTags(base ? undefined : d);
+    const leaves = this.#takeLeaves(base ? undefined : d);
+    const leafIds = leaves !== undefined && !leaves.all
+      ? leaves.ids
+      : undefined;
     const [, st] = await this.#saveFiles(
       storage,
       base ? undefined : d,
       blocks,
       cols,
       tags,
+      leafIds,
       gen,
     );
     if (st !== Status.Success) {
@@ -379,6 +401,7 @@ export class PileDB {
       this.#markAllDirty(d);
       this.#keepCols(cols);
       this.#keepTags(tags);
+      this.#keepLeaves(leaves);
       return err(st);
     }
     if (wroteEids) this.#eidSaved = eidNum;
@@ -424,6 +447,18 @@ export class PileDB {
     if (taken !== undefined) this.tags.keepDirty(taken);
   }
 
+  // takeLeaves clears dirty leaf ids. all means this save rewrites every group.
+  #takeLeaves(which: DirtyFlags | undefined): LeafTake | undefined {
+    if (!this.#eidOrder) return undefined;
+    if (which !== undefined && !which.eids) return undefined;
+    return { all: which === undefined, ids: this.eids.takeOrderDirty() };
+  }
+
+  // keepLeaves marks taken leaf ids dirty again. A failed save calls it.
+  #keepLeaves(taken: LeafTake | undefined): void {
+    if (taken !== undefined) this.eids.keepOrderDirty(taken.ids);
+  }
+
   // keepCols marks taken chunks dirty again. A failed save calls it.
   #keepCols(taken: ColChunks): void {
     if (taken.crds !== undefined) this.crds.keepDirty(taken.crds);
@@ -464,6 +499,7 @@ export class PileDB {
     blocks: readonly [number, Block][],
     cols: ColChunks,
     tags: number[] | undefined,
+    leaves: readonly number[] | undefined,
     gen?: Uint8Array,
   ): Promise<ValStat<void>> {
     // typ means typDict. tag means tagDict. bodies means where each eid sits.
@@ -515,7 +551,12 @@ export class PileDB {
     }
     if (d === undefined || d.eids) {
       const from = d === undefined ? 0 : this.#eidFrom();
-      const [eidParts, eidSt] = eidFiles(this.eids, from);
+      const [eidParts, eidSt] = eidFiles(
+        this.eids,
+        from,
+        this.#eidOrder,
+        leaves,
+      );
       if (eidSt !== Status.Success) return err(eidSt);
       for (const file of eidParts) parts.push(ok(file));
     }
@@ -661,7 +702,7 @@ export class PileDB {
     ) return err(Status.DatabaseError);
     const [orderRaw, orderSt] = fileBytes(got[5]);
     if (orderSt !== Status.Success) return err(orderSt);
-    const [eids, eidSt] = await loadEids(storage, orderRaw);
+    const [eids, eidSt] = await loadEids(storage, orderRaw, this.#eidOrder);
     if (eidSt !== Status.Success) return err(eidSt);
     const [typDict, dictSt] = decoded(got[6], strDictCodec);
     if (dictSt !== Status.Success) return err(dictSt);

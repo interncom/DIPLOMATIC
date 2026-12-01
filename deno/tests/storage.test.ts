@@ -1,6 +1,9 @@
 // Pile files round-trip through a filepath.
 
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import {
+  assertEquals,
+  assertStrictEquals,
+} from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Block } from "../../shared/blockpile/block.ts";
 import { BlockMap } from "../../shared/blockpile/blockmap.ts";
 import { putU32 } from "../../shared/blockpile/bytes.ts";
@@ -28,6 +31,7 @@ import {
   eidChunkPath,
   eidFiles,
   eidOrderPath,
+  leafGroupPath,
   loadEids,
 } from "../../shared/blockpile/storage/eid.ts";
 import {
@@ -595,12 +599,15 @@ Deno.test("eid chunks round-trip and a later save rewrites the tail", async () =
   if (tail === undefined) throw new Error("tail");
   assertEquals(tail.map((file) => file[0]), [
     "eids00000001.eid",
+    "leaf00000000.ord",
     eidOrderPath,
   ]);
   assertEquals(eidFiles(dict, -1)[1], Status.InvalidParam);
   assertEquals(eidFiles(dict, 3)[1], Status.InvalidParam);
   assertEquals(eidChunkPath(-1)[1], Status.OutOfBounds);
   assertEquals(eidChunkPath(tagMapEntMaxNum)[1], Status.OutOfBounds);
+  assertEquals(leafGroupPath(-1)[1], Status.OutOfBounds);
+  assertEquals(leafGroupPath(tagMapEntMaxNum)[1], Status.OutOfBounds);
 
   const [files, fst] = eidFiles(dict, 0);
   assertEquals(fst, Status.Success);
@@ -608,6 +615,7 @@ Deno.test("eid chunks round-trip and a later save rewrites the tail", async () =
   assertEquals(files.map((file) => file[0]), [
     "eids00000000.eid",
     "eids00000001.eid",
+    "leaf00000000.ord",
     eidOrderPath,
   ]);
   const store = new MemPileStorage();
@@ -641,5 +649,149 @@ Deno.test("eid chunks round-trip and a later save rewrites the tail", async () =
   assertEquals(
     (await loadEids(store, new Uint8Array(4)))[1],
     Status.InvalidMessage,
+  );
+});
+
+Deno.test("eid chunks rebuild a key order that was not stored", async () => {
+  const dict = new BytesDict();
+  const keys: Uint8Array[] = [];
+  for (let i = 0; i < 3; i++) {
+    const key = new Uint8Array(16);
+    key[0] = 3 - i;
+    keys.push(key);
+    assertEquals(dict.add(key)[1], Status.Success);
+  }
+  const [files, fst] = eidFiles(dict, 0, false);
+  assertEquals(fst, Status.Success);
+  if (files === undefined) throw new Error("files");
+  const store = new MemPileStorage();
+  assertEquals(await store.writeMany(files), [undefined, Status.Success]);
+  const order = store.files.get(eidOrderPath);
+  if (order === undefined) throw new Error("order");
+  assertEquals(order.byteLength, (2 + dict.chunkCount) * 4);
+
+  const [loaded, st] = await loadEids(store, order, false);
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("dict");
+  const head = keys[0];
+  const tail = keys[2];
+  if (head === undefined || tail === undefined) throw new Error("key");
+  assertEquals(loaded.idx(head), 0);
+  assertEquals(loaded.idx(tail), 2);
+  assertEquals(loaded.get(2), tail);
+  assertEquals((await loadEids(store, order))[1], Status.InvalidMessage);
+
+  // A file that still holds the key order is not a rebuild file.
+  const [full, fullSt] = eidFiles(dict, 0);
+  assertEquals(fullSt, Status.Success);
+  if (full === undefined) throw new Error("full");
+  const kept = new MemPileStorage();
+  assertEquals(await kept.writeMany(full), [undefined, Status.Success]);
+  const stored = kept.files.get(eidOrderPath);
+  if (stored === undefined) throw new Error("stored");
+  assertEquals((await loadEids(kept, stored, false))[1], Status.InvalidMessage);
+});
+
+Deno.test("eid leaf groups rewrite one group and both halves of a split", async () => {
+  const dict = new BytesDict();
+  const key = new Uint8Array(8);
+  let n = 0;
+
+  // add appends the next counter. Those bytes sort in insert order.
+  const add = () => {
+    if (n > 20_000) throw new Error("leaves");
+    key[0] = (n >>> 24) & 0xff;
+    key[1] = (n >>> 16) & 0xff;
+    key[2] = (n >>> 8) & 0xff;
+    key[3] = n & 0xff;
+    assertEquals(dict.add(key)[1], Status.Success);
+    n++;
+  };
+
+  // The split that mints the fifth leaf touches the old tail and the new half.
+  while (dict.orderLeafCount < 4) add();
+  dict.takeOrderDirty();
+  while (dict.orderLeafCount < 5) add();
+  const splitIds = dict.takeOrderDirty();
+  const [splitFiles, splitSt] = eidFiles(
+    dict,
+    dict.chunkCount,
+    true,
+    splitIds,
+  );
+  assertEquals(splitSt, Status.Success);
+  if (splitFiles === undefined) throw new Error("split");
+  assertEquals(splitFiles.map((file) => file[0]), [
+    "leaf00000000.ord",
+    "leaf00000001.ord",
+    eidOrderPath,
+  ]);
+
+  // A later append lands in the tail group and leaves the earlier groups.
+  while (dict.orderLeafCount < 9) add();
+  dict.takeOrderDirty();
+  const [all, allSt] = eidFiles(dict, 0);
+  assertEquals(allSt, Status.Success);
+  if (all === undefined) throw new Error("all");
+  const store = new MemPileStorage();
+  assertEquals(await store.writeMany(all), [undefined, Status.Success]);
+  const g0 = store.files.get("leaf00000000.ord");
+  const g1 = store.files.get("leaf00000001.ord");
+  const order = store.files.get(eidOrderPath);
+  if (g0 === undefined || g1 === undefined || order === undefined) {
+    throw new Error("groups");
+  }
+  assertEquals(
+    order.byteLength,
+    (3 + dict.chunkCount + dict.orderLeafCount) * 4,
+  );
+
+  const at = n;
+  add();
+  const last = new Uint8Array(8);
+  last[0] = ((n - 1) >>> 24) & 0xff;
+  last[1] = ((n - 1) >>> 16) & 0xff;
+  last[2] = ((n - 1) >>> 8) & 0xff;
+  last[3] = (n - 1) & 0xff;
+  const from = dict.chunkOf(at);
+  if (from === undefined) throw new Error("chunk");
+  const ids = dict.takeOrderDirty();
+  const [part, pst] = eidFiles(dict, from, true, ids);
+  assertEquals(pst, Status.Success);
+  if (part === undefined) throw new Error("part");
+  const names = part.map((file) => file[0]);
+  assertEquals(names.includes("leaf00000000.ord"), false);
+  assertEquals(names.includes("leaf00000001.ord"), false);
+  assertEquals(names.includes("leaf00000002.ord"), true);
+  assertEquals(names[names.length - 1], eidOrderPath);
+  assertEquals(await store.writeMany(part), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("leaf00000000.ord"), g0);
+  assertStrictEquals(store.files.get("leaf00000001.ord"), g1);
+
+  const saved = store.files.get(eidOrderPath);
+  if (saved === undefined) throw new Error("order");
+  const [loaded, st] = await loadEids(store, saved);
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("dict");
+  assertEquals(loaded.idx(new Uint8Array(8)), 0);
+  assertEquals(loaded.idx(last), at);
+  assertEquals(loaded.num, n);
+
+  // A bad index is InvalidMessage. A missing group is NotFound.
+  const leaf = store.files.get("leaf00000002.ord");
+  if (leaf === undefined) throw new Error("leaf");
+  const extra = new Uint8Array(leaf.byteLength + 4);
+  extra.set(leaf);
+  store.files.set("leaf00000002.ord", extra);
+  assertEquals((await loadEids(store, saved))[1], Status.ExtraBodyContent);
+  const bad = leaf.slice();
+  putU32(bad, bad.byteLength - 4, 0xffffffff);
+  store.files.set("leaf00000002.ord", bad);
+  assertEquals((await loadEids(store, saved))[1], Status.InvalidMessage);
+  store.files.delete("leaf00000002.ord");
+  assertEquals((await loadEids(store, saved))[1], Status.NotFound);
+  assertEquals(
+    eidFiles(dict, 0, true, [dict.orderLeafNext])[1],
+    Status.InvalidParam,
   );
 });

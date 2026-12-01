@@ -191,3 +191,45 @@ Deno.test("ByteOrder open packs a key order and rejects a bad index", () => {
   assertEquals(empty.find(new Uint8Array([1]), at), undefined);
   assertEquals(empty.indexes(), new Uint8Array());
 });
+
+Deno.test("ByteOrder keeps a leaf id and dirties the leaf that changed", () => {
+  const rows: Uint8Array[] = [];
+  const order = new ByteOrder(4);
+  const at = keyAt(rows);
+  for (let i = 0; i < 4; i++) {
+    const row = new Uint8Array([i]);
+    rows.push(row);
+    assertEquals(must(order.add(i, row, at)), i);
+  }
+  assertEquals(order.leafCount, 1);
+  assertEquals([...order.leafIds()], [0]);
+  assertEquals(order.takeDirty(), [0]);
+  assertEquals(order.takeDirty(), []);
+
+  // One more key splits the full leaf. The left half keeps its id.
+  const row = new Uint8Array([4]);
+  rows.push(row);
+  assertEquals(must(order.add(4, row, at)), 4);
+  assertEquals(order.leafCount, 2);
+  assertEquals(order.leafNext, 2);
+  assertEquals([...order.leafIds()], [0, 1]);
+  assertEquals(order.takeDirty(), [0, 1]);
+
+  const back = must(
+    ByteOrder.openLeaves(order.leavesBetween(0, 4), order.leafIds(), 4),
+  );
+  assertEquals(back.indexes(), order.indexes());
+  assertEquals(back.takeDirty(), []);
+  assertEquals(back.find(new Uint8Array([4]), at), 4);
+
+  const [twice, tst] = ByteOrder.openLeaves(
+    [{ id: 0, idxs: new Uint32Array([0, 0]) }],
+    new Uint32Array([0]),
+    4,
+  );
+  assertEquals(tst, Status.InvalidMessage);
+  assertEquals(twice, undefined);
+
+  order.keepDirty([1]);
+  assertEquals(order.takeDirty(), [1]);
+});

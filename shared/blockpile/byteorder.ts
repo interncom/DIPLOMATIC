@@ -7,6 +7,12 @@ import { putU32, readU32 } from "./bytes.ts";
 // byteOrderCap is how many indexes one leaf holds before it splits.
 export const byteOrderCap = 1024;
 
+// OrderLeaf is one leaf's id and its indexes, in key order within the leaf.
+export type OrderLeaf = {
+  id: number;
+  idxs: Uint32Array;
+};
+
 // KeyAt reads the bytes stored at index i.
 export type KeyAt = (i: number) => Uint8Array | undefined;
 
@@ -22,9 +28,10 @@ export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
   return a.length - b.length;
 }
 
-// Leaf is one sorted run of indexes.
+// Leaf is one sorted run of indexes. id stays put when the leaf splits.
 class Leaf {
   n = 0;
+  id = 0;
   idx: Uint32Array;
 
   // constructor allocates room for cap indexes.
@@ -95,6 +102,9 @@ function split(leaf: Leaf, cap: number): Leaf | undefined {
 export class ByteOrder {
   #cap: number;
   #leaves: Leaf[] = [];
+  #byId: Leaf[] = [];
+  #next = 0;
+  #dirty = new Set<number>();
   #num = 0;
 
   // constructor sets how many indexes a leaf holds before it splits.
@@ -131,6 +141,7 @@ export class ByteOrder {
       const leaf = new Leaf(this.#cap);
       leaf.idx[0] = idx;
       leaf.n = 1;
+      this.#mint(leaf);
       this.#leaves.push(leaf);
       this.#num = 1;
       return ok(idx);
@@ -149,12 +160,15 @@ export class ByteOrder {
     if (leaf.n < this.#cap) {
       if (!insertAt(leaf, pos, idx)) return err(Status.InvalidMessage);
       this.#num++;
+      this.#dirty.add(leaf.id);
       return ok(idx);
     }
 
     // Split a full leaf, then put the key in the half that owns it.
     const right = split(leaf, this.#cap);
     if (right === undefined) return err(Status.InvalidMessage);
+    this.#mint(right);
+    this.#dirty.add(leaf.id);
     this.#leaves.splice(at + 1, 0, right);
     const endIdx = leaf.idx[leaf.n - 1];
     if (endIdx === undefined) return err(Status.InvalidMessage);
@@ -185,6 +199,58 @@ export class ByteOrder {
     return raw;
   }
 
+  // leafCount is how many leaves the order holds.
+  get leafCount(): number {
+    return this.#leaves.length;
+  }
+
+  // leafNext is the next leaf id. Issued ids are 0 through leafNext - 1.
+  get leafNext(): number {
+    return this.#next;
+  }
+
+  // leafIds returns leaf ids in key order.
+  leafIds(): Uint32Array {
+    const ids = new Uint32Array(this.#leaves.length);
+    for (let i = 0; i < this.#leaves.length; i++) {
+      const leaf = this.#leaves[i];
+      if (leaf === undefined) continue;
+      ids[i] = leaf.id;
+    }
+    return ids;
+  }
+
+  // leavesBetween copies leaves whose ids lie in [lo, hi).
+  leavesBetween(lo: number, hi: number): OrderLeaf[] {
+    const out: OrderLeaf[] = [];
+    const end = hi < this.#byId.length ? hi : this.#byId.length;
+    for (let id = lo; id < end; id++) {
+      const leaf = this.#byId[id];
+      if (leaf === undefined) continue;
+      const idxs = new Uint32Array(leaf.n);
+      for (let k = 0; k < leaf.n; k++) idxs[k] = leaf.idx[k] ?? 0;
+      out.push({ id, idxs });
+    }
+    return out;
+  }
+
+  // takeDirty returns leaf ids changed since the last take and clears them.
+  takeDirty(): number[] {
+    const xs = [...this.#dirty];
+    xs.sort((a, b) => a - b);
+    this.#dirty.clear();
+    return xs;
+  }
+
+  // keepDirty marks these leaf ids dirty again. A failed save calls it.
+  keepDirty(ids: readonly number[]): void {
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (id === undefined) continue;
+      this.#dirty.add(id);
+    }
+  }
+
   // open reads num little-endian u32s and packs them into leaves.
   // The key order is trusted. A bad length is InvalidMessage.
   static open(
@@ -195,12 +261,12 @@ export class ByteOrder {
     const [idxs, st] = readIdxs(raw, num);
     if (st !== Status.Success) return err(st);
     if (idxs === undefined) return err(Status.InvalidMessage);
-    return ByteOrder.#openIndexes(idxs, cap);
+    return ByteOrder.openIndexes(idxs, cap);
   }
 
   // openIndexes packs idxs into leaves. idxs is key order, one each of 0..length-1.
   // A hole or a repeated index is InvalidMessage. The key order is trusted.
-  static #openIndexes(
+  static openIndexes(
     idxs: Uint32Array,
     cap?: number,
   ): ValStat<ByteOrder> {
@@ -225,9 +291,77 @@ export class ByteOrder {
       const leaf = new Leaf(width);
       leaf.idx.set(idxs.subarray(start, start + n));
       leaf.n = n;
+      order.#mint(leaf);
       order.#leaves.push(leaf);
     }
     order.#num = num;
+    return ok(order);
+  }
+
+  // openLeaves installs parts in directory order. A bad leaf is InvalidMessage.
+  static openLeaves(
+    parts: readonly OrderLeaf[],
+    ids: Uint32Array,
+    cap?: number,
+  ): ValStat<ByteOrder> {
+    const order = new ByteOrder(cap);
+    const nLeaves = ids.length;
+    if (parts.length !== nLeaves) return err(Status.InvalidMessage);
+    if (nLeaves === 0) return ok(order);
+
+    // Each directory id once, and each id is one of 0 .. nLeaves-1.
+    const dirSeen = new Uint8Array(nLeaves);
+    for (let i = 0; i < nLeaves; i++) {
+      const id = ids[i];
+      if (id === undefined || id >= nLeaves || dirSeen[id] !== 0) {
+        return err(Status.InvalidMessage);
+      }
+      dirSeen[id] = 1;
+    }
+
+    // Park each part by id. A repeat or a leaf past cap is InvalidMessage.
+    const byId: (OrderLeaf | undefined)[] = new Array(nLeaves);
+    let num = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part === undefined) return err(Status.InvalidMessage);
+      if (!Number.isInteger(part.id) || part.id < 0 || part.id >= nLeaves) {
+        return err(Status.InvalidMessage);
+      }
+      if (byId[part.id] !== undefined) return err(Status.InvalidMessage);
+      const n = part.idxs.length;
+      if (n < 1 || n > order.#cap) return err(Status.InvalidMessage);
+      byId[part.id] = part;
+      num += n;
+    }
+    if (num === 0) return err(Status.InvalidMessage);
+
+    // Install in directory order. Each index once.
+    const seen = new Uint8Array(num);
+    for (let i = 0; i < nLeaves; i++) {
+      const id = ids[i];
+      if (id === undefined) return err(Status.InvalidMessage);
+      const part = byId[id];
+      if (part === undefined) return err(Status.InvalidMessage);
+      const leaf = new Leaf(order.#cap);
+      leaf.id = id;
+      leaf.n = part.idxs.length;
+      for (let k = 0; k < part.idxs.length; k++) {
+        const idx = part.idxs[k];
+        if (idx === undefined || idx >= num || seen[idx] !== 0) {
+          return err(Status.InvalidMessage);
+        }
+        seen[idx] = 1;
+        leaf.idx[k] = idx;
+      }
+      order.#leaves.push(leaf);
+      order.#byId[id] = leaf;
+    }
+    for (let i = 0; i < num; i++) {
+      if (seen[i] !== 1) return err(Status.InvalidMessage);
+    }
+    order.#num = num;
+    order.#next = nLeaves;
     return ok(order);
   }
 
@@ -248,5 +382,14 @@ export class ByteOrder {
       else lo = mid + 1;
     }
     return lo;
+  }
+
+  // mint gives leaf its id and marks that id dirty.
+  #mint(leaf: Leaf): void {
+    const id = this.#next;
+    this.#next = id + 1;
+    leaf.id = id;
+    this.#byId[id] = leaf;
+    this.#dirty.add(id);
   }
 }

@@ -732,6 +732,7 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
     "ctrs00000000.col",
     "eidorder.ord",
     "eids00000000.eid",
+    "leaf00000000.ord",
     "pids.cnt",
     "pids00000000.col",
     "strdict-tag.str",
@@ -913,6 +914,7 @@ const headFiles = [
   "ctrs00000000.col",
   "eidorder.ord",
   "eids00000000.eid",
+  "leaf00000000.ord",
   "pids.cnt",
   "pids00000000.col",
   "strdict-tag.str",
@@ -985,10 +987,11 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   const map = store.files.get("blockmap-bodies.map");
   const eidFile = store.files.get("eids00000000.eid");
   const eidOrder = store.files.get("eidorder.ord");
+  const leafFile = store.files.get("leaf00000000.ord");
   const tagChunk = store.files.get("tags00000000.tag");
   if (
     gen2 === undefined || map === undefined || eidFile === undefined ||
-    eidOrder === undefined || tagChunk === undefined
+    eidOrder === undefined || leafFile === undefined || tagChunk === undefined
   ) {
     throw new Error("gen");
   }
@@ -1029,6 +1032,7 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   assertStrictEquals(store.files.get("blockmap-bodies.map"), map);
   assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
   assertStrictEquals(store.files.get("eidorder.ord"), eidOrder);
+  assertStrictEquals(store.files.get("leaf00000000.ord"), leafFile);
   assertStrictEquals(store.files.get("tags00000000.tag"), tagChunk);
   const gen3 = store.files.get("gen");
   if (gen3 === undefined) throw new Error("gen");
@@ -1124,4 +1128,33 @@ Deno.test("saveDirty after clear writes the heads and leaves old blocks", async 
   const [ent, st] = await loaded.getEnt(eid);
   assertEquals(st, Status.Success);
   assertEquals(ent, undefined);
+});
+
+Deno.test("PileDB rebuilds the eid key order when eidOrder is false", async () => {
+  const db = new PileDB({ eidOrder: false });
+  const store = new MemPileStorage();
+  const first = eidAt(1, 1_000);
+  const second = eidAt(2, 2_000);
+  const applied = await db.apply([
+    { eid: first, off: 1, ctr: 1, type: "note", body: new Uint8Array([1]) },
+    { eid: second, off: 2, ctr: 1, type: "note", body: new Uint8Array([2]) },
+  ]);
+  assertEquals(applied.stats, [Status.Success, Status.Success]);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  const order = store.files.get("eidorder.ord");
+  if (order === undefined) throw new Error("order");
+  assertEquals(order.byteLength, (2 + db.eids.chunkCount) * 4);
+
+  const loaded = new PileDB({ eidOrder: false });
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  const [a, aSt] = await loaded.getEnt(first);
+  const [b, bSt] = await loaded.getEnt(second);
+  assertEquals(aSt, Status.Success);
+  assertEquals(bSt, Status.Success);
+  assertEquals(a?.body, new Uint8Array([1]));
+  assertEquals(b?.body, new Uint8Array([2]));
+
+  // A pile that stores the key order rejects a file that left it out.
+  const strict = new PileDB();
+  assertEquals((await strict.load(store))[1], Status.InvalidMessage);
 });

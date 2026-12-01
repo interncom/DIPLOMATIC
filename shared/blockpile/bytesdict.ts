@@ -2,7 +2,7 @@
 
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
-import { ByteOrder } from "./byteorder.ts";
+import { ByteOrder, cmpBytes, type OrderLeaf } from "./byteorder.ts";
 import { eidChunkBytes } from "./consts.ts";
 
 // u32Max is the largest length or start that fits in one slot.
@@ -37,12 +37,33 @@ export class BytesDict implements Iterable<Uint8Array> {
     return this.#num;
   }
 
-  // open views each entry in raw and installs order, the key order as little-endian u32s.
+  // open views each entry in raw and installs order. A missing order is rebuilt.
   // A bad length, a short raw, or a bad index is InvalidMessage. Past a u32 is VarLimitExceeded.
   static open(
     lengths: readonly number[],
     raw: Uint8Array,
-    order: Uint8Array,
+    order?: Uint8Array,
+  ): ValStat<BytesDict> {
+    const [dict, st] = BytesDict.openCuts(lengths, raw);
+    if (st !== Status.Success) return err(st);
+
+    // Install the saved key order, or sort one from the entries.
+    if (order === undefined) {
+      const bst = dict.buildOrder();
+      if (bst !== Status.Success) return err(bst);
+      return ok(dict);
+    }
+    const [tree, tst] = ByteOrder.open(order, dict.num);
+    if (tst !== Status.Success) return err(tst);
+    const ust = dict.useOrder(tree);
+    if (ust !== Status.Success) return err(ust);
+    return ok(dict);
+  }
+
+  // openCuts views each entry in raw and leaves the key order empty.
+  static openCuts(
+    lengths: readonly number[],
+    raw: Uint8Array,
   ): ValStat<BytesDict> {
     const num = lengths.length;
     const off = new Uint32Array(num);
@@ -81,13 +102,45 @@ export class BytesDict implements Iterable<Uint8Array> {
     dict.#num = num;
     dict.#end = p;
     dict.#cuts = cuts;
-
-    // Install the saved key order.
-    const [tree, tst] = ByteOrder.open(order, num);
-    if (tst !== Status.Success) return err(tst);
-    if (tree === undefined) return err(Status.InvalidMessage);
-    dict.#order = tree;
     return ok(dict);
+  }
+
+  // useOrder installs order. Its index count must match the dict.
+  useOrder(order: ByteOrder): Status {
+    if (order.num !== this.#num) return Status.InvalidMessage;
+    this.#order = order;
+    return Status.Success;
+  }
+
+  // buildOrder sorts the entries by their bytes and installs that key order.
+  buildOrder(): Status {
+    const n = this.#num;
+    if (n === 0) return Status.Success;
+    const idxs = new Uint32Array(n);
+    for (let i = 0; i < n; i++) {
+      if (this.get(i) === undefined) return Status.InvalidMessage;
+      idxs[i] = i;
+    }
+
+    // Sort, then reject two entries with the same bytes.
+    const keyAt = this.#keyAt;
+    idxs.sort((a, b) => {
+      const x = keyAt(a);
+      const y = keyAt(b);
+      if (x === undefined || y === undefined) return 0;
+      return cmpBytes(x, y);
+    });
+    for (let i = 1; i < n; i++) {
+      const x = keyAt(idxs[i - 1] ?? 0);
+      const y = keyAt(idxs[i] ?? 0);
+      if (x === undefined || y === undefined) return Status.InvalidMessage;
+      if (cmpBytes(x, y) === 0) return Status.InvalidMessage;
+    }
+    const [tree, st] = ByteOrder.openIndexes(idxs);
+    if (st !== Status.Success) return st;
+    if (tree === undefined) return Status.InvalidMessage;
+    this.#order = tree;
+    return Status.Success;
   }
 
   // len returns the byte length of entry i, or undefined when i is unset.
@@ -118,6 +171,36 @@ export class BytesDict implements Iterable<Uint8Array> {
   // keyOrder returns the indexes sorted by entry bytes, as little-endian u32s.
   keyOrder(): Uint8Array {
     return this.#order.indexes();
+  }
+
+  // orderLeafCount is how many key-order leaves the dict holds.
+  get orderLeafCount(): number {
+    return this.#order.leafCount;
+  }
+
+  // orderLeafNext is the next leaf id. Issued ids are 0 through this minus 1.
+  get orderLeafNext(): number {
+    return this.#order.leafNext;
+  }
+
+  // orderLeafIds returns leaf ids in key order.
+  orderLeafIds(): Uint32Array {
+    return this.#order.leafIds();
+  }
+
+  // orderLeaves copies leaves whose ids lie in [lo, hi).
+  orderLeaves(lo: number, hi: number): OrderLeaf[] {
+    return this.#order.leavesBetween(lo, hi);
+  }
+
+  // takeOrderDirty returns leaf ids changed since the last take and clears them.
+  takeOrderDirty(): number[] {
+    return this.#order.takeDirty();
+  }
+
+  // keepOrderDirty marks these leaf ids dirty again. A failed save calls it.
+  keepOrderDirty(ids: readonly number[]): void {
+    this.#order.keepDirty(ids);
   }
 
   // chunkCount is how many eid chunks the packed entries fill.

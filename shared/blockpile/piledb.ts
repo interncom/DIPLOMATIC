@@ -32,7 +32,7 @@ import {
 } from "./storage/block.ts";
 import { blockMapCodec, blockmapPath } from "./storage/blockmap.ts";
 import { eidFiles, eidOrderPath, loadEids } from "./storage/eid.ts";
-import { columnCodec, columnPath } from "./storage/column.ts";
+import { colCountPath, colFiles, loadCols } from "./storage/column.ts";
 import { strDictCodec, strdictPath } from "./storage/strdict.ts";
 import { tagMapCodec, tagmapPath } from "./storage/tagmap.ts";
 import { StrDict } from "./strdict.ts";
@@ -44,6 +44,15 @@ const u32Max = 0xffffffff;
 
 // pileGen is the save counter file. It commits with the files of that save.
 const pileGen = "gen";
+
+// ColChunks is the dirty chunk indexes taken for one save. undefined skips that column.
+type ColChunks = {
+  crds: number[] | undefined;
+  upds: number[] | undefined;
+  pids: number[] | undefined;
+  typs: number[] | undefined;
+  ctrs: number[] | undefined;
+};
 
 // fileBytes is one readMany slot. A missing slot is DatabaseError.
 function fileBytes(vs: ValStat<Uint8Array> | undefined): ValStat<Uint8Array> {
@@ -310,8 +319,12 @@ export class PileDB {
 
     // eidNum is the entry count this write includes. A later add stays unsaved.
     const eidNum = this.eids.num;
-    const [, st] = await this.#saveFiles(storage, undefined, blocks);
-    if (st !== Status.Success) return err(st);
+    const cols = this.#takeCols(undefined);
+    const [, st] = await this.#saveFiles(storage, undefined, blocks, cols);
+    if (st !== Status.Success) {
+      this.#keepCols(cols);
+      return err(st);
+    }
     this.#eidSaved = eidNum;
     return ok(undefined);
   }
@@ -340,17 +353,21 @@ export class PileDB {
     putU32(gen, 0, this.#gen);
 
     // eidNum is the entry count this write includes. Adds during the wait stay dirty.
+    // cols is the chunk set this write includes. An edit during the wait stays dirty.
     const wroteEids = base || d.eids;
     const eidNum = this.eids.num;
+    const cols = this.#takeCols(base ? undefined : d);
     const [, st] = await this.#saveFiles(
       storage,
       base ? undefined : d,
       blocks,
+      cols,
       gen,
     );
     if (st !== Status.Success) {
       if (base) this.#gen = 0;
       this.#markAllDirty(d);
+      this.#keepCols(cols);
       return err(st);
     }
     if (wroteEids) this.#eidSaved = eidNum;
@@ -364,47 +381,103 @@ export class PileDB {
     return this.eids.chunkOf(this.#eidSaved) ?? 0;
   }
 
-  // saveFiles writes blocks, gen, and the heads d names. A missing d writes every head.
+  // takeCols returns the dirty chunks this save writes and clears them.
+  #takeCols(which: DirtyFlags | undefined): ColChunks {
+    return {
+      crds: which === undefined || which.crds
+        ? this.crds.takeDirty()
+        : undefined,
+      upds: which === undefined || which.upds
+        ? this.upds.takeDirty()
+        : undefined,
+      pids: which === undefined || which.pids
+        ? this.pids.takeDirty()
+        : undefined,
+      typs: which === undefined || which.typs
+        ? this.typs.takeDirty()
+        : undefined,
+      ctrs: which === undefined || which.ctrs
+        ? this.ctrs.takeDirty()
+        : undefined,
+    };
+  }
+
+  // keepCols marks taken chunks dirty again. A failed save calls it.
+  #keepCols(taken: ColChunks): void {
+    if (taken.crds !== undefined) this.crds.keepDirty(taken.crds);
+    if (taken.upds !== undefined) this.upds.keepDirty(taken.upds);
+    if (taken.pids !== undefined) this.pids.keepDirty(taken.pids);
+    if (taken.typs !== undefined) this.typs.keepDirty(taken.typs);
+    if (taken.ctrs !== undefined) this.ctrs.keepDirty(taken.ctrs);
+  }
+
+  // writeCol appends name's chunks and its slot count.
+  #writeCol(
+    parts: ValStat<PileFile>[],
+    name: string,
+    col: Column,
+    chunks: readonly number[] | undefined,
+  ): Status {
+    const [files, fst] = colFiles(name, col, chunks);
+    if (fst !== Status.Success) return fst;
+    for (const file of files) parts.push(ok(file));
+    return Status.Success;
+  }
+
+  // saveFiles writes blocks, gen, and the heads d names. A missing d writes every chunk.
   async #saveFiles(
     storage: IPileStorage,
     d: DirtyFlags | undefined,
     blocks: readonly [number, Block][],
+    cols: ColChunks,
     gen?: Uint8Array,
   ): Promise<ValStat<void>> {
     // typ means typDict. tag means tagDict. bodies means where each eid sits.
     const parts: ValStat<PileFile>[] = [];
     if (d === undefined || d.crds) {
-      parts.push(
-        pileFile(
-          columnPath("crds"),
-          columnCodec(clkBytes, unsetClk),
-          this.crds,
-        ),
+      const st = this.#writeCol(
+        parts,
+        "crds",
+        this.crds,
+        d === undefined ? undefined : cols.crds ?? [],
       );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.upds) {
-      parts.push(
-        pileFile(
-          columnPath("upds"),
-          columnCodec(clkBytes, unsetClk),
-          this.upds,
-        ),
+      const st = this.#writeCol(
+        parts,
+        "upds",
+        this.upds,
+        d === undefined ? undefined : cols.upds ?? [],
       );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.pids) {
-      parts.push(
-        pileFile(columnPath("pids"), columnCodec(4, noneIdx), this.pids),
+      const st = this.#writeCol(
+        parts,
+        "pids",
+        this.pids,
+        d === undefined ? undefined : cols.pids ?? [],
       );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.typs) {
-      parts.push(
-        pileFile(columnPath("typs"), columnCodec(4, noneIdx), this.typs),
+      const st = this.#writeCol(
+        parts,
+        "typs",
+        this.typs,
+        d === undefined ? undefined : cols.typs ?? [],
       );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.ctrs) {
-      parts.push(
-        pileFile(columnPath("ctrs"), columnCodec(4, noneIdx), this.ctrs),
+      const st = this.#writeCol(
+        parts,
+        "ctrs",
+        this.ctrs,
+        d === undefined ? undefined : cols.ctrs ?? [],
       );
+      if (st !== Status.Success) return err(st);
     }
     if (d === undefined || d.eids) {
       const from = d === undefined ? 0 : this.#eidFrom();
@@ -501,11 +574,11 @@ export class PileDB {
   ): Promise<ValStat<[PileHeads, number]>> {
     // typ means typDict. tag means tagDict. The decodes below follow this order.
     const named = [
-      columnPath("crds"),
-      columnPath("upds"),
-      columnPath("pids"),
-      columnPath("typs"),
-      columnPath("ctrs"),
+      colCountPath("crds"),
+      colCountPath("upds"),
+      colCountPath("pids"),
+      colCountPath("typs"),
+      colCountPath("ctrs"),
       ok(eidOrderPath),
       strdictPath("typ"),
       strdictPath("tag"),
@@ -520,16 +593,34 @@ export class PileDB {
     const got = await storage.readMany([...paths, pileGen]);
     if (got.length !== paths.length + 1) return err(Status.DatabaseError);
 
-    const [crds, crdSt] = decoded(got[0], columnCodec(clkBytes, unsetClk));
+    const [crdCnt, crdSt] = fileBytes(got[0]);
     if (crdSt !== Status.Success) return err(crdSt);
-    const [upds, updSt] = decoded(got[1], columnCodec(clkBytes, unsetClk));
+    const [updCnt, updSt] = fileBytes(got[1]);
     if (updSt !== Status.Success) return err(updSt);
-    const [pids, pidSt] = decoded(got[2], columnCodec(4, noneIdx));
+    const [pidCnt, pidSt] = fileBytes(got[2]);
     if (pidSt !== Status.Success) return err(pidSt);
-    const [typs, typColSt] = decoded(got[3], columnCodec(4, noneIdx));
+    const [typCnt, typColSt] = fileBytes(got[3]);
     if (typColSt !== Status.Success) return err(typColSt);
-    const [ctrs, ctrSt] = decoded(got[4], columnCodec(4, noneIdx));
+    const [ctrCnt, ctrSt] = fileBytes(got[4]);
     if (ctrSt !== Status.Success) return err(ctrSt);
+    const [cols, colSt] = await loadCols(storage, [
+      { name: "crds", width: clkBytes, blank: unsetClk, count: crdCnt },
+      { name: "upds", width: clkBytes, blank: unsetClk, count: updCnt },
+      { name: "pids", width: 4, blank: noneIdx, count: pidCnt },
+      { name: "typs", width: 4, blank: noneIdx, count: typCnt },
+      { name: "ctrs", width: 4, blank: noneIdx, count: ctrCnt },
+    ]);
+    if (colSt !== Status.Success) return err(colSt);
+    if (cols.length !== 5) return err(Status.DatabaseError);
+    const crds = cols[0];
+    const upds = cols[1];
+    const pids = cols[2];
+    const typs = cols[3];
+    const ctrs = cols[4];
+    if (
+      crds === undefined || upds === undefined || pids === undefined ||
+      typs === undefined || ctrs === undefined
+    ) return err(Status.DatabaseError);
     const [orderRaw, orderSt] = fileBytes(got[5]);
     if (orderSt !== Status.Success) return err(orderSt);
     const [eids, eidSt] = await loadEids(storage, orderRaw);

@@ -17,6 +17,16 @@ import {
 // Apply only stores a safe integer, so this value stays free.
 export const unsetClk = 2 ** 53;
 
+// colChunkBytes is the packed bytes one column chunk holds.
+export const colChunkBytes = 128 * 1024;
+
+// colChunkSlots is how many slots fit in one 128KB chunk.
+export function colChunkSlots(width: number): number {
+  if (!Number.isInteger(width) || width < 1) return 0;
+  const n = Math.floor(colChunkBytes / width);
+  return n > 0 ? n : 1;
+}
+
 // Column holds one slot per eid index.
 // Slot i belongs to eid index i. Slots may repeat.
 // width is the byte length of one slot.
@@ -27,6 +37,8 @@ export class Column {
   #buf: Uint8Array;
   // num is how many slots buf holds.
   #num = 0;
+  // dirty is the chunk indexes changed since the last take.
+  #dirty = new Set<number>();
 
   // constructor sets width, the byte length of one slot, and blank.
   constructor(readonly width: number, readonly blank: number = 0) {
@@ -72,6 +84,45 @@ export class Column {
     return this.#buf.subarray(0, this.#num * this.width);
   }
 
+  // chunkCount is how many chunks the slots fill.
+  get chunkCount(): number {
+    if (this.#num === 0) return 0;
+    const per = colChunkSlots(this.width);
+    if (per < 1) return 0;
+    return Math.floor((this.#num - 1) / per) + 1;
+  }
+
+  // chunkOf returns the chunk that holds slot i.
+  chunkOf(i: number): number | undefined {
+    if (!Number.isInteger(i) || i < 0 || i >= this.#num) return undefined;
+    const per = colChunkSlots(this.width);
+    if (per < 1) return undefined;
+    return Math.floor(i / per);
+  }
+
+  // chunkBytes returns a view of the packed slots in chunk i.
+  chunkBytes(i: number): Uint8Array | undefined {
+    const per = colChunkSlots(this.width);
+    if (per < 1 || !Number.isInteger(i) || i < 0) return undefined;
+    const lo = i * per;
+    if (lo >= this.#num) return undefined;
+    const hi = Math.min(this.#num, lo + per);
+    return this.#buf.subarray(lo * this.width, hi * this.width);
+  }
+
+  // takeDirty returns the dirty chunk indexes and clears them.
+  takeDirty(): number[] {
+    const xs = [...this.#dirty];
+    xs.sort((a, b) => a - b);
+    this.#dirty.clear();
+    return xs;
+  }
+
+  // keepDirty marks these chunks dirty again. A failed save calls it.
+  keepDirty(xs: readonly number[]) {
+    for (const i of xs) this.#dirty.add(i);
+  }
+
   // add appends a copy of v and returns its index.
   // A length other than width is InvalidParam.
   add(v: Uint8Array): ValStat<number> {
@@ -81,6 +132,7 @@ export class Column {
     this.#fit(off + this.width);
     this.#buf.set(v, off);
     this.#num = i + 1;
+    this.#touch(i);
     return ok(i);
   }
 
@@ -97,15 +149,17 @@ export class Column {
       blank <= unsetClk;
     if (blank !== 0 && !u32 && !u64) return Status.InvalidParam;
     this.#fit(n * width);
+    const from = this.#num;
     if (blank !== 0) {
       const buf = this.#buf;
-      for (let i = this.#num; i < n; i++) {
+      for (let i = from; i < n; i++) {
         const off = i * width;
         if (u32) putU32(buf, off, blank);
         else putU64(buf, off, blank);
       }
     }
     this.#num = n;
+    this.#touchSpan(from, n);
     return Status.Success;
   }
 
@@ -138,6 +192,7 @@ export class Column {
     const off = i * this.width;
     if (this.width === 4) putU32(this.#buf, off, n);
     else putU64(this.#buf, off, n);
+    this.#touch(i);
     return ok(i);
   }
 
@@ -149,6 +204,7 @@ export class Column {
       return err(Status.OutOfBounds);
     }
     this.#buf.set(v, i * this.width);
+    this.#touch(i);
     return ok(i);
   }
 
@@ -174,6 +230,21 @@ export class Column {
       if (eqAt(buf, i * w, v)) hits.push(i);
     }
     return hits;
+  }
+
+  // touchSpan marks each chunk that holds a slot in from .. to-1.
+  #touchSpan(from: number, to: number) {
+    if (to <= from) return;
+    const per = colChunkSlots(this.width);
+    if (per < 1) return;
+    const a = Math.floor(from / per);
+    const b = Math.floor((to - 1) / per);
+    for (let c = a; c <= b; c++) this.#dirty.add(c);
+  }
+
+  // touch marks the chunk that holds slot i.
+  #touch(i: number) {
+    this.#touchSpan(i, i + 1);
   }
 
   // fit grows buf so it can hold need bytes.

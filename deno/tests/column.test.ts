@@ -1,7 +1,7 @@
 // Column stores fixed-width slots, and its codec stores them packed.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { Column } from "../../shared/blockpile/column.ts";
+import { colChunkBytes, Column } from "../../shared/blockpile/column.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { columnCodec } from "../../shared/codecs/column.ts";
 import { Status } from "../../shared/consts.ts";
@@ -212,4 +212,27 @@ Deno.test("Column add grows without dropping earlier slots", () => {
   assertEquals(col.get(0), new Uint8Array([0, 1]));
   assertEquals(col.get(4), new Uint8Array([4, 5]));
   assertEquals(col.scan(new Uint8Array([2, 3])), [2]);
+});
+
+Deno.test("Column chunks packed slots at 128KB", () => {
+  const per = colChunkBytes / 8;
+  const col = new Column(8);
+  assertEquals(col.cover(per + 1), Status.Success);
+  assertEquals(col.chunkCount, 2);
+  assertEquals(col.chunkBytes(0)?.byteLength, colChunkBytes);
+  assertEquals(col.chunkBytes(1)?.byteLength, 8);
+  assertEquals(col.chunkOf(0), 0);
+  assertEquals(col.chunkOf(per - 1), 0);
+  assertEquals(col.chunkOf(per), 1);
+  assertEquals(col.takeDirty(), [0, 1]);
+  assertEquals(col.takeDirty(), []);
+  assertEquals(col.setNum(0, 1), [0, Status.Success]);
+  assertEquals(col.takeDirty(), [0]);
+
+  // A chunk that already ends at num is left clean when the column grows past it.
+  const exact = new Column(8);
+  assertEquals(exact.cover(per), Status.Success);
+  assertEquals(exact.takeDirty(), [0]);
+  assertEquals(exact.cover(per + 1), Status.Success);
+  assertEquals(exact.takeDirty(), [1]);
 });

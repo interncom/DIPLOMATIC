@@ -3,8 +3,9 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Block } from "../../shared/blockpile/block.ts";
 import { BlockMap } from "../../shared/blockpile/blockmap.ts";
+import { putU32 } from "../../shared/blockpile/bytes.ts";
 import { BytesDict, eidChunkBytes } from "../../shared/blockpile/bytesdict.ts";
-import { Column } from "../../shared/blockpile/column.ts";
+import { colChunkBytes, Column } from "../../shared/blockpile/column.ts";
 import { tagMapEntMaxNum } from "../../shared/blockpile/consts.ts";
 import { StrDict } from "../../shared/blockpile/strdict.ts";
 import { TagMap } from "../../shared/blockpile/tagmap.ts";
@@ -30,6 +31,9 @@ import {
   loadEids,
 } from "../../shared/blockpile/storage/eid.ts";
 import {
+  colChunkPath,
+  colFiles,
+  loadCols,
   loadColumn,
   saveColumn,
 } from "../../shared/blockpile/storage/column.ts";
@@ -241,6 +245,86 @@ Deno.test("saveColumn and loadColumn reject a bad name or file", async () => {
   assertEquals(
     await loadColumn(store, "upds", 4),
     [undefined, Status.InvalidMessage],
+  );
+});
+
+Deno.test("column chunks round-trip and a later save rewrites one chunk", async () => {
+  const empty = new Column(8);
+  const [emptyFiles, emptySt] = colFiles("crds", empty, undefined);
+  assertEquals(emptySt, Status.Success);
+  if (emptyFiles === undefined) throw new Error("empty");
+  assertEquals(emptyFiles.map((file) => file[0]), ["crds.cnt"]);
+  assertEquals(emptyFiles[0]?.[1], new Uint8Array(4));
+
+  const col = new Column(8);
+  const per = colChunkBytes / 8;
+  assertEquals(col.cover(per + 1), Status.Success);
+  assertEquals(col.setNum(0, 7), [0, Status.Success]);
+  assertEquals(col.setNum(per, 9), [per, Status.Success]);
+  const [tail, tailSt] = colFiles("crds", col, [1]);
+  assertEquals(tailSt, Status.Success);
+  if (tail === undefined) throw new Error("tail");
+  assertEquals(tail.map((file) => file[0]), [
+    "crds00000001.col",
+    "crds.cnt",
+  ]);
+  const copied = tail[0]?.[1];
+  if (copied === undefined) throw new Error("copy");
+  assertEquals(col.setNum(per, 99), [per, Status.Success]);
+  assertEquals(copied[0], 9);
+  assertEquals(colFiles("CRDS", col, undefined)[1], Status.InvalidParam);
+  assertEquals(colFiles("crds", col, [2])[1], Status.InvalidParam);
+  assertEquals(colFiles("crds", col, [-1])[1], Status.InvalidParam);
+  assertEquals(colChunkPath("crds", -1)[1], Status.OutOfBounds);
+  const [dup, dupSt] = colFiles("crds", col, [1, 1]);
+  assertEquals(dupSt, Status.Success);
+  assertEquals(dup?.map((file) => file[0]), ["crds00000001.col", "crds.cnt"]);
+  const [only, onlySt] = colFiles("crds", col, []);
+  assertEquals(onlySt, Status.Success);
+  assertEquals(only?.map((file) => file[0]), ["crds.cnt"]);
+
+  const [files, fst] = colFiles("crds", col, undefined);
+  assertEquals(fst, Status.Success);
+  if (files === undefined) throw new Error("files");
+  assertEquals(files.map((file) => file[0]), [
+    "crds00000000.col",
+    "crds00000001.col",
+    "crds.cnt",
+  ]);
+  const store = new MemPileStorage();
+  assertEquals(await store.writeMany(files), [undefined, Status.Success]);
+  const count = store.files.get("crds.cnt");
+  if (count === undefined) throw new Error("count");
+  const spec = { name: "crds", width: 8, blank: 0, count };
+  const [loaded, st] = await loadCols(store, [spec]);
+  assertEquals(st, Status.Success);
+  if (loaded === undefined) throw new Error("cols");
+  const back = loaded[0];
+  if (back === undefined) throw new Error("col");
+  assertEquals(back.num, per + 1);
+  assertEquals(back.chunkCount, 2);
+  assertEquals(back.getNum(0), 7);
+  assertEquals(back.getNum(per), 99);
+
+  // A trailing byte is not part of the chunk. A missing chunk is NotFound.
+  const chunk = store.files.get("crds00000000.col");
+  if (chunk === undefined) throw new Error("chunk");
+  const extra = new Uint8Array(chunk.byteLength + 1);
+  extra.set(chunk);
+  store.files.set("crds00000000.col", extra);
+  assertEquals((await loadCols(store, [spec]))[1], Status.InvalidMessage);
+  store.files.set("crds00000000.col", chunk);
+  store.files.delete("crds00000001.col");
+  assertEquals((await loadCols(store, [spec]))[1], Status.NotFound);
+  const short = { ...spec, count: new Uint8Array(3) };
+  assertEquals((await loadCols(store, [short]))[1], Status.InvalidMessage);
+  const zero = { ...spec, width: 0, count: new Uint8Array(4) };
+  assertEquals((await loadCols(store, [zero]))[1], Status.InvalidParam);
+  const over = new Uint8Array(4);
+  putU32(over, 0, tagMapEntMaxNum + 1);
+  assertEquals(
+    (await loadCols(store, [{ ...spec, count: over }]))[1],
+    Status.VarLimitExceeded,
   );
 });
 

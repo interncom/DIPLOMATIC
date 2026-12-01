@@ -726,16 +726,21 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
     "block00000000.blk",
     "block00000001.blk",
     "blockmap-bodies.map",
-    "column-crds.col",
-    "column-ctrs.col",
-    "column-pids.col",
-    "column-typs.col",
-    "column-upds.col",
+    "crds.cnt",
+    "crds00000000.col",
+    "ctrs.cnt",
+    "ctrs00000000.col",
     "eidorder.ord",
     "eids00000000.eid",
+    "pids.cnt",
+    "pids00000000.col",
     "strdict-tag.str",
     "strdict-typ.str",
     "tagmap-tags.tag",
+    "typs.cnt",
+    "typs00000000.col",
+    "upds.cnt",
+    "upds00000000.col",
   ]);
 
   const loaded = new PileDB();
@@ -845,7 +850,7 @@ Deno.test("PileDB load keeps the pile when a file is missing", async () => {
   await db.apply([{ eid, off: 5, ctr: 1, type: "note", body }]);
   const store = new MemPileStorage();
   assertEquals(await db.save(store), [undefined, Status.Success]);
-  store.files.delete("column-upds.col");
+  store.files.delete("upds.cnt");
 
   const other = new PileDB();
   const kept = eidAt(2, 2_000);
@@ -901,16 +906,21 @@ class FailPileStorage implements IPileStorage {
 // headFiles are the pile files a load expects, besides body blocks and gen.
 const headFiles = [
   "blockmap-bodies.map",
-  "column-crds.col",
-  "column-ctrs.col",
-  "column-pids.col",
-  "column-typs.col",
-  "column-upds.col",
+  "crds.cnt",
+  "crds00000000.col",
+  "ctrs.cnt",
+  "ctrs00000000.col",
   "eidorder.ord",
   "eids00000000.eid",
+  "pids.cnt",
+  "pids00000000.col",
   "strdict-tag.str",
   "strdict-typ.str",
   "tagmap-tags.tag",
+  "typs.cnt",
+  "typs00000000.col",
+  "upds.cnt",
+  "upds00000000.col",
 ];
 
 Deno.test("saveDirty writes changed files and keeps the save counter", async () => {
@@ -1069,6 +1079,9 @@ Deno.test("a failed saveDirty keeps the dirty files and the counter", async () =
   const gen2 = store.files.get("gen");
   if (gen2 === undefined) throw new Error("gen");
   assertEquals(readU32(gen2, 0), 3);
+  const retried = new PileDB();
+  assertEquals(await retried.load(store), [undefined, Status.Success]);
+  assertEquals(retried.ctrs.getNum(0), 2);
 });
 
 Deno.test("saveDirty after clear writes the heads and leaves old blocks", async () => {
@@ -1085,15 +1098,20 @@ Deno.test("saveDirty after clear writes the heads and leaves old blocks", async 
   assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
   const block0 = store.files.get("block00000000.blk");
   const eidFile = store.files.get("eids00000000.eid");
-  if (block0 === undefined || eidFile === undefined) throw new Error("block0");
+  const crds0 = store.files.get("crds00000000.col");
+  if (
+    block0 === undefined || eidFile === undefined || crds0 === undefined
+  ) throw new Error("block0");
   assertEquals(await db.clear(), Status.Success);
   assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
   assertStrictEquals(store.files.get("block00000000.blk"), block0);
   assertStrictEquals(store.files.get("eids00000000.eid"), eidFile);
+  assertStrictEquals(store.files.get("crds00000000.col"), crds0);
 
   const loaded = new PileDB();
   assertEquals(await loaded.load(store), [undefined, Status.Success]);
   assertEquals(loaded.eids.num, 0);
+  assertEquals(loaded.crds.num, 0);
   assertEquals(loaded.blocks.length, 0);
   const [ent, st] = await loaded.getEnt(eid);
   assertEquals(st, Status.Success);

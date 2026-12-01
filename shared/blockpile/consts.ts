@@ -13,7 +13,7 @@ export const tagMapTagsMaxNum = (1 << (8 * tagIdxBytes)) - 1;
 // chunkBytes is the pile chunk size.
 // Edit it to resize eid, column, and tag chunks together.
 // Point one name below at another number to try that file alone.
-export const chunkBytes = 128 * 1024;
+export const chunkBytes = 16 * 1024;
 
 // eidChunkBytes is the packed bytes one eid chunk holds.
 export const eidChunkBytes = chunkBytes;

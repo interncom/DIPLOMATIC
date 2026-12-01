@@ -214,7 +214,7 @@ Deno.test("Column add grows without dropping earlier slots", () => {
   assertEquals(col.scan(new Uint8Array([2, 3])), [2]);
 });
 
-Deno.test("Column chunks packed slots at 128KB", () => {
+Deno.test("Column chunks packed slots at the chunk size", () => {
   const per = colChunkBytes / 8;
   const col = new Column(8);
   assertEquals(col.cover(per + 1), Status.Success);

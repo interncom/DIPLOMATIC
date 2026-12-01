@@ -295,7 +295,7 @@ Deno.test("BytesDict add grows without dropping earlier entries", () => {
   assertEquals(dict.idx(new Uint8Array([2, 0, 0])), 2);
 });
 
-Deno.test("BytesDict chunks packed bytes at 128KB", () => {
+Deno.test("BytesDict chunks packed bytes at the chunk size", () => {
   const dict = new BytesDict();
   const key = new Uint8Array(16);
   const n = eidChunkBytes / 16 + 1;

@@ -7,16 +7,20 @@
 // order: a u8 name length, the name (1-8 lowercase letters), a u8 count
 // length, the slot count when that length is 4, a u32 page count, then
 // one u32 offset and one u32 length per page. The slot count is the
-// name.cnt file. A length of 0 means that count is not stored yet. A page
-// may leave a gap in the payload. The first write packs pages from offset
-// 0 in name order, then page order. A later write that keeps a page's
-// length overwrites those bytes and leaves the index in place. A changed
-// gen overwrites its 4 trailer bytes in that same write. A longer page is
-// appended at the payload end, where the old index began, and a new index
-// is written after it. The old span stays as a gap. A shorter page keeps
-// its offset. A slot count that matches the stored one does not rewrite
-// the index. An omitted gen keeps the stored counter. The index sits at
-// the end so growing the file does not move pages already stored.
+// name.cnt file. A length of 0 means that count is not stored yet. The
+// index ends with the block map: a u8 flag, then a u32 offset and a u32
+// length when the flag is 1. A flag of 0 means the map is not stored. A
+// page may leave a gap in the payload. The first write packs pages from
+// offset 0 in name order, then page order. A later write that keeps a
+// page's length overwrites those bytes and leaves the index in place. A
+// changed gen overwrites its 4 trailer bytes in that same write. A block
+// map of the same length overwrites its offset too. A longer page or a
+// longer map is appended at the payload end, where the old index began,
+// and a new index is written after it. The old span stays as a gap. A
+// shorter page keeps its offset. A slot count that matches the stored one
+// does not rewrite the index. An omitted gen keeps the stored counter. An
+// omitted map keeps the stored map. The index sits at the end so growing
+// the file does not move pages already stored.
 
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
@@ -28,6 +32,9 @@ export const colPackMagic = 0x736c6f63;
 
 // colPackTailBytes is the trailer width: index length, gen, and magic.
 export const colPackTailBytes = 12;
+
+// colPackMapMax is the longest block map, one u32 count per ent.
+export const colPackMapMax = tagMapEntMaxNum * 4;
 
 // colPackMaxCols is the most columns one file holds.
 const colPackMaxCols = 256;
@@ -44,12 +51,17 @@ export type ColPages = {
   lens: number[];
 };
 
+// ColMap is the block map span in the payload. len may be 0.
+export type ColMap = { off: number; len: number };
+
 // ColPack is every column in the file. end is the first index byte.
 // gen is the save counter stored in the trailer.
+// map is absent when the block map has not been stored.
 export type ColPack = {
   cols: ColPages[];
   end: number;
   gen: number;
+  map?: ColMap;
 };
 
 // ColPut is one page to store at its chunk index.
@@ -124,10 +136,11 @@ export function colChunkRef(
   return { name, i };
 }
 
-// colPackTail builds the page index and the trailer. gen is the save counter.
+// colPackTail builds the index and trailer, including gen and the map.
 export function colPackTail(
   cols: readonly ColPages[],
   gen: number,
+  map?: ColMap,
 ): ValStat<Uint8Array> {
   if (!Number.isInteger(gen) || gen < 0 || gen > 0xffffffff) {
     return err(Status.InvalidParam);
@@ -152,6 +165,19 @@ export function colPackTail(
     // Name, count length, the count when present, page count, then pages.
     const countBytes = col.num === undefined ? 0 : 4;
     n += 1 + col.name.length + 1 + countBytes + 4 + col.offs.length * 8;
+  }
+  if (map !== undefined) {
+    if (
+      !Number.isInteger(map.off) || !Number.isInteger(map.len) ||
+      map.off < 0 || map.len < 0 || map.len % 4 !== 0
+    ) {
+      return err(Status.InvalidParam);
+    }
+    if (map.len > colPackMapMax) return err(Status.VarLimitExceeded);
+    if (map.off > 0xffffffff - map.len) return err(Status.VarLimitExceeded);
+    n += 9;
+  } else {
+    n += 1;
   }
   if (n > 0xffffffff - colPackTailBytes) return err(Status.VarLimitExceeded);
 
@@ -184,6 +210,18 @@ export function colPackTail(
       p += 8;
     }
   }
+  // The flag is the last index byte when the block map is absent.
+  if (map === undefined) {
+    buf[p] = 0;
+    p++;
+  } else {
+    buf[p] = 1;
+    p++;
+    putU32(buf, p, map.off);
+    putU32(buf, p + 4, map.len);
+    p += 8;
+  }
+  if (p !== n) return err(Status.DatabaseError);
   putU32(buf, n, n);
   putU32(buf, n + 4, gen);
   putU32(buf, n + 8, colPackMagic);
@@ -253,8 +291,26 @@ export function readColIndex(
     }
     cols.push({ name, num, offs, lens });
   }
+  if (p >= index.byteLength) return err(Status.InvalidMessage);
+  const flag = index[p];
+  p++;
+  let map: ColMap | undefined;
+  // 0 means the block map is absent. 1 is its offset and length.
+  if (flag === 1) {
+    if (p + 8 > index.byteLength) return err(Status.InvalidMessage);
+    const off = readU32(index, p);
+    const len = readU32(index, p + 4);
+    p += 8;
+    if (len > colPackMapMax || len % 4 !== 0) {
+      return err(Status.InvalidMessage);
+    }
+    if (len > end || off > end - len) return err(Status.InvalidMessage);
+    map = { off, len };
+  } else if (flag !== 0) {
+    return err(Status.InvalidMessage);
+  }
   if (p !== index.byteLength) return err(Status.InvalidMessage);
-  return ok({ cols, end, gen });
+  return ok({ cols, end, gen, map });
 }
 
 // readColPack reads the page index from the end of a packed column file.
@@ -272,12 +328,13 @@ export function readColPack(file: Uint8Array): ValStat<ColPack> {
   return readColIndex(file.subarray(end, end + indexLen), end, gen);
 }
 
-// planColPack applies puts, counts, and gen. A longer page moves to the end.
+// planColPack places puts, counts, gen, and the map. A longer span appends.
 export function planColPack(
   pack: ColPack,
   puts: readonly ColPut[],
   counts: readonly ColCount[] = [],
   gen?: number,
+  map?: Uint8Array,
 ): ValStat<ColPlan> {
   if (
     gen !== undefined &&
@@ -391,8 +448,31 @@ export function planColPack(
     }
   }
 
+  // A block map of the same length overwrites its span. A longer one appends.
+  let nextMap = pack.map;
+  if (map !== undefined) {
+    const len = map.byteLength;
+    if (len % 4 !== 0) return err(Status.InvalidMessage);
+    if (len > colPackMapMax) return err(Status.VarLimitExceeded);
+    const old = pack.map;
+    if (old !== undefined && len === old.len) {
+      if (len > 0) spots.push({ off: old.off, bytes: map });
+    } else if (old !== undefined && len < old.len) {
+      nextMap = { off: old.off, len };
+      if (len > 0) spots.push({ off: old.off, bytes: map });
+      moved = true;
+    } else {
+      if (end > 0xffffffff - len) return err(Status.VarLimitExceeded);
+      nextMap = { off: len === 0 ? 0 : end, len };
+      if (len > 0) spots.push({ off: end, bytes: map });
+      end += len;
+      moved = true;
+    }
+  }
+
   // No pages yet writes the trailer whole. A stored file patches a changed gen.
-  const fresh = pack.cols.length === 0 && pack.end === 0;
+  const fresh = pack.cols.length === 0 && pack.end === 0 &&
+    pack.map === undefined;
   const nextGen = gen === undefined ? pack.gen : gen;
   const genWrite = gen !== undefined && (gen !== pack.gen || fresh)
     ? gen
@@ -402,7 +482,7 @@ export function planColPack(
   }
 
   const cols = [...spans.values()];
-  const [tail, tst] = colPackTail(cols, nextGen);
+  const [tail, tst] = colPackTail(cols, nextGen, nextMap);
   if (tst !== Status.Success) return err(tst);
   if (end > 0xffffffff - tail.byteLength) return err(Status.VarLimitExceeded);
   return ok({

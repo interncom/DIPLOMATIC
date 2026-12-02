@@ -35,9 +35,9 @@ and order-leaf groups use `chunkBytes` (16 KiB).
 
 `IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers still
 name each chunk as its own path. IndexedDB stores one record per path. The
-filesystem store stores one file per path, except the head-column pages and the
-slot counts, which share the file `columns`. A save syncs the directory when it
-creates a file.
+filesystem store stores one file per path, except the head-column pages, the
+slot counts, and the save counter, which share the file `columns`. A save syncs
+the directory when it creates a file.
 
 | Path                                 | Bytes                                                                              |
 | ------------------------------------ | ---------------------------------------------------------------------------------- |
@@ -51,25 +51,31 @@ creates a file.
 | `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                    |
 | `block00000000.blk`                  | One body block.                                                                    |
 | `blockmap-bodies.map`                | The block map. One count per body block, not an eid-to-block column.               |
-| `gen`                                | The save counter. It is written in the same batch as the files of that save.       |
+| `gen`                                | The save counter, a u32 in the `columns` trailer. IndexedDB keeps its own record.  |
 
 ## Column file
 
 `FilePileStorage` (`deno/src/storage/pilefile.ts`) keeps every head page in
 `columns`. The layout is `shared/blockpile/storage/colpack.ts`. A path such as
 `crds00000000.col` names a page. `crds.cnt` names that column's slot count, and
-`tags.cnt` names the tag ent count. Both counts sit in the index. The name
-`columns` is reserved. The block map stays `blockmap-bodies.map`.
+`tags.cnt` names the tag ent count. Both counts sit in the index. `gen` is the
+save counter in the trailer, not a column. The name `columns` is reserved. The
+block map stays `blockmap-bodies.map`. IndexedDB still stores `gen` as its own
+record.
 
 The file is three regions:
 
 ```
 payload
 index
-u32 index length | u32 magic 0x736c6f63 ("cols")
+u32 index length | u32 gen | u32 magic 0x736c6f63 ("cols")
 ```
 
-The index length does not include the 8-byte trailer. The index is:
+The index length does not include the 12-byte trailer. A missing `columns` file
+reads as no counter (`NotFound`). A counter that did not change is left as it
+is. A new index carries the previous counter unless this save replaces it. A
+file with no pages is an empty index plus the trailer, 16 bytes, so a counter of
+0 still round-trips. The index is:
 
 ```
 u32 column count
@@ -98,8 +104,9 @@ The first write packs pages from offset 0, one column at a time in name order
 later write follows three rules:
 
 - The same length overwrites that offset. The index stays where it is when the
-  slot count is unchanged. A changed count rewrites the index and keeps those
-  offsets.
+  slot count is unchanged. A changed counter is 4 bytes in the trailer, in that
+  same sync, and the index stays. A changed count rewrites the index and keeps
+  those offsets. The new index carries the counter.
 - A shorter page keeps its offset and records the new length. The spare bytes
   stay in the file.
 - A longer page is appended at the payload end, which is where the old index

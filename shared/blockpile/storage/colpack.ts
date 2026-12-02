@@ -1,20 +1,22 @@
 // One file holds every column page. The page index sits at the end.
 //
-// The file is the payload, then the index, then an 8-byte trailer.
-// The trailer is a u32 index length and the magic colPackMagic ("cols").
-// The index length does not include the trailer. The index starts with a
-// u32 column count. Each column follows, in name order: a u8 name length,
-// the name (1-8 lowercase letters), a u8 count length, the slot count when
-// that length is 4, a u32 page count, then one u32 offset and one u32
-// length per page. The slot count is the name.cnt file. A length of 0 means
-// that count is not stored yet. A page may leave a gap in the payload.
-// The first write packs pages from offset 0 in name order, then page order.
-// A later write that keeps a page's length overwrites those bytes and leaves
-// the index in place. A longer page is appended at the payload end, where
-// the old index began, and a new index is written after it. The old span
-// stays as a gap. A shorter page keeps its offset. A slot count that
-// matches the stored one does not rewrite the index. The index sits at the
-// end so growing the file does not move pages already stored.
+// The file is the payload, then the index, then a 12-byte trailer. The
+// trailer is a u32 index length, the save counter gen, and the magic
+// colPackMagic ("cols"). The index length does not include the trailer.
+// The index starts with a u32 column count. Each column follows, in name
+// order: a u8 name length, the name (1-8 lowercase letters), a u8 count
+// length, the slot count when that length is 4, a u32 page count, then
+// one u32 offset and one u32 length per page. The slot count is the
+// name.cnt file. A length of 0 means that count is not stored yet. A page
+// may leave a gap in the payload. The first write packs pages from offset
+// 0 in name order, then page order. A later write that keeps a page's
+// length overwrites those bytes and leaves the index in place. A changed
+// gen overwrites its 4 trailer bytes in that same write. A longer page is
+// appended at the payload end, where the old index began, and a new index
+// is written after it. The old span stays as a gap. A shorter page keeps
+// its offset. A slot count that matches the stored one does not rewrite
+// the index. An omitted gen keeps the stored counter. The index sits at
+// the end so growing the file does not move pages already stored.
 
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
@@ -23,6 +25,9 @@ import { tagMapEntMaxNum } from "../consts.ts";
 
 // colPackMagic marks the trailer. The bytes are "cols".
 export const colPackMagic = 0x736c6f63;
+
+// colPackTailBytes is the trailer width: index length, gen, and magic.
+export const colPackTailBytes = 12;
 
 // colPackMaxCols is the most columns one file holds.
 const colPackMaxCols = 256;
@@ -40,9 +45,11 @@ export type ColPages = {
 };
 
 // ColPack is every column in the file. end is the first index byte.
+// gen is the save counter stored in the trailer.
 export type ColPack = {
   cols: ColPages[];
   end: number;
+  gen: number;
 };
 
 // ColPut is one page to store at its chunk index.
@@ -56,9 +63,10 @@ export type ColSpot = { off: number; bytes: Uint8Array };
 
 // ColPlan is how to apply puts to the packed column file.
 // inplace overwrites payloads and leaves the index alone.
+// gen is set when that counter changes, so the caller writes those 4 bytes.
 // tail writes payloads, then a new index at indexAt. The file ends at end.
 export type ColPlan =
-  | { kind: "inplace"; puts: ColSpot[] }
+  | { kind: "inplace"; puts: ColSpot[]; gen?: number }
   | {
     kind: "tail";
     puts: ColSpot[];
@@ -116,8 +124,14 @@ export function colChunkRef(
   return { name, i };
 }
 
-// colPackTail builds the page index and the magic trailer.
-export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
+// colPackTail builds the page index and the trailer. gen is the save counter.
+export function colPackTail(
+  cols: readonly ColPages[],
+  gen: number,
+): ValStat<Uint8Array> {
+  if (!Number.isInteger(gen) || gen < 0 || gen > 0xffffffff) {
+    return err(Status.InvalidParam);
+  }
   if (cols.length > colPackMaxCols) return err(Status.VarLimitExceeded);
   const ordered = [...cols].sort((a, b) => cmpName(a.name, b.name));
   let n = 4;
@@ -139,10 +153,10 @@ export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
     const countBytes = col.num === undefined ? 0 : 4;
     n += 1 + col.name.length + 1 + countBytes + 4 + col.offs.length * 8;
   }
-  if (n > 0xffffffff - 8) return err(Status.VarLimitExceeded);
+  if (n > 0xffffffff - colPackTailBytes) return err(Status.VarLimitExceeded);
 
-  // n is the index. The trailer after it stores n, then the magic.
-  const buf = new Uint8Array(n + 8);
+  // n is the index. The trailer after it stores n, gen, then the magic.
+  const buf = new Uint8Array(n + colPackTailBytes);
   putU32(buf, 0, ordered.length);
   let p = 4;
   for (const col of ordered) {
@@ -171,14 +185,16 @@ export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
     }
   }
   putU32(buf, n, n);
-  putU32(buf, n + 4, colPackMagic);
+  putU32(buf, n + 4, gen);
+  putU32(buf, n + 8, colPackMagic);
   return ok(buf);
 }
 
-// readColIndex checks index against a payload that ends at end.
+// readColIndex checks index and pairs it with the trailer counter gen.
 export function readColIndex(
   index: Uint8Array,
   end: number,
+  gen: number,
 ): ValStat<ColPack> {
   if (index.byteLength < 4) return err(Status.InvalidMessage);
   const n = readU32(index, 0);
@@ -238,30 +254,37 @@ export function readColIndex(
     cols.push({ name, num, offs, lens });
   }
   if (p !== index.byteLength) return err(Status.InvalidMessage);
-  return ok({ cols, end });
+  return ok({ cols, end, gen });
 }
 
 // readColPack reads the page index from the end of a packed column file.
 export function readColPack(file: Uint8Array): ValStat<ColPack> {
-  // The last 8 bytes are the index length and the magic.
-  if (file.byteLength < 8) return err(Status.InvalidMessage);
-  const indexLen = readU32(file, file.byteLength - 8);
-  if (readU32(file, file.byteLength - 4) !== colPackMagic) {
+  // The last 12 bytes are the index length, the save counter, and the magic.
+  if (file.byteLength < colPackTailBytes) return err(Status.InvalidMessage);
+  const tailAt = file.byteLength - colPackTailBytes;
+  const indexLen = readU32(file, tailAt);
+  const gen = readU32(file, tailAt + 4);
+  if (readU32(file, tailAt + 8) !== colPackMagic) {
     return err(Status.InvalidMessage);
   }
-  if (indexLen < 4 || indexLen > file.byteLength - 8) {
-    return err(Status.InvalidMessage);
-  }
-  const end = file.byteLength - 8 - indexLen;
-  return readColIndex(file.subarray(end, end + indexLen), end);
+  if (indexLen < 4 || indexLen > tailAt) return err(Status.InvalidMessage);
+  const end = tailAt - indexLen;
+  return readColIndex(file.subarray(end, end + indexLen), end, gen);
 }
 
-// planColPack applies puts and counts to pack. A longer page moves to the end.
+// planColPack applies puts, counts, and gen. A longer page moves to the end.
 export function planColPack(
   pack: ColPack,
   puts: readonly ColPut[],
   counts: readonly ColCount[] = [],
+  gen?: number,
 ): ValStat<ColPlan> {
+  if (
+    gen !== undefined &&
+    (!Number.isInteger(gen) || gen < 0 || gen > 0xffffffff)
+  ) {
+    return err(Status.InvalidParam);
+  }
   for (const put of puts) {
     if (!nameOk(put.name)) return err(Status.InvalidParam);
     if (!Number.isInteger(put.i) || put.i < 0 || put.i >= tagMapEntMaxNum) {
@@ -367,10 +390,19 @@ export function planColPack(
       moved = true;
     }
   }
-  if (!moved) return ok({ kind: "inplace", puts: spots });
+
+  // No pages yet writes the trailer whole. A stored file patches a changed gen.
+  const fresh = pack.cols.length === 0 && pack.end === 0;
+  const nextGen = gen === undefined ? pack.gen : gen;
+  const genWrite = gen !== undefined && (gen !== pack.gen || fresh)
+    ? gen
+    : undefined;
+  if (!moved && !(fresh && genWrite !== undefined)) {
+    return ok({ kind: "inplace", puts: spots, gen: genWrite });
+  }
 
   const cols = [...spans.values()];
-  const [tail, tst] = colPackTail(cols);
+  const [tail, tst] = colPackTail(cols, nextGen);
   if (tst !== Status.Success) return err(tst);
   if (end > 0xffffffff - tail.byteLength) return err(Status.VarLimitExceeded);
   return ok({

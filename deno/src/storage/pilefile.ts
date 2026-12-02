@@ -2,10 +2,11 @@
 //
 // A chunk path such as crds00000000.col is one page in columns. A count
 // path such as upds.cnt is the slot count in that column's index record.
-// The page bytes and the index are described in colpack.ts. Blocks, eid
-// files, tag chunk files, and gen stay one file per path. The name columns
-// is reserved so a pile path cannot overwrite that file. The directory is
-// synced when this batch creates a file.
+// The save counter gen is the u32 in that file's trailer. The page bytes
+// and the index are described in colpack.ts. Blocks, eid files, and tag
+// chunk files stay one file per path. The name columns is reserved so a
+// pile path cannot overwrite that file. The directory is synced when this
+// batch creates a file.
 
 import { putU32, readU32 } from "../../../shared/blockpile/bytes.ts";
 import {
@@ -14,6 +15,7 @@ import {
   colCountRef,
   ColPack,
   colPackMagic,
+  colPackTailBytes,
   ColPut,
   ColSpot,
   planColPack,
@@ -29,6 +31,9 @@ import { err, ok, type StatusNOK, ValStat } from "../../../shared/valstat.ts";
 
 // colFile is every column page. Its page index sits at the end.
 const colFile = "columns";
+
+// genFile is the save counter. Its four bytes live in the column trailer.
+const genFile = "gen";
 
 // pathOk reports whether path is one pile filename.
 function pathOk(path: string): boolean {
@@ -126,17 +131,24 @@ async function readPack(fh: Deno.FsFile): Promise<ValStat<ColPack>> {
   } catch {
     return err(Status.StorageError);
   }
-  if (size === 0) return ok({ cols: [], end: 0 });
-  if (size < 8) return err(Status.InvalidMessage);
-  const [tail, tst] = await readExact(fh, size - 8, 8);
+  if (size === 0) return ok({ cols: [], end: 0, gen: 0 });
+  if (size < colPackTailBytes) return err(Status.InvalidMessage);
+  const [tail, tst] = await readExact(
+    fh,
+    size - colPackTailBytes,
+    colPackTailBytes,
+  );
   if (tst !== Status.Success) return err(tst);
-  if (readU32(tail, 4) !== colPackMagic) return err(Status.InvalidMessage);
+  if (readU32(tail, 8) !== colPackMagic) return err(Status.InvalidMessage);
   const indexLen = readU32(tail, 0);
-  if (indexLen < 4 || indexLen > size - 8) return err(Status.InvalidMessage);
-  const end = size - 8 - indexLen;
+  const gen = readU32(tail, 4);
+  if (indexLen < 4 || indexLen > size - colPackTailBytes) {
+    return err(Status.InvalidMessage);
+  }
+  const end = size - colPackTailBytes - indexLen;
   const [index, ist] = await readExact(fh, end, indexLen);
   if (ist !== Status.Success) return err(ist);
-  return readColIndex(index, end);
+  return readColIndex(index, end, gen);
 }
 
 // pageSpot finds one column page. Past the index is NotFound.
@@ -170,6 +182,13 @@ function pageAt(
   return ok(file.subarray(spot.off, spot.off + spot.len));
 }
 
+// genBytes encodes the save counter as four little-endian bytes.
+function genBytes(gen: number): Uint8Array {
+  const buf = new Uint8Array(4);
+  putU32(buf, 0, gen);
+  return buf;
+}
+
 // countOf returns the stored slot count. A missing count is NotFound.
 function countOf(pack: ColPack, name: string): ValStat<Uint8Array> {
   for (const col of pack.cols) {
@@ -183,7 +202,7 @@ function countOf(pack: ColPack, name: string): ValStat<Uint8Array> {
 }
 
 // FilePileStorage stores each pile path as a file in one directory.
-// Column chunks share one file. The page index is at the end of that file.
+// Column pages and the save counter share one file. The index is at the end.
 export class FilePileStorage implements IPileStorage {
   #chain: Promise<void> = Promise.resolve();
 
@@ -225,13 +244,21 @@ export class FilePileStorage implements IPileStorage {
     return run;
   }
 
-  // writeMany copies files into the directory. Column pages share one file.
+  // writeMany copies files into the directory. Columns and gen share one file.
   async #writeMany(files: readonly PileFile[]): Promise<ValStat<void>> {
     const puts: ColPut[] = [];
     const counts: ColCount[] = [];
     const plain: PileFile[] = [];
+    let gen: number | undefined;
     for (const [path, bytes] of files) {
       if (!pathOk(path)) return err(Status.InvalidParam);
+
+      // gen is four bytes in the column trailer, not its own file.
+      if (path === genFile) {
+        if (bytes.byteLength !== 4) return err(Status.InvalidMessage);
+        gen = readU32(bytes, 0);
+        continue;
+      }
       const ref = colChunkRef(path);
       if (ref !== undefined) {
         puts.push({ name: ref.name, i: ref.i, bytes });
@@ -246,13 +273,13 @@ export class FilePileStorage implements IPileStorage {
       plain.push([path, bytes]);
     }
 
-    // Column pages and counts go in one file, then one file per other path.
+    // Column pages, counts, and gen go in one file, then one file per other path.
     let made = false;
-    if (puts.length > 0 || counts.length > 0) {
+    if (puts.length > 0 || counts.length > 0 || gen !== undefined) {
       const [exists, est] = await fileExists(`${this.dir}/${colFile}`);
       if (est !== Status.Success) return err(est);
       if (!exists) made = true;
-      const [, st] = await this.#writeCols(puts, counts);
+      const [, st] = await this.#writeCols(puts, counts, gen);
       if (st !== Status.Success) return err(st);
     }
     for (const [path, bytes] of plain) {
@@ -291,10 +318,11 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // writeCols stores column pages and their slot counts in one file.
+  // writeCols stores column pages, slot counts, and gen in one file.
   async #writeCols(
     puts: ColPut[],
     counts: readonly ColCount[],
+    gen: number | undefined,
   ): Promise<ValStat<void>> {
     const path = `${this.dir}/${colFile}`;
     let fh: Deno.FsFile;
@@ -306,25 +334,43 @@ export class FilePileStorage implements IPileStorage {
     try {
       const [pack, ist] = await readPack(fh);
       if (ist !== Status.Success) return err(ist);
-      const [plan, pst] = planColPack(pack, puts, counts);
+      const [plan, pst] = planColPack(pack, puts, counts, gen);
       if (pst !== Status.Success) return err(pst);
-      if (plan.kind === "inplace") return await this.#putSpots(fh, plan.puts);
+      if (plan.kind === "inplace") {
+        return await this.#putSpots(fh, plan.puts, plan.gen);
+      }
       return await this.#putTail(fh, plan);
     } finally {
       fh.close();
     }
   }
 
-  // putSpots overwrites pages whose length did not change.
+  // putSpots overwrites pages whose length did not change, and gen when it did.
   async #putSpots(
     fh: Deno.FsFile,
     puts: readonly ColSpot[],
+    gen: number | undefined,
   ): Promise<ValStat<void>> {
-    // Nothing moved and no page changed. Skip the sync.
-    if (puts.length === 0) return ok(undefined);
+    // Nothing moved and neither a page nor gen changed. Skip the sync.
+    if (puts.length === 0 && gen === undefined) return ok(undefined);
     for (const put of puts) {
       const st = await writeExact(fh, put.off, put.bytes);
       if (st !== Status.Success) return err(st);
+    }
+
+    // gen sits between the index length and the magic, 8 bytes before the end.
+    if (gen !== undefined) {
+      let size = 0;
+      try {
+        size = (await fh.stat()).size;
+      } catch {
+        return err(Status.StorageError);
+      }
+      if (size < colPackTailBytes) return err(Status.InvalidMessage);
+      const buf = new Uint8Array(4);
+      putU32(buf, 0, gen);
+      const gst = await writeExact(fh, size - colPackTailBytes + 4, buf);
+      if (gst !== Status.Success) return err(gst);
     }
     const sst = await syncFile(fh);
     if (sst !== Status.Success) return err(sst);
@@ -379,11 +425,16 @@ export class FilePileStorage implements IPileStorage {
     const out: ValStat<Uint8Array>[] = [];
     const want: { name: string; i: number; at: number }[] = [];
     const counts: { name: string; at: number }[] = [];
+    const gens: number[] = [];
     const plain: { path: string; at: number }[] = [];
     for (let at = 0; at < paths.length; at++) {
       const path = paths[at];
       if (path === undefined || !pathOk(path)) {
         out[at] = err(Status.InvalidParam);
+        continue;
+      }
+      if (path === genFile) {
+        gens.push(at);
         continue;
       }
       const ref = colChunkRef(path);
@@ -399,15 +450,18 @@ export class FilePileStorage implements IPileStorage {
       plain.push({ path, at });
     }
 
-    // One read of the column file serves every page and count asked from it.
-    if (want.length > 0 || counts.length > 0) {
-      const [, st] = await this.#readCols(want, counts, out);
+    // One read of the column file serves pages, counts, and the counter.
+    if (want.length > 0 || counts.length > 0 || gens.length > 0) {
+      const [, st] = await this.#readCols(want, counts, gens, out);
       if (st !== Status.Success) {
         for (const item of want) {
           if (out[item.at] === undefined) out[item.at] = err(st);
         }
         for (const item of counts) {
           if (out[item.at] === undefined) out[item.at] = err(st);
+        }
+        for (const at of gens) {
+          if (out[at] === undefined) out[at] = err(st);
         }
       }
     }
@@ -430,23 +484,24 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readCols fills pages and counts from the column file.
+  // readCols fills pages, counts, and gen from the column file.
   async #readCols(
     want: readonly { name: string; i: number; at: number }[],
     counts: readonly { name: string; at: number }[],
+    gens: readonly number[],
     out: ValStat<Uint8Array>[],
   ): Promise<ValStat<void>> {
     const path = `${this.dir}/${colFile}`;
     const only = want.length === 1 ? want[0] : undefined;
-    if (only !== undefined && counts.length === 0) {
+    if (only !== undefined && counts.length === 0 && gens.length === 0) {
       out[only.at] = await this.#readColOne(path, only.name, only.i);
       return ok(undefined);
     }
     if (want.length > 1) {
-      return await this.#readColFile(path, want, counts, out);
+      return await this.#readColFile(path, want, counts, gens, out);
     }
 
-    // The index holds every count. A single page is read after it.
+    // The index holds every count and the counter. A single page is read after it.
     let fh: Deno.FsFile;
     try {
       fh = await Deno.open(path, { read: true });
@@ -456,6 +511,7 @@ export class FilePileStorage implements IPileStorage {
         : Status.StorageError;
       for (const item of want) out[item.at] = err(st);
       for (const item of counts) out[item.at] = err(st);
+      for (const at of gens) out[at] = err(st);
       return ok(undefined);
     }
     try {
@@ -463,9 +519,11 @@ export class FilePileStorage implements IPileStorage {
       if (st !== Status.Success) {
         for (const item of want) out[item.at] = err(st);
         for (const item of counts) out[item.at] = err(st);
+        for (const at of gens) out[at] = err(st);
         return ok(undefined);
       }
       for (const item of counts) out[item.at] = countOf(pack, item.name);
+      for (const at of gens) out[at] = ok(genBytes(pack.gen));
       if (only === undefined) return ok(undefined);
       const [spot, spotSt] = pageSpot(pack, only.name, only.i);
       if (spotSt !== Status.Success) {
@@ -483,11 +541,12 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readColFile reads columns once and fills every page and count.
+  // readColFile reads columns once and fills every page, count, and gen.
   async #readColFile(
     path: string,
     want: readonly { name: string; i: number; at: number }[],
     counts: readonly { name: string; at: number }[],
+    gens: readonly number[],
     out: ValStat<Uint8Array>[],
   ): Promise<ValStat<void>> {
     let file: Uint8Array;
@@ -499,18 +558,21 @@ export class FilePileStorage implements IPileStorage {
         : Status.StorageError;
       for (const item of want) out[item.at] = err(st);
       for (const item of counts) out[item.at] = err(st);
+      for (const at of gens) out[at] = err(st);
       return ok(undefined);
     }
     const [pack, st] = readColPack(file);
     if (st !== Status.Success) {
       for (const item of want) out[item.at] = err(st);
       for (const item of counts) out[item.at] = err(st);
+      for (const at of gens) out[at] = err(st);
       return ok(undefined);
     }
     for (const item of want) {
       out[item.at] = pageAt(file, pack, item.name, item.i);
     }
     for (const item of counts) out[item.at] = countOf(pack, item.name);
+    for (const at of gens) out[at] = ok(genBytes(pack.gen));
     return ok(undefined);
   }
 

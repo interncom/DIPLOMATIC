@@ -4,13 +4,16 @@
 // The trailer is a u32 index length and the magic colPackMagic ("cols").
 // The index length does not include the trailer. The index starts with a
 // u32 column count. Each column follows, in name order: a u8 name length,
-// the name (1-8 lowercase letters), a u32 page count, then one u32 offset
-// and one u32 length per page. A page may leave a gap in the payload.
+// the name (1-8 lowercase letters), a u8 count length, the slot count when
+// that length is 4, a u32 page count, then one u32 offset and one u32
+// length per page. The slot count is the name.cnt file. A length of 0 means
+// that count is not stored yet. A page may leave a gap in the payload.
 // The first write packs pages from offset 0 in name order, then page order.
 // A later write that keeps a page's length overwrites those bytes and leaves
 // the index in place. A longer page is appended at the payload end, where
 // the old index began, and a new index is written after it. The old span
-// stays as a gap. A shorter page keeps its offset. The index sits at the
+// stays as a gap. A shorter page keeps its offset. A slot count that
+// matches the stored one does not rewrite the index. The index sits at the
 // end so growing the file does not move pages already stored.
 
 import { Status } from "../../consts.ts";
@@ -27,9 +30,11 @@ const colPackMaxCols = 256;
 // colNameWidth is the digits in a chunk filename, as in crds00000001.col.
 const colNameWidth = 8;
 
-// ColPages is one column's page offsets and lengths.
+// ColPages is one column's slot count and its page offsets and lengths.
+// num is absent when the count file has not been stored.
 export type ColPages = {
   name: string;
+  num: number | undefined;
   offs: number[];
   lens: number[];
 };
@@ -42,6 +47,9 @@ export type ColPack = {
 
 // ColPut is one page to store at its chunk index.
 export type ColPut = { name: string; i: number; bytes: Uint8Array };
+
+// ColCount is the slot count for one column, the bytes of its count file.
+export type ColCount = { name: string; num: number };
 
 // ColSpot is a payload write at a file offset.
 export type ColSpot = { off: number; bytes: Uint8Array };
@@ -74,6 +82,16 @@ function cmpName(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
   return 0;
+}
+
+// colCountRef reads the column name from a count path.
+// colCountRef returns undefined when path is not a column count.
+export function colCountRef(path: string): string | undefined {
+  const tail = ".cnt";
+  if (!path.endsWith(tail)) return undefined;
+  const name = path.slice(0, path.length - tail.length);
+  if (!nameOk(name)) return undefined;
+  return name;
 }
 
 // colChunkRef reads the column name and page index from a chunk path.
@@ -110,8 +128,16 @@ export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
     }
     if (col.offs.length !== col.lens.length) return err(Status.InvalidMessage);
     if (col.offs.length > tagMapEntMaxNum) return err(Status.VarLimitExceeded);
+    if (col.num !== undefined) {
+      if (!Number.isInteger(col.num) || col.num < 0) {
+        return err(Status.InvalidParam);
+      }
+      if (col.num > tagMapEntMaxNum) return err(Status.VarLimitExceeded);
+    }
     prev = col.name;
-    n += 1 + col.name.length + 4 + col.offs.length * 8;
+    // Name, count length, the count when present, page count, then pages.
+    const countBytes = col.num === undefined ? 0 : 4;
+    n += 1 + col.name.length + 1 + countBytes + 4 + col.offs.length * 8;
   }
   if (n > 0xffffffff - 8) return err(Status.VarLimitExceeded);
 
@@ -125,6 +151,16 @@ export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
     for (let i = 0; i < col.name.length; i++) {
       buf[p] = col.name.charCodeAt(i);
       p++;
+    }
+    // 0 means the count file is absent. 4 is the u32 slot count.
+    if (col.num === undefined) {
+      buf[p] = 0;
+      p++;
+    } else {
+      buf[p] = 4;
+      p++;
+      putU32(buf, p, col.num);
+      p += 4;
     }
     putU32(buf, p, col.offs.length);
     p += 4;
@@ -157,7 +193,7 @@ export function readColIndex(
       return err(Status.InvalidMessage);
     }
     p++;
-    if (p + nameLen + 4 > index.byteLength) return err(Status.InvalidMessage);
+    if (p + nameLen + 5 > index.byteLength) return err(Status.InvalidMessage);
     let name = "";
     for (let i = 0; i < nameLen; i++) {
       const ch = index[p + i];
@@ -169,6 +205,21 @@ export function readColIndex(
     if (prev !== "" && name <= prev) return err(Status.InvalidMessage);
     prev = name;
     p += nameLen;
+    if (p >= index.byteLength) return err(Status.InvalidMessage);
+    const countLen = index[p];
+    if (countLen === undefined) return err(Status.InvalidMessage);
+    p++;
+    let num: number | undefined;
+    // 0 means the count file is absent. 4 is the u32 slot count.
+    if (countLen === 4) {
+      if (p + 4 > index.byteLength) return err(Status.InvalidMessage);
+      num = readU32(index, p);
+      p += 4;
+      if (num > tagMapEntMaxNum) return err(Status.InvalidMessage);
+    } else if (countLen !== 0) {
+      return err(Status.InvalidMessage);
+    }
+    if (p + 4 > index.byteLength) return err(Status.InvalidMessage);
     const pages = readU32(index, p);
     p += 4;
     if (pages > tagMapEntMaxNum) return err(Status.InvalidMessage);
@@ -184,7 +235,7 @@ export function readColIndex(
       offs.push(off);
       lens.push(len);
     }
-    cols.push({ name, offs, lens });
+    cols.push({ name, num, offs, lens });
   }
   if (p !== index.byteLength) return err(Status.InvalidMessage);
   return ok({ cols, end });
@@ -205,16 +256,28 @@ export function readColPack(file: Uint8Array): ValStat<ColPack> {
   return readColIndex(file.subarray(end, end + indexLen), end);
 }
 
-// planColPack applies puts to pack. A longer page moves to the end.
+// planColPack applies puts and counts to pack. A longer page moves to the end.
 export function planColPack(
   pack: ColPack,
   puts: readonly ColPut[],
+  counts: readonly ColCount[] = [],
 ): ValStat<ColPlan> {
   for (const put of puts) {
     if (!nameOk(put.name)) return err(Status.InvalidParam);
     if (!Number.isInteger(put.i) || put.i < 0 || put.i >= tagMapEntMaxNum) {
       return err(Status.OutOfBounds);
     }
+  }
+
+  // Last count for a name wins. A bad count is InvalidParam.
+  const byCount = new Map<string, number>();
+  for (const count of counts) {
+    if (!nameOk(count.name)) return err(Status.InvalidParam);
+    if (!Number.isInteger(count.num) || count.num < 0) {
+      return err(Status.InvalidParam);
+    }
+    if (count.num > tagMapEntMaxNum) return err(Status.VarLimitExceeded);
+    byCount.set(count.name, count.num);
   }
 
   // Last put for a column page wins.
@@ -233,6 +296,7 @@ export function planColPack(
   for (const col of pack.cols) {
     spans.set(col.name, {
       name: col.name,
+      num: col.num,
       offs: col.offs.slice(),
       lens: col.lens.slice(),
     });
@@ -242,15 +306,24 @@ export function planColPack(
   let end = pack.end;
   let moved = false;
   const spots: ColSpot[] = [];
-  const names = [...byName.keys()].sort(cmpName);
+  const names = [...new Set([...byName.keys(), ...byCount.keys()])].sort(
+    cmpName,
+  );
   for (const name of names) {
     const pages = byName.get(name);
-    if (pages === undefined) return err(Status.DatabaseError);
     let span = spans.get(name);
     if (span === undefined) {
-      span = { name, offs: [], lens: [] };
+      span = { name, num: undefined, offs: [], lens: [] };
       spans.set(name, span);
     }
+
+    // The same slot count leaves the index alone.
+    const num = byCount.get(name);
+    if (num !== undefined && num !== span.num) {
+      span.num = num;
+      moved = true;
+    }
+    if (pages === undefined) continue;
     let maxI = span.lens.length - 1;
     for (const i of pages.keys()) {
       if (i > maxI) maxI = i;

@@ -35,28 +35,31 @@ and order-leaf groups use `chunkBytes` (16 KiB).
 
 `IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers still
 name each chunk as its own path. IndexedDB stores one record per path. The
-filesystem store stores one file per path, except the head-column pages, which
-share the file `columns`.
+filesystem store stores one file per path, except the head-column pages and the
+slot counts, which share the file `columns`. A save syncs the directory when it
+creates a file.
 
 | Path                                 | Bytes                                                                              |
 | ------------------------------------ | ---------------------------------------------------------------------------------- |
 | `crds00000000.col`                   | One head page. The digits are the page index. Also `upds`, `pids`, `typs`, `ctrs`. |
-| `crds.cnt`                           | u32 slot count for that column.                                                    |
+| `crds.cnt`                           | u32 slot count. On disk it is a field in the `columns` index.                      |
 | `eids00000000.eid`                   | One eid chunk.                                                                     |
 | `eidorder.ord`                       | The stitch plan for the eid chunks, and the leaf directory.                        |
 | `leaf00000000.ord`                   | One group of key-order leaves.                                                     |
-| `tags00000000.tag`                   | One tag chunk. `tags.cnt` is the ent count.                                        |
+| `tags00000000.tag`                   | One tag chunk.                                                                     |
+| `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                       |
 | `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                    |
 | `block00000000.blk`                  | One body block.                                                                    |
-| `blockmap-bodies.map`                | The block map.                                                                     |
+| `blockmap-bodies.map`                | The block map. One count per body block, not an eid-to-block column.               |
 | `gen`                                | The save counter. It is written in the same batch as the files of that save.       |
 
 ## Column file
 
 `FilePileStorage` (`deno/src/storage/pilefile.ts`) keeps every head page in
 `columns`. The layout is `shared/blockpile/storage/colpack.ts`. A path such as
-`crds00000000.col` names a page. The count files stay beside `columns`, not
-inside it. The name `columns` is reserved.
+`crds00000000.col` names a page. `crds.cnt` names that column's slot count, and
+`tags.cnt` names the tag ent count. Both counts sit in the index. The name
+`columns` is reserved. The block map stays `blockmap-bodies.map`.
 
 The file is three regions:
 
@@ -73,11 +76,19 @@ u32 column count
 repeat, in name order:
   u8 name length          (1-8)
   name bytes              (lowercase letters)
+  u8 count length         (0, or 4)
+  u32 slot count          (only when the length is 4)
   u32 page count
   repeat:
     u32 offset
     u32 length
 ```
+
+A count length of 0 means that `name.cnt` has not been stored. A read of it is
+`NotFound`. The slot count is how many slots the column holds, which is why the
+last page may be short of `colChunkBytes`. A later write of the same count
+leaves the index where it is. IndexedDB still stores one record per path,
+including each count.
 
 At most 256 columns. A column has at most `tagMapEntMaxNum` pages. An offset or
 a length that falls outside the payload is `InvalidMessage`.
@@ -86,7 +97,9 @@ The first write packs pages from offset 0, one column at a time in name order
 (`crds`, `ctrs`, `pids`, `typs`, `upds`), and within a column in page order. A
 later write follows three rules:
 
-- The same length overwrites that offset. The index stays where it is.
+- The same length overwrites that offset. The index stays where it is when the
+  slot count is unchanged. A changed count rewrites the index and keeps those
+  offsets.
 - A shorter page keeps its offset and records the new length. The spare bytes
   stay in the file.
 - A longer page is appended at the payload end, which is where the old index

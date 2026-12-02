@@ -1,0 +1,1030 @@
+// Times the first frame of 50 ents from a million-row pile and from SQLite.
+
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { Decoder } from "../../../shared/codec.ts";
+import { Block } from "../../../shared/blockpile/block.ts";
+import { BlockMap } from "../../../shared/blockpile/blockmap.ts";
+import {
+  putU32,
+  readU32,
+  readVarU32,
+  readWidth,
+  uvar,
+  varU32MaxBytes,
+  word4,
+  words4,
+} from "../../../shared/blockpile/bytes.ts";
+import { Column, unsetClk } from "../../../shared/blockpile/column.ts";
+import { tagIdxBytes } from "../../../shared/blockpile/consts.ts";
+import { type Ent, noneIdx, PileDB } from "../../../shared/blockpile/piledb.ts";
+import { StrDict } from "../../../shared/blockpile/strdict.ts";
+import { tagChunkSlots, TagMap } from "../../../shared/blockpile/tagmap.ts";
+import {
+  blockCodec,
+  blockFilePath,
+  type IPileStorage,
+  type PileFile,
+} from "../../../shared/blockpile/storage/block.ts";
+import { loadCols } from "../../../shared/blockpile/storage/column.ts";
+import { eidChunkPath } from "../../../shared/blockpile/storage/eid.ts";
+import {
+  strDictCodec,
+  strdictPath,
+} from "../../../shared/blockpile/storage/strdict.ts";
+import {
+  loadTags,
+  tagChunkPath,
+  tagCountPath,
+} from "../../../shared/blockpile/storage/tagmap.ts";
+import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
+import { clkBytes, Status } from "../../../shared/consts.ts";
+import { EntityID } from "../../../shared/types.ts";
+import { ValStat } from "../../../shared/valstat.ts";
+import { FilePileStorage, openFilePile } from "../../src/storage/pilefile.ts";
+
+const root = "/home/rdr/.cache/diplomatic-pile-bench/ttfui";
+const pileDir = `${root}/pile`;
+const sqlPath = `${root}/ents.sqlite`;
+const listN = 1_000_000;
+const frameN = 50;
+const createdMs = 1_700_000_000_000;
+const tombAt = 2;
+const taskStep = 5;
+const hotStep = 16;
+const body = new Uint8Array(64);
+body[0] = 1;
+const idBuf = new Uint8Array(8);
+
+// Rank is an ent index and its updated time.
+type Rank = { idx: number; ms: number };
+
+// Heads is the column file, the dicts, and the block map for one frame.
+type Heads = {
+  crds: Column;
+  upds: Column;
+  pids: Column;
+  typs: Column;
+  ctrs: Column;
+  typDict: StrDict;
+  tagDict: StrDict;
+  map: BlockMap;
+  order: Uint8Array;
+  tagCnt: Uint8Array;
+  num: number;
+};
+
+// EidChunk is one decoded eid file and the ent index it starts at.
+type EidChunk = { base: number; lens: number[]; raw: Uint8Array };
+
+// Frame is one timed read. head is the time to know the 50 indexes.
+type Frame = { ents: Ent[]; head: number; ms: number };
+
+// Sample is one frame's time and how many bytes the read returned.
+type Sample = { ms: number; head: number; bytes: number; files: number };
+
+// eidAt mints eid number n at the fixture's created time.
+function eidAt(n: number): EntityID {
+  idBuf[0] = n & 0xff;
+  idBuf[1] = (n >>> 8) & 0xff;
+  idBuf[2] = (n >>> 16) & 0xff;
+  idBuf[3] = (n >>> 24) & 0xff;
+  const [eid, st] = makeEID({ id: idBuf, ts: new Date(createdMs) });
+  if (st !== Status.Success || eid === undefined) throw new Error("eid");
+  return eid;
+}
+
+// same reports whether a and b are equal byte for byte.
+function same(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// take returns a successful value. A failure stops the bench.
+function take<T>(got: ValStat<T>, what: string): T {
+  const [v, st] = got;
+  if (st !== Status.Success || v === undefined) throw new Error(what);
+  return v;
+}
+
+// slot returns readMany result i.
+function slot(got: ValStat<Uint8Array>[], i: number, what: string): Uint8Array {
+  const row = got[i];
+  if (row === undefined) throw new Error(what);
+  return take(row, what);
+}
+
+// newest returns the frameN largest indexes with i % step === 0.
+function newest(step: number): number[] {
+  const xs: number[] = [];
+  for (let i = listN - 1; i >= 0 && xs.length < frameN; i--) {
+    if (i === tombAt) continue;
+    if (i % step === 0) xs.push(i);
+  }
+  if (xs.length !== frameN) throw new Error("expect");
+  return xs;
+}
+
+// Best keeps the n newest ranks. The oldest of those sits at the root.
+class Best {
+  #xs: Rank[] = [];
+
+  // constructor sets n, how many ranks to keep.
+  constructor(readonly n: number) {}
+
+  // add keeps idx when its time is among the newest n.
+  add(idx: number, ms: number): void {
+    if (this.#xs.length < this.n) {
+      this.#xs.push({ idx, ms });
+      this.#up(this.#xs.length - 1);
+      return;
+    }
+    const root = this.#xs[0];
+    if (root === undefined || ms <= root.ms) return;
+    this.#xs[0] = { idx, ms };
+    this.#down(0);
+  }
+
+  // list returns the ranks, newest first.
+  list(): Rank[] {
+    const out = this.#xs.slice();
+    out.sort((a, b) => b.ms - a.ms);
+    return out;
+  }
+
+  // up restores the heap from i toward the root.
+  #up(i: number): void {
+    let at = i;
+    while (at > 0) {
+      const p = (at - 1) >>> 1;
+      const here = this.#xs[at];
+      const parent = this.#xs[p];
+      if (
+        here === undefined || parent === undefined || parent.ms <= here.ms
+      ) return;
+      this.#xs[p] = here;
+      this.#xs[at] = parent;
+      at = p;
+    }
+  }
+
+  // down restores the heap from i toward the leaves.
+  #down(i: number): void {
+    let at = i;
+    const n = this.#xs.length;
+    while (true) {
+      let best = at;
+      const left = at * 2 + 1;
+      const right = left + 1;
+      const here = this.#xs[best];
+      if (here === undefined) return;
+      if (left < n) {
+        const child = this.#xs[left];
+        if (child !== undefined && child.ms < here.ms) best = left;
+      }
+      if (right < n) {
+        const child = this.#xs[right];
+        const cur = this.#xs[best];
+        if (child !== undefined && cur !== undefined && child.ms < cur.ms) {
+          best = right;
+        }
+      }
+      if (best === at) return;
+      const swap = this.#xs[best];
+      const from = this.#xs[at];
+      if (swap === undefined || from === undefined) return;
+      this.#xs[best] = from;
+      this.#xs[at] = swap;
+      at = best;
+    }
+  }
+}
+
+// Meter counts the bytes and paths of each read.
+class Meter implements IPileStorage {
+  bytes = 0;
+  paths: string[] = [];
+
+  // constructor wraps inner, the store the frame reads.
+  constructor(private inner: FilePileStorage) {}
+
+  // write stores bytes at path.
+  write(path: string, bytes: Uint8Array): Promise<ValStat<void>> {
+    return this.inner.write(path, bytes);
+  }
+
+  // read returns one file and counts it.
+  async read(path: string): Promise<ValStat<Uint8Array>> {
+    this.paths.push(path);
+    const got = await this.inner.read(path);
+    if (got[1] === Status.Success && got[0] !== undefined) {
+      this.bytes += got[0].byteLength;
+    }
+    return got;
+  }
+
+  // readMany returns every path and counts the bytes.
+  async readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
+    for (const path of paths) this.paths.push(path);
+    const got = await this.inner.readMany(paths);
+    for (const row of got) {
+      if (row[1] === Status.Success && row[0] !== undefined) {
+        this.bytes += row[0].byteLength;
+      }
+    }
+    return got;
+  }
+
+  // writeMany stores every file.
+  writeMany(files: readonly PileFile[]): Promise<ValStat<void>> {
+    return this.inner.writeMany(files);
+  }
+}
+
+const dropPy = `
+import os, sys
+root = sys.argv[1]
+def drop(p):
+    fd = os.open(p, os.O_RDONLY)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    os.close(fd)
+if not os.path.exists(root):
+    sys.exit(0)
+if os.path.isfile(root):
+    drop(root)
+else:
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            drop(os.path.join(dirpath, name))
+`;
+
+// dropCache drops the page cache for a file or a directory.
+function dropCache(path: string): void {
+  const out = new Deno.Command("python3", {
+    args: ["-c", dropPy, path],
+  }).outputSync();
+  if (!out.success) {
+    throw new Error(new TextDecoder().decode(out.stderr));
+  }
+}
+
+// at returns a sorted sample. A missing rank stops the bench.
+function at(xs: readonly number[], i: number): number {
+  const v = xs[i];
+  if (v === undefined) throw new Error("rank");
+  return v;
+}
+
+// report prints nearest-rank percentiles. An even count averages the median.
+function report(label: string, rows: Sample[]): void {
+  const ms = rows.map((row) => row.ms).sort((a, b) => a - b);
+  const head = rows.map((row) => row.head).sort((a, b) => a - b);
+  const n = ms.length;
+  const mid = n % 2 === 1
+    ? at(ms, (n - 1) / 2)
+    : (at(ms, n / 2 - 1) + at(ms, n / 2)) / 2;
+  const mean = ms.reduce((a, b) => a + b, 0) / n;
+  const p = (q: number) => at(ms, Math.max(1, Math.ceil(q * n)) - 1);
+  const headMid = n % 2 === 1
+    ? at(head, (n - 1) / 2)
+    : (at(head, n / 2 - 1) + at(head, n / 2)) / 2;
+  console.log(
+    `${label} n=${n} ms median ${mid.toFixed(3)} mean ${mean.toFixed(3)} ` +
+      `min ${at(ms, 0).toFixed(3)} p25 ${p(0.25).toFixed(3)} ` +
+      `p75 ${p(0.75).toFixed(3)} max ${at(ms, n - 1).toFixed(3)} ` +
+      `head ${headMid.toFixed(3)}`,
+  );
+}
+
+// buildPile writes the 1mm fixture, including the tombstone at index 2.
+async function buildPile(): Promise<void> {
+  const opened = take(await openFilePile(pileDir), "open");
+  const db = new PileDB();
+  let parent: EntityID | undefined;
+  let tomb: EntityID | undefined;
+  for (let base = 0; base < listN; base += 8192) {
+    const ops = [];
+    const end = Math.min(listN, base + 8192);
+    for (let i = base; i < end; i++) {
+      const eid = eidAt(1_000 + i);
+      if (i === 0) parent = eid;
+      if (i === tombAt) tomb = eid;
+      ops.push({
+        eid,
+        off: i,
+        ctr: 1,
+        type: i % taskStep === 0 ? "task" : "note",
+        body,
+        ...(i % hotStep === 0 ? { tags: ["hot"] } : {}),
+        ...(i % 32 === 1 && parent !== undefined ? { pid: parent } : {}),
+      });
+    }
+    const listed = await db.apply(ops);
+    if (listed.stats.some((s) => s !== Status.Success)) throw new Error("list");
+  }
+  if (parent === undefined || tomb === undefined) throw new Error("seed");
+  const killed = await db.apply([{ eid: tomb, off: listN, ctr: 2 }]);
+  if (killed.stats[0] !== Status.Success) throw new Error("tomb");
+  const saved = await db.saveDirty(opened);
+  if (saved[1] !== Status.Success) throw new Error("save");
+}
+
+// openSql creates the ent tables. page_size is set before the first table.
+function openSql(path: string): DatabaseSync {
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA page_size=4096");
+  db.exec("PRAGMA journal_mode=WAL");
+  db.exec("PRAGMA synchronous=FULL");
+  db.exec(`
+    CREATE TABLE ents (
+      eid BLOB PRIMARY KEY,
+      typ TEXT,
+      pid BLOB,
+      tags TEXT,
+      bod BLOB,
+      crd INTEGER,
+      upd INTEGER NOT NULL,
+      ctr INTEGER NOT NULL
+    );
+    CREATE TABLE ent_tags (
+      tag TEXT NOT NULL,
+      upd INTEGER NOT NULL,
+      eid BLOB NOT NULL
+    );
+  `);
+  return db;
+}
+
+// buildSql writes the same fixture and indexes the two frame queries.
+function buildSql(): void {
+  const db = openSql(sqlPath);
+  const ins = db.prepare(
+    `INSERT INTO ents (eid, typ, pid, tags, bod, crd, upd, ctr)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const tagIns = db.prepare(
+    "INSERT INTO ent_tags (tag, upd, eid) VALUES (?, ?, ?)",
+  );
+  let parent: EntityID | undefined;
+  let tomb: EntityID | undefined;
+  db.exec("BEGIN");
+  for (let i = 0; i < listN; i++) {
+    const eid = eidAt(1_000 + i);
+    if (i === 0) parent = eid;
+    if (i === tombAt) tomb = eid;
+    const hot = i % hotStep === 0;
+    const pid = i % 32 === 1 && parent !== undefined ? parent : null;
+    ins.run(
+      eid,
+      i % taskStep === 0 ? "task" : "note",
+      pid,
+      hot ? '["hot"]' : null,
+      body,
+      createdMs,
+      createdMs + i,
+      1,
+    );
+    if (hot) tagIns.run("hot", createdMs + i, eid);
+  }
+  if (parent === undefined || tomb === undefined) throw new Error("seed");
+  db.prepare(
+    `UPDATE ents
+     SET typ = NULL, pid = NULL, tags = NULL, bod = NULL, crd = NULL,
+         upd = ?, ctr = ?
+     WHERE eid = ?`,
+  ).run(createdMs + listN, 2, tomb);
+  db.exec("COMMIT");
+  db.exec("CREATE INDEX ents_typ_upd ON ents(typ, upd)");
+  db.exec("CREATE INDEX ent_tags_tag_upd ON ent_tags(tag, upd, eid)");
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  db.close();
+}
+
+// dictOf decodes one string dict.
+function dictOf(bytes: Uint8Array): StrDict {
+  const [dict, st] = new Decoder(bytes).readStruct(strDictCodec);
+  if (st !== Status.Success || dict === undefined) throw new Error("dict");
+  return dict;
+}
+
+// loadHeads reads the column file, both dicts, the block map, and the order.
+async function loadHeads(store: Meter): Promise<Heads> {
+  const typPath = take(strdictPath("typ"), "typ");
+  const tagPath = take(strdictPath("tag"), "tag");
+  const tagCnt = take(tagCountPath("tags"), "tags.cnt");
+  const got = await store.readMany([
+    "crds.cnt",
+    "upds.cnt",
+    "pids.cnt",
+    "typs.cnt",
+    "ctrs.cnt",
+    tagCnt,
+    typPath,
+    tagPath,
+    "blockmap-bodies.map",
+    "eidorder.ord",
+  ]);
+  const specs = [
+    {
+      name: "crds",
+      width: clkBytes,
+      blank: unsetClk,
+      count: slot(got, 0, "crds"),
+    },
+    {
+      name: "upds",
+      width: clkBytes,
+      blank: unsetClk,
+      count: slot(got, 1, "upds"),
+    },
+    { name: "pids", width: 4, blank: noneIdx, count: slot(got, 2, "pids") },
+    { name: "typs", width: 4, blank: noneIdx, count: slot(got, 3, "typs") },
+    { name: "ctrs", width: 4, blank: 0, count: slot(got, 4, "ctrs") },
+  ];
+  const cols = take(await loadCols(store, specs), "cols");
+  const crds = cols[0];
+  const upds = cols[1];
+  const pids = cols[2];
+  const typs = cols[3];
+  const ctrs = cols[4];
+  if (
+    crds === undefined || upds === undefined || pids === undefined ||
+    typs === undefined || ctrs === undefined
+  ) throw new Error("cols");
+  const [map, mst] = BlockMap.open(slot(got, 8, "map"));
+  if (mst !== Status.Success || map === undefined) throw new Error("map");
+  return {
+    crds,
+    upds,
+    pids,
+    typs,
+    ctrs,
+    typDict: dictOf(slot(got, 6, "typ")),
+    tagDict: dictOf(slot(got, 7, "tag")),
+    map,
+    order: slot(got, 9, "order"),
+    tagCnt: slot(got, 5, "tags"),
+    num: typs.num,
+  };
+}
+
+// topType keeps the newest ents whose type is task.
+function topType(heads: Heads): Rank[] {
+  const tidx = heads.typDict.idx("task");
+  if (tidx === undefined) throw new Error("task");
+  const key = new Uint8Array(4);
+  putU32(key, 0, tidx);
+  const typW = words4(heads.typs.bytes(), heads.typs.num);
+  const updW = words4(heads.upds.bytes(), heads.upds.num * 2);
+  if (typW === undefined || updW === undefined) throw new Error("align");
+  const needle = word4(key);
+  const best = new Best(frameN);
+  const n = heads.typs.num;
+  for (let i = 0; i < n; i++) {
+    if (typW[i] !== needle) continue;
+    const lo = updW[i * 2];
+    const hi = updW[i * 2 + 1];
+    if (lo === undefined || hi === undefined) throw new Error("upd");
+    best.add(i, hi * 4294967296 + lo);
+  }
+  const ranks = best.list();
+  if (ranks.length !== frameN) throw new Error("top");
+  return ranks;
+}
+
+// topTag keeps the newest live ents that carry hot.
+function topTag(heads: Heads, tags: TagMap): Rank[] {
+  const code = heads.tagDict.idx("hot");
+  if (code === undefined) throw new Error("hot");
+  const ents = tags.getEnts(code);
+  if (ents === undefined) throw new Error("hot");
+  const best = new Best(frameN);
+  for (const i of ents) {
+    const typ = heads.typs.numAt(i);
+    if (typ === undefined || typ === noneIdx) continue;
+    const ms = heads.upds.getNum(i);
+    if (ms === undefined || ms === unsetClk) throw new Error("upd");
+    best.add(i, ms);
+  }
+  const ranks = best.list();
+  if (ranks.length !== frameN) throw new Error("top");
+  return ranks;
+}
+
+// openEidChunk reads one eid file into entry lengths and packed bytes.
+function openEidChunk(bytes: Uint8Array): { lens: number[]; raw: Uint8Array } {
+  const dec = new Decoder(bytes);
+  const [count, cs] = dec.readVarInt(varU32MaxBytes);
+  if (cs !== Status.Success || count === undefined || count < 1) {
+    throw new Error("eid");
+  }
+  const lens: number[] = [];
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    const [n, st] = dec.readVarInt(varU32MaxBytes);
+    if (st !== Status.Success || n === undefined || n < 0) {
+      throw new Error("eid");
+    }
+    lens.push(n);
+    sum += n;
+  }
+  const [raw, rst] = dec.readBytes(sum, { zeroCopy: true });
+  if (rst !== Status.Success || raw === undefined || !dec.done()) {
+    throw new Error("eid");
+  }
+  return { lens, raw };
+}
+
+// eidCuts maps each eid chunk to its first ent index. len is one eid's width.
+function eidCuts(order: Uint8Array, len: number): Uint32Array {
+  const num = readU32(order, 0);
+  const count = readU32(order, 4);
+  const cuts = new Uint32Array(count + 1);
+  let at = 0;
+  for (let i = 0; i < count; i++) {
+    cuts[i] = at;
+    const sz = readU32(order, 8 + i * 4);
+    if (len < 1 || sz % len !== 0) throw new Error("eid width");
+    at += sz / len;
+  }
+  cuts[count] = at;
+  if (at !== num) throw new Error("eid num");
+  return cuts;
+}
+
+// chunkAt returns the eid chunk that holds idx.
+function chunkAt(cuts: Uint32Array, idx: number): number {
+  let lo = 0;
+  let hi = cuts.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    const at = cuts[mid] ?? 0;
+    if (at > idx) hi = mid - 1;
+    else lo = mid;
+  }
+  return lo;
+}
+
+// eidOf returns the eid at idx inside a chunk.
+function eidOf(chunk: EidChunk, idx: number): EntityID {
+  const local = idx - chunk.base;
+  let off = 0;
+  for (let i = 0; i < local; i++) off += chunk.lens[i] ?? 0;
+  const n = chunk.lens[local];
+  if (n === undefined) throw new Error("eid");
+  return brandEid(chunk.raw.subarray(off, off + n));
+}
+
+// brandEid rebuilds packed eid bytes as an EntityID.
+function brandEid(raw: Uint8Array): EntityID {
+  const dec = new Decoder(raw);
+  const [obj, st] = dec.readStruct(eidCodec);
+  if (st !== Status.Success || obj === undefined || !dec.done()) {
+    throw new Error("eid");
+  }
+  return take(makeEID(obj), "eid");
+}
+
+// codesAt returns ent i's tag codes in a chunk of n ents.
+function codesAt(file: Uint8Array, n: number, i: number): number[] {
+  const width = tagIdxBytes;
+  const count = readWidth(file, i * width, width);
+  if (count === 0) return [];
+  let skip = 0;
+  for (let e = 0; e < i; e++) skip += readWidth(file, e * width, width);
+  const lenAt = readVarU32(file, n * width);
+  if (lenAt < 0) throw new Error("tag");
+  const len = uvar[0] ?? 0;
+  const raw = file.subarray(lenAt, lenAt + len);
+  let q = 0;
+  for (let s = 0; s < skip; s++) {
+    q = readVarU32(raw, q);
+    if (q < 0) throw new Error("tag");
+  }
+  const out: number[] = [];
+  for (let c = 0; c < count; c++) {
+    q = readVarU32(raw, q);
+    if (q < 0) throw new Error("tag");
+    out.push(uvar[0] ?? 0);
+  }
+  return out;
+}
+
+// namesOf resolves tag codes. No codes means the ent has no tags.
+function namesOf(dict: StrDict, codes: number[]): string[] | undefined {
+  if (codes.length === 0) return undefined;
+  const names: string[] = [];
+  for (const code of codes) {
+    const name = dict.get(code);
+    if (name === undefined) throw new Error("tag");
+    names.push(name);
+  }
+  return names;
+}
+
+// materialize reads bodies, eids, and tags for ranks and returns those ents.
+async function materialize(
+  store: Meter,
+  heads: Heads,
+  ranks: Rank[],
+  tags: TagMap | undefined,
+): Promise<Ent[]> {
+  const count = readU32(heads.order, 4);
+  const tailI = count - 1;
+  const paths: string[] = [take(eidChunkPath(tailI), "eid")];
+  const blockIds: number[] = [];
+  for (const rank of ranks) {
+    const coords = heads.map.get(rank.idx);
+    if (coords === undefined) throw new Error("block");
+    if (!blockIds.includes(coords[0])) blockIds.push(coords[0]);
+  }
+  for (const id of blockIds) paths.push(take(blockFilePath(id), "block"));
+  const per = tagChunkSlots();
+  const tagIds: number[] = [];
+  if (tags === undefined) {
+    for (const rank of ranks) {
+      const id = Math.floor(rank.idx / per);
+      if (!tagIds.includes(id)) tagIds.push(id);
+    }
+    for (const id of tagIds) paths.push(take(tagChunkPath("tags", id), "tag"));
+  }
+  const got = await store.readMany(paths);
+  const tail = openEidChunk(slot(got, 0, "eid"));
+  const width = tail.lens[0];
+  if (width === undefined) throw new Error("eid");
+  for (const n of tail.lens) if (n !== width) throw new Error("eid width");
+  const cuts = eidCuts(heads.order, width);
+  const chunks = new Map<number, EidChunk>();
+  const base = cuts[tailI];
+  if (base === undefined) throw new Error("cut");
+  chunks.set(tailI, { base, lens: tail.lens, raw: tail.raw });
+
+  // A parent eid can sit in an earlier chunk than the frame.
+  const moreI: number[] = [];
+  for (const rank of ranks) {
+    const c = chunkAt(cuts, rank.idx);
+    if (!chunks.has(c) && !moreI.includes(c)) moreI.push(c);
+    const pidx = heads.pids.numAt(rank.idx);
+    if (pidx === undefined) throw new Error("pid");
+    if (pidx === noneIdx) continue;
+    const pc = chunkAt(cuts, pidx);
+    if (!chunks.has(pc) && !moreI.includes(pc)) moreI.push(pc);
+  }
+  if (moreI.length > 0) {
+    const morePaths: string[] = [];
+    for (const id of moreI) morePaths.push(take(eidChunkPath(id), "eid"));
+    const extra = await store.readMany(morePaths);
+    for (let i = 0; i < moreI.length; i++) {
+      const id = moreI[i];
+      if (id === undefined) throw new Error("eid");
+      const opened = openEidChunk(slot(extra, i, "eid"));
+      const at = cuts[id];
+      if (at === undefined) throw new Error("cut");
+      chunks.set(id, { base: at, lens: opened.lens, raw: opened.raw });
+    }
+  }
+
+  // Decode the body blocks from the same read as the tail eid chunk.
+  const blocks = new Map<number, Block>();
+  for (let i = 0; i < blockIds.length; i++) {
+    const id = blockIds[i];
+    if (id === undefined) throw new Error("block");
+    const [block, bst] = new Decoder(slot(got, 1 + i, "block")).readStruct(
+      blockCodec,
+    );
+    if (bst !== Status.Success || block === undefined) throw new Error("block");
+    blocks.set(id, block);
+  }
+  const tagFiles = new Map<number, Uint8Array>();
+  if (tags === undefined) {
+    const at = 1 + blockIds.length;
+    for (let i = 0; i < tagIds.length; i++) {
+      const id = tagIds[i];
+      if (id === undefined) throw new Error("tag");
+      tagFiles.set(id, slot(got, at + i, "tag"));
+    }
+  }
+
+  // Build each ent from its eid, head, tags, and body.
+  const tagChunks = heads.num === 0 ? 0 : Math.floor((heads.num - 1) / per) + 1;
+  const out: Ent[] = [];
+  for (const rank of ranks) {
+    const coords = heads.map.get(rank.idx);
+    if (coords === undefined) throw new Error("block");
+    const [blockIdx, entry] = coords;
+    const block = blocks.get(blockIdx);
+    if (block === undefined) throw new Error("block");
+    const stored = block.get(entry);
+    if (stored === undefined) throw new Error("body");
+    const chunk = chunks.get(chunkAt(cuts, rank.idx));
+    if (chunk === undefined) throw new Error("eid");
+    const typIdx = heads.typs.numAt(rank.idx);
+    const type = typIdx === undefined ? undefined : heads.typDict.get(typIdx);
+    const crd = heads.crds.getNum(rank.idx);
+    const ctr = heads.ctrs.numAt(rank.idx);
+    if (type === undefined || crd === undefined || ctr === undefined) {
+      throw new Error("head");
+    }
+    const pidx = heads.pids.numAt(rank.idx);
+    if (pidx === undefined) throw new Error("pid");
+    let pid: EntityID | undefined;
+    if (pidx !== noneIdx) {
+      const parent = chunks.get(chunkAt(cuts, pidx));
+      if (parent === undefined) throw new Error("pid");
+      pid = eidOf(parent, pidx);
+    }
+    let tagNames: string[] | undefined;
+    if (tags !== undefined) {
+      tagNames = namesOf(heads.tagDict, tags.getTags(rank.idx) ?? []);
+    } else {
+      const id = Math.floor(rank.idx / per);
+      const file = tagFiles.get(id);
+      if (file === undefined) throw new Error("tag");
+      const n = id + 1 === tagChunks ? heads.num - id * per : per;
+      const local = rank.idx - id * per;
+      tagNames = namesOf(heads.tagDict, codesAt(file, n, local));
+    }
+    const ent: Ent = {
+      eid: eidOf(chunk, rank.idx),
+      type,
+      createdAt: new Date(crd),
+      updatedAt: new Date(rank.ms),
+      ctr,
+      body: stored,
+    };
+    if (pid !== undefined) ent.pid = pid;
+    if (tagNames !== undefined) ent.tags = tagNames;
+    out.push(ent);
+  }
+  return out;
+}
+
+// pileType reads the 50 newest tasks and the blocks that hold them.
+async function pileType(store: Meter): Promise<Frame> {
+  const t0 = performance.now();
+  const heads = await loadHeads(store);
+  const ranks = topType(heads);
+  const head = performance.now() - t0;
+  const ents = await materialize(store, heads, ranks, undefined);
+  return { ents, head, ms: performance.now() - t0 };
+}
+
+// pileTag reads the 50 newest hot ents and the blocks that hold them.
+async function pileTag(store: Meter): Promise<Frame> {
+  const t0 = performance.now();
+  const heads = await loadHeads(store);
+  const tags = take(await loadTags(store, "tags", heads.tagCnt), "tags");
+  const ranks = topTag(heads, tags);
+  const head = performance.now() - t0;
+  const ents = await materialize(store, heads, ranks, tags);
+  return { ents, head, ms: performance.now() - t0 };
+}
+
+type Cell = string | number | bigint | Uint8Array | null;
+type Row = Record<string, Cell>;
+
+const typeSql = "SELECT eid, typ, pid, tags, bod, crd, upd, ctr " +
+  `FROM ents WHERE typ = ? ORDER BY upd DESC LIMIT ${frameN}`;
+const tagSql = "SELECT e.eid, e.typ, e.pid, e.tags, e.bod, e.crd, " +
+  "e.upd, e.ctr FROM ent_tags t JOIN ents e ON e.eid = t.eid " +
+  `WHERE t.tag = ? ORDER BY t.upd DESC LIMIT ${frameN}`;
+
+// numOf reads a SQLite number. A bigint is converted when it is a safe time.
+function numOf(v: Cell): number {
+  if (typeof v === "number") return v;
+  if (typeof v === "bigint") return Number(v);
+  throw new Error("num");
+}
+
+// readTags parses a JSON tag list.
+function readTags(raw: string): string[] {
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("tags");
+  const tags: string[] = [];
+  for (const t of parsed) {
+    if (typeof t !== "string") throw new Error("tag");
+    tags.push(t);
+  }
+  return tags;
+}
+
+// readEnt builds one live ent from a list row.
+function readEnt(item: Row): Ent {
+  const eid = item.eid;
+  const type = item.typ;
+  const pidRaw = item.pid;
+  const tagsRaw = item.tags;
+  const bod = item.bod;
+  const crd = item.crd;
+  const upd = item.upd;
+  const ctr = item.ctr;
+  if (!(eid instanceof Uint8Array) || typeof type !== "string") {
+    throw new Error("row");
+  }
+  if (!(bod instanceof Uint8Array)) throw new Error("body");
+  const ent: Ent = {
+    eid: brandEid(eid),
+    type,
+    createdAt: new Date(numOf(crd ?? null)),
+    updatedAt: new Date(numOf(upd ?? null)),
+    ctr: numOf(ctr ?? null),
+    body: bod,
+  };
+  if (pidRaw instanceof Uint8Array) ent.pid = brandEid(pidRaw);
+  else if (pidRaw !== null && pidRaw !== undefined) throw new Error("pid");
+  if (typeof tagsRaw === "string") ent.tags = readTags(tagsRaw);
+  else if (tagsRaw !== null && tagsRaw !== undefined) throw new Error("tags");
+  return ent;
+}
+
+// sqlFrame reads one prepared query as live ents.
+function sqlFrame(stmt: StatementSync, arg: string): Ent[] {
+  const out: Ent[] = [];
+  for (const item of stmt.iterate(arg)) out.push(readEnt(item));
+  return out;
+}
+
+// planOf returns the query plan's detail lines.
+function planOf(db: DatabaseSync, sql: string): string {
+  const lines: string[] = [];
+  for (const item of db.prepare(`EXPLAIN QUERY PLAN ${sql}`).iterate()) {
+    const detail = item.detail;
+    if (typeof detail !== "string") throw new Error("plan");
+    lines.push(detail);
+  }
+  return lines.join("; ");
+}
+
+// openRead opens the built database for a frame.
+function openRead(): DatabaseSync {
+  return new DatabaseSync(sqlPath, { readOnly: true });
+}
+
+// check checks that ents are the expected indexes, in newest-first order.
+function check(ents: Ent[], idxs: number[], kind: "task" | "hot"): void {
+  if (ents.length !== idxs.length) throw new Error("n");
+  for (let i = 0; i < ents.length; i++) {
+    const ent = ents[i];
+    const idx = idxs[i];
+    if (ent === undefined || idx === undefined) throw new Error("row");
+    if (ent.updatedAt.getTime() !== createdMs + idx) throw new Error("upd");
+    if (ent.createdAt.getTime() !== createdMs) throw new Error("crd");
+    if (ent.body.byteLength !== 64 || ent.body[0] !== 1) {
+      throw new Error("body");
+    }
+    if (ent.ctr !== 1) throw new Error("ctr");
+    if (kind === "task" && ent.type !== "task") throw new Error("type");
+    if (kind === "hot") {
+      if (ent.tags === undefined || ent.tags[0] !== "hot") {
+        throw new Error("tag");
+      }
+    } else if (idx % hotStep === 0) {
+      if (ent.tags === undefined || ent.tags[0] !== "hot") {
+        throw new Error("tag");
+      }
+    } else if (ent.tags !== undefined) throw new Error("tag");
+    if (idx % 32 === 1) {
+      if (ent.pid === undefined || !same(ent.pid, eidAt(1_000))) {
+        throw new Error("pid");
+      }
+    } else if (ent.pid !== undefined) throw new Error("pid");
+  }
+}
+
+// checkEids checks each ent id against the fixture's eid for that index.
+function checkEids(ents: Ent[], idxs: number[]): void {
+  for (let i = 0; i < ents.length; i++) {
+    const ent = ents[i];
+    const idx = idxs[i];
+    if (ent === undefined || idx === undefined) throw new Error("eid");
+    if (!same(ent.eid, eidAt(1_000 + idx))) throw new Error("eid");
+  }
+}
+
+await Deno.remove(root, { recursive: true }).catch(() => undefined);
+console.log("building pile");
+const builtPile = performance.now();
+await buildPile();
+console.log(`pile build ${(performance.now() - builtPile).toFixed(0)} ms`);
+console.log("building sqlite");
+const builtSql = performance.now();
+buildSql();
+console.log(`sqlite build ${(performance.now() - builtSql).toFixed(0)} ms`);
+const colBytes = (await Deno.stat(`${pileDir}/columns`)).size;
+const sqlBytes = (await Deno.stat(sqlPath)).size;
+console.log(`columns ${colBytes} sqlite ${sqlBytes}`);
+
+const meter = new Meter(new FilePileStorage(pileDir));
+let db = openRead();
+let byType = db.prepare(typeSql);
+let byTag = db.prepare(tagSql);
+const typePlan = planOf(db, typeSql);
+const tagPlan = planOf(db, tagSql);
+console.log(`type plan ${typePlan}`);
+console.log(`tag plan ${tagPlan}`);
+if (typePlan.includes("TEMP B-TREE") || !typePlan.includes("ents_typ_upd")) {
+  throw new Error("type plan");
+}
+if (tagPlan.includes("TEMP B-TREE") || !tagPlan.includes("ent_tags_tag_upd")) {
+  throw new Error("tag plan");
+}
+
+const taskIdxs = newest(taskStep);
+const hotIdxs = newest(hotStep);
+const piledTask = await pileType(meter);
+check(piledTask.ents, taskIdxs, "task");
+checkEids(piledTask.ents, taskIdxs);
+const piledHot = await pileTag(meter);
+check(piledHot.ents, hotIdxs, "hot");
+checkEids(piledHot.ents, hotIdxs);
+check(sqlFrame(byType, "task"), taskIdxs, "task");
+checkEids(sqlFrame(byType, "task"), taskIdxs);
+check(sqlFrame(byTag, "hot"), hotIdxs, "hot");
+checkEids(sqlFrame(byTag, "hot"), hotIdxs);
+console.log("checked");
+
+// pileSamples times kind. Cold drops the pile directory's page cache first.
+async function pileSamples(
+  kind: "task" | "hot",
+  cold: boolean,
+): Promise<Sample[]> {
+  const rows: Sample[] = [];
+  const n = cold ? 5 : 10;
+  const idxs = kind === "task" ? taskIdxs : hotIdxs;
+  for (let i = 0; i < n; i++) {
+    if (cold) dropCache(pileDir);
+    meter.bytes = 0;
+    meter.paths = [];
+    const frame = kind === "task"
+      ? await pileType(meter)
+      : await pileTag(meter);
+    check(frame.ents, idxs, kind);
+    rows.push({
+      ms: frame.ms,
+      head: frame.head,
+      bytes: meter.bytes,
+      files: meter.paths.length,
+    });
+  }
+  return rows;
+}
+
+// sqlSamples times kind. Cold reopens the database after dropping its cache.
+function sqlSamples(kind: "task" | "hot", cold: boolean): Sample[] {
+  const rows: Sample[] = [];
+  const n = cold ? 5 : 10;
+  const idxs = kind === "task" ? taskIdxs : hotIdxs;
+  for (let i = 0; i < n; i++) {
+    if (cold) {
+      db.close();
+      dropCache(sqlPath);
+      dropCache(`${sqlPath}-wal`);
+      dropCache(`${sqlPath}-shm`);
+      db = openRead();
+      byType = db.prepare(typeSql);
+      byTag = db.prepare(tagSql);
+    }
+    const t0 = performance.now();
+    const ents = kind === "task"
+      ? sqlFrame(byType, "task")
+      : sqlFrame(byTag, "hot");
+    const ms = performance.now() - t0;
+    check(ents, idxs, kind);
+    rows.push({ ms, head: ms, bytes: 0, files: 0 });
+  }
+  return rows;
+}
+
+console.log(
+  "TTFUI: 50 newest live ents, each with eid, type, pid, tags, " +
+    "times, counter, and body.",
+);
+console.log(
+  "type task is every 5th ent (200000). tag hot is every 16th ent (62500).",
+);
+const pileTaskCold = await pileSamples("task", true);
+const pileTaskWarm = await pileSamples("task", false);
+const pileHotCold = await pileSamples("hot", true);
+const pileHotWarm = await pileSamples("hot", false);
+const sqlTaskCold = sqlSamples("task", true);
+const sqlTaskWarm = sqlSamples("task", false);
+const sqlHotCold = sqlSamples("hot", true);
+const sqlHotWarm = sqlSamples("hot", false);
+report("pile type cold", pileTaskCold);
+report("pile type warm", pileTaskWarm);
+report("sqlite type cold", sqlTaskCold);
+report("sqlite type warm", sqlTaskWarm);
+report("pile tag cold", pileHotCold);
+report("pile tag warm", pileHotWarm);
+report("sqlite tag cold", sqlHotCold);
+report("sqlite tag warm", sqlHotWarm);
+const first = pileTaskCold[0];
+const hotFirst = pileHotCold[0];
+console.log(
+  `pile type bytes ${first?.bytes ?? 0} files ${first?.files ?? 0} ` +
+    `tag bytes ${hotFirst?.bytes ?? 0} files ${hotFirst?.files ?? 0}`,
+);
+db.close();
+await Deno.remove(root, { recursive: true });

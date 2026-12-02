@@ -159,3 +159,10 @@ directory in `shared/blockpile/storage/blkpack.ts`. A path such as
 `tags00000000.tag` names one span. `tags.cnt` stays a count in `columns`. A read
 of most chunks reads the file once. A query reads the spans it names. IndexedDB
 keeps each chunk path as its own row. The name `tags` is reserved.
+
+Commit `f001dc56c3ee3c5d4670f430cfcb804cc9359e49` stores each tag as a
+run-length bitmap and was reverted. A binary search on a tag's run lengths finds
+whether an ent carries it, and `getTags` searches each tag. The map is one file,
+`tags00000000.tag`. On the million-ent fixture that cut the tag frame from about
+52 ms cold and 37 ms warm to about 39 ms and 25 ms. The type frame got slower,
+because naming tags read the whole file.

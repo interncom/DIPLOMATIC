@@ -12,9 +12,8 @@ export const tagIdxBytes = 1;
 // tagMapTagsMaxNum is the most tag codes one ent holds.
 export const tagMapTagsMaxNum = (1 << (8 * tagIdxBytes)) - 1;
 
-// chunkBytes is the pile chunk size.
-// Edit it to resize eid, column, tag, and order-leaf chunks together.
-// Point one name below at another number to try that file alone.
+// chunkBytes is the pile chunk size for eid, tag, and order-leaf files.
+// Edit it to resize those together. Head columns use colChunkBytes.
 export const chunkBytes = 16 * 1024;
 
 // orderLeavesPerFile is how many key-order leaves share one file.
@@ -27,8 +26,8 @@ export const orderLeavesPerFile = Math.max(
 // eidChunkBytes is the packed bytes one eid chunk holds.
 export const eidChunkBytes = chunkBytes;
 
-// colChunkBytes is the packed bytes one column chunk holds.
-export const colChunkBytes = chunkBytes;
+// colChunkBytes is the packed bytes one head column chunk holds.
+export const colChunkBytes = 4 * 1024;
 
 // tagChunkBytes is the count bytes one tag chunk holds.
 // That range's codes follow the counts.

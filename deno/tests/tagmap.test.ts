@@ -1,14 +1,18 @@
-// TagMap stores each ent's tag codes as unsigned varints, and its codec stores a count directory.
+// TagMap stores each tag as run lengths, and its codec stores those runs.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
-import { varU32Bytes, writeVarU32 } from "../../shared/blockpile/bytes.ts";
+import {
+  putU32,
+  varU32Bytes,
+  writeVarU32,
+} from "../../shared/blockpile/bytes.ts";
 import {
   tagMapEntMaxNum,
   tagMapTagsMaxNum,
 } from "../../shared/blockpile/consts.ts";
 import { StrDict } from "../../shared/blockpile/strdict.ts";
-import { tagChunkSlots, TagMap } from "../../shared/blockpile/tagmap.ts";
+import { TagMap } from "../../shared/blockpile/tagmap.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { tagMapCodec } from "../../shared/codecs/tagmap.ts";
 import { Status } from "../../shared/consts.ts";
@@ -35,6 +39,13 @@ function entsOf(map: TagMap, t: number): number[] | undefined {
   const ents = map.getEnts(t);
   if (ents === undefined) return undefined;
   return Array.from(ents);
+}
+
+// u32s writes each number as a little-endian u32.
+function u32s(xs: number[]): Uint8Array {
+  const raw = new Uint8Array(xs.length * 4);
+  for (let i = 0; i < xs.length; i++) putU32(raw, i * 4, xs[i] ?? 0);
+  return raw;
 }
 
 // packCodes writes codes as unsigned varints.
@@ -175,10 +186,16 @@ Deno.test("TagMap setTags extends through a gap that has no tags", () => {
   assertEquals(codesOf(map, 2), [3]);
   assertEquals(entsOf(map, 1), [0]);
   assertEquals(entsOf(map, 3), [2]);
-  assertEquals(map.bytes(), packCodes([1, 3]));
+  const gap = must(TagMap.openBytes(map.bytes()));
+  assertEquals(codesOf(gap, 0), [1]);
+  assertEquals(gap.getTags(1), undefined);
+  assertEquals(codesOf(gap, 2), [3]);
   assertEquals(must(map.setTags(1, [4])), 1);
   assertEquals(codesOf(map, 1), [4]);
-  assertEquals(map.bytes(), packCodes([1, 4, 3]));
+  const mid = must(TagMap.openBytes(map.bytes()));
+  assertEquals(codesOf(mid, 0), [1]);
+  assertEquals(codesOf(mid, 1), [4]);
+  assertEquals(codesOf(mid, 2), [3]);
 
   assertEquals(map.setTags(-1, [1]), [undefined, Status.OutOfBounds]);
   assertEquals(map.setTags(map.maxEnts, [1]), [
@@ -197,11 +214,14 @@ Deno.test("TagMap open decodes varints and indexes a shared tag once per ent", (
   assertEquals(codesOf(map, 0), [5, 7]);
   assertEquals(map.getTags(1), undefined);
   assertEquals(codesOf(map, 2), [5]);
-  assertEquals(codesOf(map, 3), [7, 5]);
+  assertEquals(codesOf(map, 3), [5, 7]);
   assertEquals(entsOf(map, 5), [0, 2, 3]);
   assertEquals(entsOf(map, 7), [0, 3]);
   assertEquals(map.getEnts(1), undefined);
-  assertEquals(map.bytes(), raw);
+  const back = must(TagMap.openBytes(map.bytes()));
+  assertEquals(codesOf(back, 0), [5, 7]);
+  assertEquals(codesOf(back, 3), [5, 7]);
+  assertEquals(entsOf(back, 5), [0, 2, 3]);
 
   // open copies the codes out, so a later write to raw leaves the maps alone.
   raw[0] = 9;
@@ -281,7 +301,10 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
   assertEquals(codesOf(map, 2), [8]);
   assertEquals(map.getEnts(3), undefined);
   assertEquals(entsOf(map, 8), [2]);
-  assertEquals(map.bytes().byteLength, 3);
+  const kept = must(TagMap.openBytes(map.bytes()));
+  assertEquals(codesOf(kept, 0), [5, 6]);
+  assertEquals(kept.getTags(1), undefined);
+  assertEquals(codesOf(kept, 2), [8]);
 
   // A get set taken before setTags keeps the old codes.
   const held = map.getTags(2);
@@ -294,7 +317,7 @@ Deno.test("TagMap setTags copies codes and a later setTags keeps the other ents"
   assertEquals(entsOf(map, 1), [2]);
 });
 
-Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
+Deno.test("tagMapCodec stores one run-length bitmap per tag", () => {
   const map = new TagMap();
   must(map.setTags(0, [1, 2]));
   must(map.setTags(1, []));
@@ -303,18 +326,22 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   const bytes = must(encodeStruct(codec, map));
   assertEquals(
     bytes,
-    new Uint8Array([
-      0x03,
-      0x02,
-      0x00,
-      0x01,
-      0x06,
-      0x01,
-      0x02,
-      0x84,
-      0x86,
-      0x88,
-      0x08,
+    u32s([
+      3,
+      3,
+      1,
+      1,
+      1,
+      1,
+      2,
+      1,
+      1,
+      1,
+      0x01020304,
+      0,
+      2,
+      2,
+      1,
     ]),
   );
 
@@ -327,59 +354,64 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   assertEquals(entsOf(out, 1), [0]);
   assertEquals(entsOf(out, 2), [0]);
   assertEquals(entsOf(out, 0x01020304), [2]);
+  assertEquals(
+    TagMap.openBytes(bytes, tagMapEntMaxNum, tagMapTagsMaxNum, 4)[1],
+    Status.InvalidMessage,
+  );
 
   const empty = must(encodeStruct(codec, new TagMap()));
-  assertEquals(empty, new Uint8Array([0x00, 0x00]));
+  assertEquals(empty, u32s([0, 0]));
   const back = must(new Decoder(empty).readStruct(codec));
   assertEquals(back.num, 0);
   assertEquals(back.getTags(0), undefined);
 
-  // 128 is a two-byte varint. Codes 0 through 127 are one byte each.
+  // Each code is its own bitmap: code, phase, one run, length 1.
   const wide = new TagMap();
   const span = new Array<number>(128);
   for (let i = 0; i < span.length; i++) span[i] = i;
   must(wide.setTags(0, span));
   const packed = must(encodeStruct(codec, wide));
-  assertEquals(
-    packed.subarray(0, 5),
-    new Uint8Array([0x01, 0x80, 0x01, 0x80, 0x01]),
-  );
-  assertEquals(packed.byteLength, 5 + 128);
+  assertEquals(packed.byteLength, 8 + 128 * 16);
   const again = must(new Decoder(packed).readStruct(codec));
   assertEquals(again.count(0), 128);
   assertEquals(entsOf(again, 0), [0]);
   assertEquals(entsOf(again, 127), [0]);
   assertEquals(again.getEnts(128), undefined);
 
-  const [len, lenSt] = new Decoder(new Uint8Array([0x01, 0x01])).readStruct(
-    codec,
-  );
+  const [len, lenSt] = new Decoder(new Uint8Array(7)).readStruct(codec);
   assertEquals(lenSt, Status.InvalidMessage);
   assertEquals(len, undefined);
-  const [cut, cutSt] = new Decoder(new Uint8Array([0x01, 0x01, 0x01]))
-    .readStruct(codec);
-  assertEquals(cutSt, Status.OutOfBounds);
+  const [cut, cutSt] = new Decoder(u32s([1, 1, 1])).readStruct(codec);
+  assertEquals(cutSt, Status.InvalidMessage);
   assertEquals(cut, undefined);
-  const [few, fewSt] = new Decoder(new Uint8Array([0x02, 0x01])).readStruct(
-    codec,
-  );
-  assertEquals(fewSt, Status.InvalidMessage);
-  assertEquals(few, undefined);
-  const [many, manySt] = new Decoder(new Uint8Array([0x03])).readStruct(
+  const extra = new Uint8Array(empty.byteLength + 1);
+  extra.set(empty);
+  const [tail, tailSt] = new Decoder(extra).readStruct(codec);
+  assertEquals(tailSt, Status.ExtraBodyContent);
+  assertEquals(tail, undefined);
+  const [many, manySt] = new Decoder(u32s([3, 0])).readStruct(
     tagMapCodec(2, 4),
   );
   assertEquals(manySt, Status.VarLimitExceeded);
   assertEquals(many, undefined);
-  const [tags, tagsSt] = new Decoder(new Uint8Array([0x01, 0x03])).readStruct(
-    tagMapCodec(4, 2),
-  );
+  const [tags, tagsSt] = new Decoder(u32s([
+    1,
+    3,
+    1,
+    1,
+    1,
+    1,
+    2,
+    1,
+    1,
+    1,
+    3,
+    1,
+    1,
+    1,
+  ])).readStruct(tagMapCodec(4, 2));
   assertEquals(tagsSt, Status.VarLimitExceeded);
   assertEquals(tags, undefined);
-  const [big, bigSt] = new Decoder(new Uint8Array([0x00, 0x06])).readStruct(
-    tagMapCodec(1, 1),
-  );
-  assertEquals(bigSt, Status.VarLimitExceeded);
-  assertEquals(big, undefined);
 
   const grown = new TagMap(4, 4);
   must(grown.setTags(0, [1, 2, 3]));
@@ -391,49 +423,44 @@ Deno.test("tagMapCodec is a count directory then each ent's varints", () => {
   assertEquals(ents, undefined);
 });
 
-Deno.test("TagMap chunks ents and skips an unchanged setTags", () => {
-  const per = tagChunkSlots();
+Deno.test("TagMap writes one bitmap and skips an unchanged setTags", () => {
   const map = new TagMap();
   assertEquals(map.chunkCount, 0);
   assertEquals(map.takeDirty(), []);
-  assertEquals(must(map.setTags(per, [2])), per);
-  assertEquals(map.num, per + 1);
-  assertEquals(map.chunkCount, 2);
+  assertEquals(must(map.setTags(2, [2])), 2);
+  assertEquals(map.num, 3);
+  assertEquals(map.chunkCount, 1);
   assertEquals(map.chunkOf(0), 0);
-  assertEquals(map.chunkOf(per - 1), 0);
-  assertEquals(map.chunkOf(per), 1);
-  assertEquals(map.chunkOf(per + 1), undefined);
-  assertEquals(map.takeDirty(), [0, 1]);
+  assertEquals(map.chunkOf(2), 0);
+  assertEquals(map.chunkOf(3), undefined);
+  assertEquals(map.takeDirty(), [0]);
   assertEquals(map.takeDirty(), []);
 
-  // The same codes stay in place and leave the chunk clean.
+  // The same codes stay in place and leave the file clean.
   assertEquals(must(map.setTags(0, [1])), 0);
   assertEquals(map.takeDirty(), [0]);
-  assertEquals(must(map.setTags(per, [1, 2])), per);
-  assertEquals(entsOf(map, 1), [0, per]);
-  assertEquals(map.takeDirty(), [1]);
-  assertEquals(must(map.setTags(0, [1])), 0);
-  assertEquals(entsOf(map, 1), [0, per]);
+  assertEquals(must(map.setTags(2, [1, 2])), 2);
+  assertEquals(entsOf(map, 1), [0, 2]);
+  assertEquals(map.takeDirty(), [0]);
+  assertEquals(must(map.setTags(2, [2, 1])), 2);
+  assertEquals(entsOf(map, 1), [0, 2]);
   assertEquals(map.takeDirty(), []);
 
-  const head = must(map.writeChunk(0));
-  assertEquals(head.byteLength, per + 2);
-  assertEquals(head[0], 1);
-  assertEquals(head[per], 1);
-  assertEquals(head[per + 1], 1);
-  assertEquals(must(map.writeChunk(1)), new Uint8Array([2, 2, 1, 2]));
-  assertEquals(map.writeChunk(2), [undefined, Status.InvalidParam]);
+  const file = must(map.writeChunk(0));
+  const back = must(TagMap.openBytes(file));
+  assertEquals(codesOf(back, 0), [1]);
+  assertEquals(back.getTags(1), undefined);
+  assertEquals(codesOf(back, 2), [1, 2]);
+  assertEquals(map.writeChunk(1), [undefined, Status.InvalidParam]);
   assertEquals(map.writeChunk(-1), [undefined, Status.InvalidParam]);
 
-  // A chunk that already ends at num is left clean when the map grows past it.
+  // Growing the map dirties the one file.
   const exact = new TagMap();
-  assertEquals(must(exact.setTags(per - 1, [])), per - 1);
+  assertEquals(must(exact.setTags(1, [])), 1);
   assertEquals(exact.chunkCount, 1);
   assertEquals(exact.takeDirty(), [0]);
-  const zero = must(exact.writeChunk(0));
-  assertEquals(zero.byteLength, per + 1);
-  assertEquals(zero[per], 0);
-  assertEquals(must(exact.setTags(per, [2])), per);
-  assertEquals(exact.takeDirty(), [1]);
-  assertEquals(must(exact.writeChunk(1)), new Uint8Array([1, 1, 2]));
+  assertEquals(must(exact.writeChunk(0)).byteLength, 8);
+  assertEquals(must(exact.setTags(2, [2])), 2);
+  assertEquals(exact.takeDirty(), [0]);
+  assertEquals(exact.writeChunk(1), [undefined, Status.InvalidParam]);
 });

@@ -12,24 +12,24 @@ blank.
 
 ## Memory
 
-| Piece                | Holds                                                               |
-| -------------------- | ------------------------------------------------------------------- |
-| `crds`               | Created time, milliseconds, width 8. Blank is `unsetClk` (`2**53`). |
-| `upds`               | Updated time, milliseconds, width 8. Blank is `unsetClk`.           |
-| `pids`               | Parent eid index, width 4. Blank is `noneIdx` (`0xffffffff`).       |
-| `typs`               | Type index in `typDict`, width 4. Blank is `noneIdx`.               |
-| `ctrs`               | Message counter, width 4. Blank is `0`.                             |
-| `eids`               | Eid bytes, in index order, plus the key order of those bytes.       |
-| `typDict`, `tagDict` | Type and tag strings. A column slot is an index into the dict.      |
-| `tags`               | Tag codes per ent. A code is an index in `tagDict`.                 |
-| `blocks`             | Body bytes. A block takes entries until it reaches 16 KiB.          |
-| `blockMap`           | Eid index to `[block, entry]`. A missing body is `noneIdx`.         |
+| Piece                | Holds                                                                |
+| -------------------- | -------------------------------------------------------------------- |
+| `crds`               | Created time, milliseconds, width 8. Blank is `unsetClk` (`2**53`).  |
+| `upds`               | Updated time, milliseconds, width 8. Blank is `unsetClk`.            |
+| `pids`               | Parent eid index, width 4. Blank is `noneIdx` (`0xffffffff`).        |
+| `typs`               | Type index in `typDict`, width 4. Blank is `noneIdx`.                |
+| `ctrs`               | Message counter, width 4. Blank is `0`.                              |
+| `eids`               | Eid bytes, in index order, plus the key order of those bytes.        |
+| `typDict`, `tagDict` | Type and tag strings. A column slot is an index into the dict.       |
+| `tags`               | One run-length bitmap per tag code. A code is an index in `tagDict`. |
+| `blocks`             | Body bytes. A block takes entries until it reaches 16 KiB.           |
+| `blockMap`           | Eid index to `[block, entry]`. A missing body is `noneIdx`.          |
 
 Head columns are fixed-width little-endian slots. One head chunk holds
 `colChunkBytes` (4 KiB), or one slot when the width is larger. At 4 KiB a
 width-8 column holds 512 slots per page and a width-4 column holds 1,024. The
-last page is short when the slot count does not fill it. Eid chunks, tag chunks,
-and order-leaf groups use `chunkBytes` (16 KiB).
+last page is short when the slot count does not fill it. Eid chunks and
+order-leaf groups use `chunkBytes` (16 KiB). The tag bitmap is one file.
 
 ## Files
 
@@ -47,7 +47,7 @@ syncs the directory when it creates a file.
 | `eids00000000.eid`                   | One eid chunk.                                                                                       |
 | `eidorder.ord`                       | The eid order file, a span in `columns`. Chunk lengths and leaf ids. IndexedDB keeps its own record. |
 | `leaf00000000.ord`                   | One group of key-order leaves.                                                                       |
-| `tags00000000.tag`                   | One tag chunk, a span in `tags`. IndexedDB keeps its own record.                                     |
+| `tags00000000.tag`                   | The tag bitmap, a span in `tags`. IndexedDB keeps its own record.                                    |
 | `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                                         |
 | `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                                      |
 | `block00000000.blk`                  | One body block, a span in `blocks`. IndexedDB keeps its own record.                                  |
@@ -154,8 +154,9 @@ path as its own row.
 
 ## Tag file
 
-`FilePileStorage` keeps every tag chunk in `tags`. The layout is the block
-directory in `shared/blockpile/storage/blkpack.ts`. A path such as
-`tags00000000.tag` names one span. `tags.cnt` stays a count in `columns`. A read
-of most chunks reads the file once. A query reads the spans it names. IndexedDB
-keeps each chunk path as its own row. The name `tags` is reserved.
+`FilePileStorage` keeps the tag bitmap in `tags`. The layout is the block
+directory in `shared/blockpile/storage/blkpack.ts`. `tags00000000.tag` names
+that span. The bytes are the ent count, then one run-length bitmap per tag code.
+A binary search on a tag's run lengths finds whether an ent carries it.
+`tags.cnt` stays a count in `columns`. IndexedDB keeps the chunk path as its own
+row. The name `tags` is reserved.

@@ -1,5 +1,6 @@
 // One file holds every column page. The page index sits at the end.
 //
+// A filesystem store uses this file. IndexedDB keeps one row per path.
 // The file is the payload, then the index, then a 12-byte trailer. The
 // trailer is a u32 index length, the save counter gen, and the magic
 // colPackMagic ("cols"). The index length does not include the trailer.

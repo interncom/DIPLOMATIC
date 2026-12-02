@@ -1,4 +1,7 @@
 // IndexedDB files for a pile, one record per path.
+//
+// A body block stays its own row. Packing paths into one file is for a
+// filesystem store.
 
 import { Status } from "../../consts.ts";
 import { err, ok, type StatusNOK, ValStat } from "../../valstat.ts";

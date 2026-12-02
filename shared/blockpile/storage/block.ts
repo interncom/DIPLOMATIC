@@ -1,4 +1,4 @@
-// Block files for a pile, one file per body block.
+// Block paths for a pile. One path names one body block.
 
 import { Decoder, encodeStruct, ICodecStruct } from "../../codec.ts";
 import { blockCodec as bodyCodec } from "../../codecs/block.ts";
@@ -82,7 +82,7 @@ export function blockFilePath(i: number): ValStat<string> {
 }
 
 // blockIndex reads a block filename's index, or undefined if it does not match.
-function blockIndex(path: string): number | undefined {
+export function blockIndex(path: string): number | undefined {
   const head = "block";
   const tail = ".blk";
   if (!path.startsWith(head) || !path.endsWith(tail)) return undefined;

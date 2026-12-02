@@ -33,11 +33,12 @@ and order-leaf groups use `chunkBytes` (16 KiB).
 
 ## Files
 
-`IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers still
-name each chunk as its own path. IndexedDB stores one record per path. The
-filesystem store stores one file per path, except the head-column pages, the
-slot counts, the block map, the eid order file, and the save counter, which
-share the file `columns`. A save syncs the directory when it creates a file.
+`IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers name
+each chunk as its own path. IndexedDB stores one row per path, including one row
+per body block. Packing those paths into one file is a filesystem-store
+optimization: head pages, slot counts, the block map, the eid order, and `gen`
+share `columns`, and body blocks share `blocks`. A save syncs the directory when
+it creates a file.
 
 | Path                                 | Bytes                                                                                                |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
@@ -49,7 +50,7 @@ share the file `columns`. A save syncs the directory when it creates a file.
 | `tags00000000.tag`                   | One tag chunk.                                                                                       |
 | `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                                         |
 | `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                                      |
-| `block00000000.blk`                  | One body block.                                                                                      |
+| `block00000000.blk`                  | One body block, a span in `blocks`. IndexedDB keeps its own record.                                  |
 | `blockmap-bodies.map`                | The block map, a span in `columns`. One count per body block. IndexedDB keeps its own record.        |
 | `gen`                                | The save counter, a u32 in the `columns` trailer. IndexedDB keeps its own record.                    |
 
@@ -132,3 +133,20 @@ length 0, and it takes no payload bytes. A page past the stored count is
 A read of several pages reads `columns` once and returns a view of each page. A
 read of one page seeks to that offset. `loadCols` asks for pages `0 .. count-1`
 and copies each view into the column buffer.
+
+## Block file
+
+`FilePileStorage` keeps every body block in `blocks`. The layout is
+`shared/blockpile/storage/blkpack.ts`. A path such as `block00000000.blk` names
+one span. The directory is a count, then an offset, a length, and a capacity for
+each block. A directory length and the magic `0x736b6c62` (`blks`) follow.
+Capacity is the reserved span. A rewrite that fits, including a shorter block,
+overwrites that offset. The tail block, the span that ends at the payload end,
+grows in place. A block that outgrows its capacity is appended, and the old span
+stays as a gap. The name `blocks` is reserved.
+
+A read of one block, or of a few, reads the directory and those spans. A read of
+most of the blocks reads the file once and returns a view of each span.
+`PileDB.load` asks for every block. A query asks for the blocks that hold the
+ents it returns. This file is the filesystem store. IndexedDB keeps each block
+path as its own row.

@@ -56,6 +56,10 @@ Start each file with a brief one-line comment describing the file's purpose. Use
 
 When given a general piece of feedback — a rule that should apply beyond the edit in front of you — make the requested change, and record the rule in this file. For example: "start files with a brief (1-line) comment describing the file's purpose."
 
+## Pile files
+
+Callers name each chunk as its own path. IndexedDB keeps one row per path, including one row per body block. Packing several of those paths into one file (`columns`, `blocks`) is an optimization for a filesystem-like store. Do not fold IndexedDB rows that way.
+
 ## Types
 
 Prefer branded types over raw Uint8Array bytes. Those bytes will need some explanation of their purpose so we might as well make it explicit with a branded type rather than relying on comments.

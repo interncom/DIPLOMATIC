@@ -1,15 +1,25 @@
-// Filesystem pile storage. Every column page shares one file.
+// Filesystem pile storage. Column pages share one file, and so do body blocks.
 //
 // A chunk path such as crds00000000.col is one page in columns. A count
 // path such as upds.cnt is the slot count in that column's index record.
 // The save counter gen is the u32 in that file's trailer. The block map
 // blockmap-bodies.map and the eid order file eidorder.ord are spans in
 // that same file. The page bytes and the index are described in colpack.ts.
-// Body blocks, eid chunks, leaf groups, and tag chunks stay one file per
-// path. The name columns is reserved so a pile path cannot overwrite that
-// file. The directory is synced when this batch creates a file.
+// A path such as block00000000.blk is one span in blocks. That directory
+// is described in blkpack.ts. Eid chunks, leaf groups, and tag chunks stay
+// one file per path. The names columns and blocks are reserved. The
+// directory is synced when this batch creates a file.
 
 import { putU32, readU32 } from "../../../shared/blockpile/bytes.ts";
+import {
+  blkBytes,
+  BlkPack,
+  blkPackMagic,
+  blkPackTailBytes,
+  BlkPut,
+  planBlkPack,
+  readBlkIndex,
+} from "../../../shared/blockpile/storage/blkpack.ts";
 import {
   colChunkRef,
   ColCount,
@@ -28,6 +38,7 @@ import {
 } from "../../../shared/blockpile/storage/colpack.ts";
 import { Status } from "../../../shared/consts.ts";
 import {
+  blockIndex,
   IPileStorage,
   type PileFile,
 } from "../../../shared/blockpile/storage/block.ts";
@@ -45,10 +56,15 @@ const mapFile = "blockmap-bodies.map";
 // orderFile is the stitch plan and leaf directory. Its bytes live in columns.
 const orderFile = "eidorder.ord";
 
+// blockFile is every body block. Its directory sits at the end.
+const blockFile = "blocks";
+
 // pathOk reports whether path is one pile filename.
 function pathOk(path: string): boolean {
   if (path.length < 1 || path.length > 64) return false;
-  if (path === "." || path === ".." || path === colFile) return false;
+  if (
+    path === "." || path === ".." || path === colFile || path === blockFile
+  ) return false;
   for (let c = 0; c < path.length; c++) {
     const n = path.charCodeAt(c);
     if (n === 0 || n === 47 || n === 92) return false;
@@ -131,6 +147,50 @@ async function syncDir(path: string): Promise<Status> {
   } catch {
     return Status.StorageError;
   }
+}
+
+// mostBlocks reports that the read wants enough blocks to read the file once.
+function mostBlocks(want: number, stored: number): boolean {
+  return stored > 0 && want * 2 > stored;
+}
+
+// readBlkFh reads the block directory. An empty file has no blocks.
+async function readBlkFh(fh: Deno.FsFile): Promise<ValStat<BlkPack>> {
+  let size = 0;
+  try {
+    size = (await fh.stat()).size;
+  } catch {
+    return err(Status.StorageError);
+  }
+  if (size === 0) return ok({ slots: [], end: 0 });
+  if (size < blkPackTailBytes) return err(Status.InvalidMessage);
+  const [tail, tst] = await readExact(
+    fh,
+    size - blkPackTailBytes,
+    blkPackTailBytes,
+  );
+  if (tst !== Status.Success) return err(tst);
+  if (readU32(tail, 4) !== blkPackMagic) return err(Status.InvalidMessage);
+  const indexLen = readU32(tail, 0);
+  if (indexLen > size - blkPackTailBytes) return err(Status.InvalidMessage);
+  const end = size - blkPackTailBytes - indexLen;
+  const [index, ist] = await readExact(fh, end, indexLen);
+  if (ist !== Status.Success) return err(ist);
+  return readBlkIndex(index, end);
+}
+
+// readBlkSpan reads one stored block. Past the directory is NotFound.
+async function readBlkSpan(
+  fh: Deno.FsFile,
+  pack: BlkPack,
+  i: number,
+): Promise<ValStat<Uint8Array>> {
+  if (!Number.isInteger(i) || i < 0) return err(Status.InvalidParam);
+  if (i >= pack.slots.length) return err(Status.NotFound);
+  const slot = pack.slots[i];
+  if (slot === undefined) return err(Status.InvalidMessage);
+  if (slot.len === 0) return ok(new Uint8Array(0));
+  return await readExact(fh, slot.off, slot.len);
 }
 
 // readPack reads the column index. An empty file has no pages.
@@ -234,6 +294,7 @@ function countOf(pack: ColPack, name: string): ValStat<Uint8Array> {
 
 // FilePileStorage stores each pile path as a file in one directory.
 // Column pages, the map, the eid order, and gen share one file.
+// Body blocks share a second file.
 export class FilePileStorage implements IPileStorage {
   #chain: Promise<void> = Promise.resolve();
 
@@ -275,10 +336,11 @@ export class FilePileStorage implements IPileStorage {
     return run;
   }
 
-  // writeMany stores the batch. Columns, map, order, and gen share one file.
+  // writeMany stores the batch. Columns share one file. Blocks share another.
   async #writeMany(files: readonly PileFile[]): Promise<ValStat<void>> {
     const puts: ColPut[] = [];
     const counts: ColCount[] = [];
+    const blocks: BlkPut[] = [];
     const plain: PileFile[] = [];
     let gen: number | undefined;
     let map: Uint8Array | undefined;
@@ -323,6 +385,11 @@ export class FilePileStorage implements IPileStorage {
         counts.push({ name: countName, num: readU32(bytes, 0) });
         continue;
       }
+      const blockAt = blockIndex(path);
+      if (blockAt !== undefined) {
+        blocks.push({ i: blockAt, bytes });
+        continue;
+      }
       plain.push([path, bytes]);
     }
 
@@ -338,6 +405,13 @@ export class FilePileStorage implements IPileStorage {
       const [, st] = await this.#writeCols(puts, counts, gen, map, order);
       if (st !== Status.Success) return err(st);
     }
+    if (blocks.length > 0) {
+      const [exists, est] = await fileExists(`${this.dir}/${blockFile}`);
+      if (est !== Status.Success) return err(est);
+      if (!exists) made = true;
+      const [, st] = await this.#writeBlocks(blocks);
+      if (st !== Status.Success) return err(st);
+    }
     for (const [path, bytes] of plain) {
       const [exists, est] = await fileExists(`${this.dir}/${path}`);
       if (est !== Status.Success) return err(est);
@@ -351,6 +425,90 @@ export class FilePileStorage implements IPileStorage {
     const dst = await syncDir(this.dir);
     if (dst !== Status.Success) return err(dst);
     return ok(undefined);
+  }
+
+  // writeBlocks stores the batch in blocks and syncs that file once.
+  async #writeBlocks(puts: readonly BlkPut[]): Promise<ValStat<void>> {
+    const path = `${this.dir}/${blockFile}`;
+    let fh: Deno.FsFile;
+    try {
+      fh = await Deno.open(path, { read: true, write: true, create: true });
+    } catch {
+      return err(Status.StorageError);
+    }
+    try {
+      const [pack, ist] = await readBlkFh(fh);
+      if (ist !== Status.Success) return err(ist);
+      const [plan, pst] = planBlkPack(pack, puts);
+      if (pst !== Status.Success) return err(pst);
+      for (const put of plan.puts) {
+        const st = await writeExact(fh, put.off, put.bytes);
+        if (st !== Status.Success) return err(st);
+      }
+      if (plan.kind === "tail") {
+        const tst = await writeExact(fh, plan.end, plan.index);
+        if (tst !== Status.Success) return err(tst);
+        try {
+          await fh.truncate(plan.end + plan.index.byteLength);
+        } catch {
+          return err(Status.StorageError);
+        }
+      }
+      const sst = await syncFile(fh);
+      if (sst !== Status.Success) return err(sst);
+      return ok(undefined);
+    } finally {
+      fh.close();
+    }
+  }
+
+  // readBlocks fills wanted blocks. A few seeks. Most of the file is one read.
+  async #readBlocks(
+    want: readonly { i: number; at: number }[],
+    out: ValStat<Uint8Array>[],
+  ): Promise<ValStat<void>> {
+    const path = `${this.dir}/${blockFile}`;
+    let fh: Deno.FsFile;
+    try {
+      fh = await Deno.open(path, { read: true });
+    } catch (e) {
+      const st: StatusNOK = e instanceof Deno.errors.NotFound
+        ? Status.NotFound
+        : Status.StorageError;
+      for (const item of want) out[item.at] = err(st);
+      return ok(undefined);
+    }
+    try {
+      const [pack, st] = await readBlkFh(fh);
+      if (st !== Status.Success) {
+        for (const item of want) out[item.at] = err(st);
+        return ok(undefined);
+      }
+
+      // A load of most blocks reads the file once. A query reads its spans.
+      if (mostBlocks(want.length, pack.slots.length)) {
+        let size = 0;
+        try {
+          size = (await fh.stat()).size;
+        } catch {
+          for (const item of want) out[item.at] = err(Status.StorageError);
+          return ok(undefined);
+        }
+        const [file, fst] = await readExact(fh, 0, size);
+        if (fst !== Status.Success) {
+          for (const item of want) out[item.at] = err(fst);
+          return ok(undefined);
+        }
+        for (const item of want) out[item.at] = blkBytes(file, pack, item.i);
+        return ok(undefined);
+      }
+      for (const item of want) {
+        out[item.at] = await readBlkSpan(fh, pack, item.i);
+      }
+      return ok(undefined);
+    } finally {
+      fh.close();
+    }
   }
 
   // writePlain replaces one non-column file.
@@ -478,7 +636,7 @@ export class FilePileStorage implements IPileStorage {
     return ok(undefined);
   }
 
-  // readMany reads plain files and packed column pages.
+  // readMany reads plain files, packed column pages, and packed blocks.
   async #readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
     const out: ValStat<Uint8Array>[] = [];
     const want: { name: string; i: number; at: number }[] = [];
@@ -486,6 +644,7 @@ export class FilePileStorage implements IPileStorage {
     const gens: number[] = [];
     const maps: number[] = [];
     const orders: number[] = [];
+    const blocks: { i: number; at: number }[] = [];
     const plain: { path: string; at: number }[] = [];
     for (let at = 0; at < paths.length; at++) {
       const path = paths[at];
@@ -513,6 +672,11 @@ export class FilePileStorage implements IPileStorage {
       const countName = colCountRef(path);
       if (countName !== undefined) {
         counts.push({ name: countName, at });
+        continue;
+      }
+      const blockAt = blockIndex(path);
+      if (blockAt !== undefined) {
+        blocks.push({ i: blockAt, at });
         continue;
       }
       plain.push({ path, at });
@@ -546,6 +710,14 @@ export class FilePileStorage implements IPileStorage {
         }
         for (const at of orders) {
           if (out[at] === undefined) out[at] = err(st);
+        }
+      }
+    }
+    if (blocks.length > 0) {
+      const [, st] = await this.#readBlocks(blocks, out);
+      if (st !== Status.Success) {
+        for (const item of blocks) {
+          if (out[item.at] === undefined) out[item.at] = err(st);
         }
       }
     }

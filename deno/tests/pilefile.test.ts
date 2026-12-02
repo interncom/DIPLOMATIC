@@ -52,45 +52,92 @@ Deno.test("openFilePile rejects an empty directory", async () => {
   assertEquals(await openFilePile(""), [undefined, Status.InvalidParam]);
 });
 
-Deno.test("planColPack keeps a longer tail in place and rebuilds an earlier page", () => {
-  const idx = { offs: [0, 4], lens: [4, 2] };
-  const [same, sameSt] = planColPack(idx, [{
+Deno.test("planColPack parks a longer page at the end and keeps the other column", () => {
+  const pack = {
+    cols: [{ name: "crds", offs: [0, 4], lens: [4, 2] }],
+    end: 6,
+  };
+  const [same, sameSt] = planColPack(pack, [{
+    name: "crds",
     i: 0,
     bytes: new Uint8Array([9, 9, 9, 9]),
   }]);
   assertEquals(sameSt, Status.Success);
   assertEquals(same?.kind, "inplace");
 
-  const [tail, tailSt] = planColPack(idx, [{
+  const [tail, tailSt] = planColPack(pack, [{
+    name: "crds",
     i: 1,
     bytes: new Uint8Array([1, 2, 3]),
   }]);
   assertEquals(tailSt, Status.Success);
   if (tail === undefined || tail.kind !== "tail") throw new Error("tail");
-  assertEquals(tail.indexAt, 7);
-  assertEquals(tail.end, 7 + 16 + 8);
+  assertEquals(tail.indexAt, 9);
+  assertEquals(tail.puts[0]?.off, 6);
 
-  const [rebuild, rebuildSt] = planColPack(idx, [{
+  const [short, shortSt] = planColPack(pack, [{
+    name: "crds",
     i: 0,
     bytes: new Uint8Array([1]),
   }]);
-  assertEquals(rebuildSt, Status.Success);
-  assertEquals(rebuild?.kind, "rebuild");
+  assertEquals(shortSt, Status.Success);
+  if (short === undefined || short.kind !== "tail") throw new Error("short");
+  assertEquals(short.indexAt, 6);
+  assertEquals(short.puts[0]?.off, 0);
   assertEquals(
-    planColPack(idx, [{ i: -1, bytes: new Uint8Array(0) }])[1],
+    planColPack(pack, [{ name: "crds", i: -1, bytes: new Uint8Array(0) }])[1],
     Status.OutOfBounds,
   );
+
+  // upds is listed first. Name order still packs crds, then upds.
+  const [both, bothSt] = planColPack({ cols: [], end: 0 }, [
+    { name: "upds", i: 0, bytes: new Uint8Array([8, 8]) },
+    { name: "crds", i: 0, bytes: new Uint8Array([1, 2, 3]) },
+  ]);
+  assertEquals(bothSt, Status.Success);
+  if (both === undefined || both.kind !== "tail") throw new Error("both");
+  assertEquals(both.puts.map((put) => put.off), [0, 3]);
+  assertEquals(both.indexAt, 5);
+
+  // A longer crds page moves to the end. upds keeps offset 3.
+  const grown = planColPack({
+    cols: [
+      { name: "crds", offs: [0], lens: [3] },
+      { name: "upds", offs: [3], lens: [2] },
+    ],
+    end: 5,
+  }, [{ name: "crds", i: 0, bytes: new Uint8Array([1, 2, 3, 4]) }]);
+  assertEquals(grown[1], Status.Success);
+  if (grown[0] === undefined || grown[0].kind !== "tail") {
+    throw new Error("grown");
+  }
+  assertEquals(grown[0].puts[0]?.off, 5);
+  const file = new Uint8Array(grown[0].end);
+  file.set(grown[0].tail, grown[0].indexAt);
+  const [back, backSt] = readColPack(file);
+  assertEquals(backSt, Status.Success);
+  assertEquals(back?.cols[0]?.offs, [5]);
+  assertEquals(back?.cols[1], { name: "upds", offs: [3], lens: [2] });
 });
 
 Deno.test("readColPack reads a packed tail", () => {
   const pages = new Uint8Array([1, 2, 3, 4]);
-  const tail = colPackTail([0, 3], [3, 1]);
+  const [tail, tst] = colPackTail([{
+    name: "crds",
+    offs: [0, 3],
+    lens: [3, 1],
+  }]);
+  assertEquals(tst, Status.Success);
+  if (tail === undefined) throw new Error("tail");
   const file = new Uint8Array(pages.byteLength + tail.byteLength);
   file.set(pages);
   file.set(tail, pages.byteLength);
-  const [idx, st] = readColPack(file);
+  const [pack, st] = readColPack(file);
   assertEquals(st, Status.Success);
-  assertEquals(idx, { offs: [0, 3], lens: [3, 1] });
+  assertEquals(pack, {
+    cols: [{ name: "crds", offs: [0, 3], lens: [3, 1] }],
+    end: 4,
+  });
   assertEquals(readColPack(new Uint8Array(8))[1], Status.InvalidMessage);
 });
 
@@ -125,10 +172,10 @@ Deno.test("FilePileStorage round-trips a file and packs column pages", async () 
       ]),
       [undefined, Status.Success],
     );
-    assertEquals(await names(dir), ["cols", "crds.cnt", "gen"]);
-    assertEquals(await names(`${dir}/cols`), ["crds"]);
-    const packed = await Deno.stat(`${dir}/cols/crds`);
-    assertEquals(packed.size, 3 + 1 + 16 + 8);
+    assertEquals(await names(dir), ["columns", "crds.cnt", "gen"]);
+    // 4 payload bytes, 29 index bytes, 8 trailer bytes.
+    const packed = await Deno.stat(`${dir}/columns`);
+    assertEquals(packed.size, 41);
     assertEquals(
       await store.read("crds00000000.col"),
       [new Uint8Array([1, 2, 3]), Status.Success],
@@ -156,7 +203,7 @@ Deno.test("FilePileStorage round-trips a file and packs column pages", async () 
       ],
     );
 
-    // A longer last page keeps page 0. A shorter page 0 rebuilds.
+    // A longer last page moves to the end. A shorter page 0 keeps its offset.
     assertEquals(
       await store.write("crds00000001.col", new Uint8Array([4, 5])),
       [undefined, Status.Success],
@@ -176,7 +223,8 @@ Deno.test("FilePileStorage round-trips a file and packs column pages", async () 
         [new Uint8Array([4, 5]), Status.Success],
       ],
     );
-    assertEquals((await Deno.stat(`${dir}/cols/crds`)).size, 1 + 2 + 16 + 8);
+    // Payload stays 6 bytes. The index is still 29 bytes plus the trailer.
+    assertEquals((await Deno.stat(`${dir}/columns`)).size, 43);
 
     const again = new FilePileStorage(dir);
     assertEquals(
@@ -184,7 +232,30 @@ Deno.test("FilePileStorage round-trips a file and packs column pages", async () 
       [new Uint8Array([4, 5]), Status.Success],
     );
 
-    await Deno.writeFile(`${dir}/cols/crds`, new Uint8Array(8));
+    // A second column shares the file. Growing crds leaves upds in place.
+    assertEquals(
+      await store.write("upds00000000.col", new Uint8Array([6, 6])),
+      [undefined, Status.Success],
+    );
+    assertEquals(await names(dir), ["columns", "crds.cnt", "gen"]);
+    assertEquals(
+      await store.write("crds00000001.col", new Uint8Array([4, 5, 6])),
+      [undefined, Status.Success],
+    );
+    assertEquals(
+      await store.readMany([
+        "crds00000000.col",
+        "crds00000001.col",
+        "upds00000000.col",
+      ]),
+      [
+        [new Uint8Array([8]), Status.Success],
+        [new Uint8Array([4, 5, 6]), Status.Success],
+        [new Uint8Array([6, 6]), Status.Success],
+      ],
+    );
+
+    await Deno.writeFile(`${dir}/columns`, new Uint8Array(8));
     assertEquals(
       (await store.read("crds00000000.col"))[1],
       Status.InvalidMessage,
@@ -206,7 +277,7 @@ Deno.test("FilePileStorage loads column chunks and a pile", async () => {
     assertEquals(fst, Status.Success);
     if (files === undefined) throw new Error("files");
     assertEquals(await store.writeMany(files), [undefined, Status.Success]);
-    assertEquals(await names(`${dir}/cols`), ["crds"]);
+    assertEquals(await names(dir), ["columns", "crds.cnt"]);
     const count = await store.read("crds.cnt");
     if (count[1] !== Status.Success || count[0] === undefined) {
       throw new Error("count");
@@ -230,8 +301,10 @@ Deno.test("FilePileStorage loads column chunks and a pile", async () => {
     assertEquals(tailSt, Status.Success);
     if (tail === undefined) throw new Error("tail");
     assertEquals(await store.writeMany(tail), [undefined, Status.Success]);
+    const page = back.chunkBytes(0);
+    if (page === undefined) throw new Error("page");
     assertEquals(await store.read("crds00000000.col"), [
-      back.chunkBytes(0)?.slice(),
+      page.slice(),
       Status.Success,
     ]);
   } finally {

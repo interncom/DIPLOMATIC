@@ -1,32 +1,54 @@
-// One file holds every page of a column. The page index sits at the end.
+// One file holds every column page. The page index sits at the end.
+//
+// The file is the payload, then the index, then an 8-byte trailer.
+// The trailer is a u32 index length and the magic colPackMagic ("cols").
+// The index length does not include the trailer. The index starts with a
+// u32 column count. Each column follows, in name order: a u8 name length,
+// the name (1-8 lowercase letters), a u32 page count, then one u32 offset
+// and one u32 length per page. A page may leave a gap in the payload.
+// The first write packs pages from offset 0 in name order, then page order.
+// A later write that keeps a page's length overwrites those bytes and leaves
+// the index in place. A longer page is appended at the payload end, where
+// the old index began, and a new index is written after it. The old span
+// stays as a gap. A shorter page keeps its offset. The index sits at the
+// end so growing the file does not move pages already stored.
 
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { putU32, readU32 } from "../bytes.ts";
 import { tagMapEntMaxNum } from "../consts.ts";
 
-// colPackMagic marks the trailer of a packed column file.
-export const colPackMagic = 0x706c6f63;
+// colPackMagic marks the trailer. The bytes are "cols".
+export const colPackMagic = 0x736c6f63;
+
+// colPackMaxCols is the most columns one file holds.
+const colPackMaxCols = 256;
 
 // colNameWidth is the digits in a chunk filename, as in crds00000001.col.
 const colNameWidth = 8;
 
-// ColIndex is the packed offset and byte length of each stored page.
-export type ColIndex = {
+// ColPages is one column's page offsets and lengths.
+export type ColPages = {
+  name: string;
   offs: number[];
   lens: number[];
 };
 
+// ColPack is every column in the file. end is the first index byte.
+export type ColPack = {
+  cols: ColPages[];
+  end: number;
+};
+
 // ColPut is one page to store at its chunk index.
-export type ColPut = { i: number; bytes: Uint8Array };
+export type ColPut = { name: string; i: number; bytes: Uint8Array };
 
 // ColSpot is a payload write at a file offset.
 export type ColSpot = { off: number; bytes: Uint8Array };
 
-// ColPlan is how to apply puts to a packed column file.
+// ColPlan is how to apply puts to the packed column file.
 // inplace overwrites payloads and leaves the index alone.
 // tail writes payloads, then a new index at indexAt. The file ends at end.
-// rebuild rewrites the file because an earlier page changed length.
 export type ColPlan =
   | { kind: "inplace"; puts: ColSpot[] }
   | {
@@ -35,8 +57,24 @@ export type ColPlan =
     indexAt: number;
     tail: Uint8Array;
     end: number;
+  };
+
+// nameOk reports whether name can be a column prefix.
+function nameOk(name: string): boolean {
+  if (name.length < 1 || name.length > 8) return false;
+  for (let c = 0; c < name.length; c++) {
+    const n = name.charCodeAt(c);
+    if (n < 97 || n > 122) return false;
   }
-  | { kind: "rebuild" };
+  return true;
+}
+
+// cmpName orders column names byte by byte.
+function cmpName(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 
 // colChunkRef reads the column name and page index from a chunk path.
 // colChunkRef returns undefined when path is not a column chunk.
@@ -49,11 +87,7 @@ export function colChunkRef(
   if (stem.length <= colNameWidth) return undefined;
   const name = stem.slice(0, stem.length - colNameWidth);
   const digits = stem.slice(stem.length - colNameWidth);
-  if (name.length < 1 || name.length > 8) return undefined;
-  for (let c = 0; c < name.length; c++) {
-    const n = name.charCodeAt(c);
-    if (n < 97 || n > 122) return undefined;
-  }
+  if (!nameOk(name)) return undefined;
   let i = 0;
   for (let c = 0; c < digits.length; c++) {
     const n = digits.charCodeAt(c);
@@ -64,156 +98,213 @@ export function colChunkRef(
   return { name, i };
 }
 
-// colPackTail builds the page index and the count and magic trailer.
-export function colPackTail(
-  offs: readonly number[],
-  lens: readonly number[],
-): Uint8Array {
-  const count = offs.length;
-  const buf = new Uint8Array(count * 8 + 8);
-  for (let i = 0; i < count; i++) {
-    const off = offs[i];
-    const len = lens[i];
-    putU32(buf, i * 8, off === undefined ? 0 : off);
-    putU32(buf, i * 8 + 4, len === undefined ? 0 : len);
+// colPackTail builds the page index and the magic trailer.
+export function colPackTail(cols: readonly ColPages[]): ValStat<Uint8Array> {
+  if (cols.length > colPackMaxCols) return err(Status.VarLimitExceeded);
+  const ordered = [...cols].sort((a, b) => cmpName(a.name, b.name));
+  let n = 4;
+  let prev = "";
+  for (const col of ordered) {
+    if (!nameOk(col.name) || col.name === prev) {
+      return err(Status.InvalidParam);
+    }
+    if (col.offs.length !== col.lens.length) return err(Status.InvalidMessage);
+    if (col.offs.length > tagMapEntMaxNum) return err(Status.VarLimitExceeded);
+    prev = col.name;
+    n += 1 + col.name.length + 4 + col.offs.length * 8;
   }
-  putU32(buf, count * 8, count);
-  putU32(buf, count * 8 + 4, colPackMagic);
-  return buf;
+  if (n > 0xffffffff - 8) return err(Status.VarLimitExceeded);
+
+  // n is the index. The trailer after it stores n, then the magic.
+  const buf = new Uint8Array(n + 8);
+  putU32(buf, 0, ordered.length);
+  let p = 4;
+  for (const col of ordered) {
+    buf[p] = col.name.length;
+    p++;
+    for (let i = 0; i < col.name.length; i++) {
+      buf[p] = col.name.charCodeAt(i);
+      p++;
+    }
+    putU32(buf, p, col.offs.length);
+    p += 4;
+    for (let i = 0; i < col.offs.length; i++) {
+      putU32(buf, p, col.offs[i] ?? 0);
+      putU32(buf, p + 4, col.lens[i] ?? 0);
+      p += 8;
+    }
+  }
+  putU32(buf, n, n);
+  putU32(buf, n + 4, colPackMagic);
+  return ok(buf);
 }
 
-// readColIndex checks index against a page region that ends at pageEnd.
-// Pages are packed from offset 0. A hole in the offsets is InvalidMessage.
+// readColIndex checks index against a payload that ends at end.
 export function readColIndex(
   index: Uint8Array,
-  pageEnd: number,
-): ValStat<ColIndex> {
-  if (index.byteLength % 8 !== 0) return err(Status.InvalidMessage);
-  const count = index.byteLength / 8;
-  const offs: number[] = [];
-  const lens: number[] = [];
-  let prev = 0;
-  for (let i = 0; i < count; i++) {
-    const off = readU32(index, i * 8);
-    const len = readU32(index, i * 8 + 4);
-    if (off !== prev || off > pageEnd || len > pageEnd - off) {
+  end: number,
+): ValStat<ColPack> {
+  if (index.byteLength < 4) return err(Status.InvalidMessage);
+  const n = readU32(index, 0);
+  if (n > colPackMaxCols) return err(Status.InvalidMessage);
+  const cols: ColPages[] = [];
+  let p = 4;
+  let prev = "";
+  for (let c = 0; c < n; c++) {
+    if (p >= index.byteLength) return err(Status.InvalidMessage);
+    const nameLen = index[p];
+    if (nameLen === undefined || nameLen < 1 || nameLen > 8) {
       return err(Status.InvalidMessage);
     }
-    prev = off + len;
-    offs.push(off);
-    lens.push(len);
+    p++;
+    if (p + nameLen + 4 > index.byteLength) return err(Status.InvalidMessage);
+    let name = "";
+    for (let i = 0; i < nameLen; i++) {
+      const ch = index[p + i];
+      if (ch === undefined || ch < 97 || ch > 122) {
+        return err(Status.InvalidMessage);
+      }
+      name += String.fromCharCode(ch);
+    }
+    if (prev !== "" && name <= prev) return err(Status.InvalidMessage);
+    prev = name;
+    p += nameLen;
+    const pages = readU32(index, p);
+    p += 4;
+    if (pages > tagMapEntMaxNum) return err(Status.InvalidMessage);
+    if (p + pages * 8 > index.byteLength) return err(Status.InvalidMessage);
+    const offs: number[] = [];
+    const lens: number[] = [];
+    for (let i = 0; i < pages; i++) {
+      const off = readU32(index, p);
+      const len = readU32(index, p + 4);
+      p += 8;
+      // A gap between pages is allowed. The bytes must sit in the payload.
+      if (len > end || off > end - len) return err(Status.InvalidMessage);
+      offs.push(off);
+      lens.push(len);
+    }
+    cols.push({ name, offs, lens });
   }
-  if (prev !== pageEnd) return err(Status.InvalidMessage);
-  return ok({ offs, lens });
+  if (p !== index.byteLength) return err(Status.InvalidMessage);
+  return ok({ cols, end });
 }
 
 // readColPack reads the page index from the end of a packed column file.
-export function readColPack(file: Uint8Array): ValStat<ColIndex> {
+export function readColPack(file: Uint8Array): ValStat<ColPack> {
+  // The last 8 bytes are the index length and the magic.
   if (file.byteLength < 8) return err(Status.InvalidMessage);
-  const countAt = file.byteLength - 8;
-  if (readU32(file, countAt + 4) !== colPackMagic) {
+  const indexLen = readU32(file, file.byteLength - 8);
+  if (readU32(file, file.byteLength - 4) !== colPackMagic) {
     return err(Status.InvalidMessage);
   }
-  const count = readU32(file, countAt);
-  const indexLen = count * 8;
-  if (countAt < indexLen) return err(Status.InvalidMessage);
-  const pageEnd = countAt - indexLen;
-  return readColIndex(file.subarray(pageEnd, pageEnd + indexLen), pageEnd);
+  if (indexLen < 4 || indexLen > file.byteLength - 8) {
+    return err(Status.InvalidMessage);
+  }
+  const end = file.byteLength - 8 - indexLen;
+  return readColIndex(file.subarray(end, end + indexLen), end);
 }
 
-// planColPack applies puts to idx.
-// A longer last page keeps earlier offsets. A shorter earlier page rebuilds.
+// planColPack applies puts to pack. A longer page moves to the end.
 export function planColPack(
-  idx: ColIndex,
+  pack: ColPack,
   puts: readonly ColPut[],
 ): ValStat<ColPlan> {
-  // Last put for a chunk wins.
-  const byI = new Map<number, Uint8Array>();
-  let maxI = -1;
   for (const put of puts) {
+    if (!nameOk(put.name)) return err(Status.InvalidParam);
     if (!Number.isInteger(put.i) || put.i < 0 || put.i >= tagMapEntMaxNum) {
       return err(Status.OutOfBounds);
     }
-    byI.set(put.i, put.bytes);
-    if (put.i > maxI) maxI = put.i;
-  }
-  const oldN = idx.lens.length;
-  const newN = Math.max(oldN, maxI + 1);
-
-  // lens is the stored length after these puts. A hole page is empty.
-  const lens: number[] = [];
-  for (let i = 0; i < newN; i++) {
-    const next = byI.get(i);
-    if (next !== undefined) lens.push(next.byteLength);
-    else if (i < oldN) {
-      const old = idx.lens[i];
-      lens.push(old === undefined ? 0 : old);
-    } else lens.push(0);
   }
 
-  // first is the earliest page whose length changes.
-  let first = newN;
-  for (let i = 0; i < newN; i++) {
-    const old = i < oldN ? idx.lens[i] : undefined;
-    const next = lens[i];
-    if (old === undefined || next === undefined || old !== next) {
-      first = i;
-      break;
+  // Last put for a column page wins.
+  const byName = new Map<string, Map<number, Uint8Array>>();
+  for (const put of puts) {
+    let pages = byName.get(put.name);
+    if (pages === undefined) {
+      pages = new Map();
+      byName.set(put.name, pages);
     }
+    pages.set(put.i, put.bytes);
   }
 
-  // Pages before first keep their offsets. Same-length edits land there.
-  const kept: ColSpot[] = [];
-  for (const [i, bytes] of byI) {
-    if (i >= first) continue;
-    const off = idx.offs[i];
-    if (off === undefined) return err(Status.InvalidMessage);
-    kept.push({ off, bytes });
+  // Copy the live index. Puts below change the copy.
+  const spans = new Map<string, ColPages>();
+  for (const col of pack.cols) {
+    spans.set(col.name, {
+      name: col.name,
+      offs: col.offs.slice(),
+      lens: col.lens.slice(),
+    });
   }
-  if (first === newN) return ok({ kind: "inplace", puts: kept });
 
-  // A length change before the old tail shifts every later page.
-  if (oldN > 0 && first < oldN - 1) return ok({ kind: "rebuild" });
-
-  // The tail starts at the first changed page and runs through new pages.
-  let at = 0;
-  if (first > 0) {
-    if (first < oldN) {
-      const off = idx.offs[first];
-      if (off === undefined) return err(Status.InvalidMessage);
-      at = off;
-    } else {
-      const off = idx.offs[oldN - 1];
-      const len = idx.lens[oldN - 1];
-      if (off === undefined || len === undefined) {
-        return err(Status.InvalidMessage);
+  // Place each put. end is the first byte of the index.
+  let end = pack.end;
+  let moved = false;
+  const spots: ColSpot[] = [];
+  const names = [...byName.keys()].sort(cmpName);
+  for (const name of names) {
+    const pages = byName.get(name);
+    if (pages === undefined) return err(Status.DatabaseError);
+    let span = spans.get(name);
+    if (span === undefined) {
+      span = { name, offs: [], lens: [] };
+      spans.set(name, span);
+    }
+    let maxI = span.lens.length - 1;
+    for (const i of pages.keys()) {
+      if (i > maxI) maxI = i;
+    }
+    // A page number past the stored tail adds an empty page. It takes no bytes.
+    if (maxI >= span.lens.length) moved = true;
+    while (span.lens.length <= maxI) {
+      span.offs.push(0);
+      span.lens.push(0);
+    }
+    const idxs = [...pages.keys()].sort((a, b) => a - b);
+    for (const i of idxs) {
+      const bytes = pages.get(i);
+      const old = span.lens[i];
+      const off = span.offs[i];
+      if (bytes === undefined || old === undefined || off === undefined) {
+        return err(Status.DatabaseError);
       }
-      at = off + len;
+      const len = bytes.byteLength;
+
+      // Same length overwrites the old offset and leaves the index alone.
+      if (len === old) {
+        if (len > 0) spots.push({ off, bytes });
+        continue;
+      }
+
+      // A shorter page keeps its offset. The spare bytes stay in the file.
+      if (len < old) {
+        span.lens[i] = len;
+        if (len > 0) spots.push({ off, bytes });
+        moved = true;
+        continue;
+      }
+
+      // A longer page is appended. Its old bytes remain as a gap.
+      if (end > 0xffffffff - len) return err(Status.VarLimitExceeded);
+      span.offs[i] = end;
+      span.lens[i] = len;
+      if (len > 0) spots.push({ off: end, bytes });
+      end += len;
+      moved = true;
     }
   }
-  const offs: number[] = [];
-  for (let i = 0; i < first; i++) {
-    const off = idx.offs[i];
-    if (off === undefined) return err(Status.InvalidMessage);
-    offs.push(off);
-  }
-  for (let i = first; i < newN; i++) {
-    const bytes = byI.get(i);
-    const len = lens[i];
-    if (len === undefined) return err(Status.InvalidMessage);
-    if (at > 0xffffffff - len) return err(Status.VarLimitExceeded);
-    offs.push(at);
-    if (i < oldN && bytes === undefined) return err(Status.DatabaseError);
-    if (bytes !== undefined && len > 0) kept.push({ off: at, bytes });
-    at += len;
-  }
-  const tail = colPackTail(offs, lens);
-  if (at > 0xffffffff - tail.byteLength) return err(Status.VarLimitExceeded);
+  if (!moved) return ok({ kind: "inplace", puts: spots });
+
+  const cols = [...spans.values()];
+  const [tail, tst] = colPackTail(cols);
+  if (tst !== Status.Success) return err(tst);
+  if (end > 0xffffffff - tail.byteLength) return err(Status.VarLimitExceeded);
   return ok({
     kind: "tail",
-    puts: kept,
-    indexAt: at,
+    puts: spots,
+    indexAt: end,
     tail,
-    end: at + tail.byteLength,
+    end: end + tail.byteLength,
   });
 }

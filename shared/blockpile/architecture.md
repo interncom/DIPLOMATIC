@@ -37,8 +37,8 @@ and order-leaf groups use `chunkBytes` (16 KiB).
 each chunk as its own path. IndexedDB stores one row per path, including one row
 per body block. Packing those paths into one file is a filesystem-store
 optimization: head pages, slot counts, the block map, the eid order, and `gen`
-share `columns`, and body blocks share `blocks`. A save syncs the directory when
-it creates a file.
+share `columns`, body blocks share `blocks`, and tag chunks share `tags`. A save
+syncs the directory when it creates a file.
 
 | Path                                 | Bytes                                                                                                |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
@@ -47,7 +47,7 @@ it creates a file.
 | `eids00000000.eid`                   | One eid chunk.                                                                                       |
 | `eidorder.ord`                       | The eid order file, a span in `columns`. Chunk lengths and leaf ids. IndexedDB keeps its own record. |
 | `leaf00000000.ord`                   | One group of key-order leaves.                                                                       |
-| `tags00000000.tag`                   | One tag chunk.                                                                                       |
+| `tags00000000.tag`                   | One tag chunk, a span in `tags`. IndexedDB keeps its own record.                                     |
 | `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                                         |
 | `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                                      |
 | `block00000000.blk`                  | One body block, a span in `blocks`. IndexedDB keeps its own record.                                  |
@@ -151,3 +151,11 @@ most of the blocks reads the file once and returns a view of each span.
 `PileDB.load` asks for every block. A query asks for the blocks that hold the
 ents it returns. This file is the filesystem store. IndexedDB keeps each block
 path as its own row.
+
+## Tag file
+
+`FilePileStorage` keeps every tag chunk in `tags`. The layout is the block
+directory in `shared/blockpile/storage/blkpack.ts`. A path such as
+`tags00000000.tag` names one span. `tags.cnt` stays a count in `columns`. A read
+of most chunks reads the file once. A query reads the spans it names. IndexedDB
+keeps each chunk path as its own row. The name `tags` is reserved.

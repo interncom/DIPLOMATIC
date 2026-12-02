@@ -1,14 +1,15 @@
-// Filesystem pile storage. Column pages share one file, and so do body blocks.
+// Filesystem pile storage. Column pages, body blocks, and tag chunks share files.
 //
 // A chunk path such as crds00000000.col is one page in columns. A count
 // path such as upds.cnt is the slot count in that column's index record.
 // The save counter gen is the u32 in that file's trailer. The block map
 // blockmap-bodies.map and the eid order file eidorder.ord are spans in
 // that same file. The page bytes and the index are described in colpack.ts.
-// A path such as block00000000.blk is one span in blocks. That directory
-// is described in blkpack.ts. Eid chunks, leaf groups, and tag chunks stay
-// one file per path. The names columns and blocks are reserved. The
-// directory is synced when this batch creates a file.
+// A path such as block00000000.blk is one span in blocks, and a path such
+// as tags00000000.tag is one span in tags. That directory is described in
+// blkpack.ts. Eid chunks and leaf groups stay one file per path. The names
+// columns, blocks, and tags are reserved. The directory is synced when
+// this batch creates a file.
 
 import { putU32, readU32 } from "../../../shared/blockpile/bytes.ts";
 import {
@@ -41,6 +42,7 @@ import {
   IPileStorage,
   type PileFile,
 } from "../../../shared/blockpile/storage/block.ts";
+import { tagChunkIndex } from "../../../shared/blockpile/storage/tagmap.ts";
 import { err, ok, type StatusNOK, ValStat } from "../../../shared/valstat.ts";
 
 // colFile is every column page. Its page index sits at the end.
@@ -58,11 +60,15 @@ const orderFile = "eidorder.ord";
 // blockFile is every body block. Its directory sits at the end.
 const blockFile = "blocks";
 
+// tagFile is every tag chunk. Its directory sits at the end.
+const tagFile = "tags";
+
 // pathOk reports whether path is one pile filename.
 function pathOk(path: string): boolean {
   if (path.length < 1 || path.length > 64) return false;
   if (
-    path === "." || path === ".." || path === colFile || path === blockFile
+    path === "." || path === ".." || path === colFile || path === blockFile ||
+    path === tagFile
   ) return false;
   for (let c = 0; c < path.length; c++) {
     const n = path.charCodeAt(c);
@@ -328,7 +334,7 @@ function countOf(pack: ColPack, name: string): ValStat<Uint8Array> {
 
 // FilePileStorage stores each pile path as a file in one directory.
 // Column pages, the map, the eid order, and gen share one file.
-// Body blocks share a second file.
+// Body blocks share a second file. Tag chunks share a third.
 export class FilePileStorage implements IPileStorage {
   #chain: Promise<void> = Promise.resolve();
 
@@ -370,11 +376,12 @@ export class FilePileStorage implements IPileStorage {
     return run;
   }
 
-  // writeMany stores the batch. Columns share one file. Blocks share another.
+  // writeMany stores the batch. Columns, blocks, and tag chunks each share a file.
   async #writeMany(files: readonly PileFile[]): Promise<ValStat<void>> {
     const puts: ColPut[] = [];
     const counts: ColCount[] = [];
     const blocks: BlkPut[] = [];
+    const tags: BlkPut[] = [];
     const plain: PileFile[] = [];
     let gen: number | undefined;
     let map: Uint8Array | undefined;
@@ -424,6 +431,11 @@ export class FilePileStorage implements IPileStorage {
         blocks.push({ i: blockAt, bytes });
         continue;
       }
+      const tagAt = tagChunkIndex(path);
+      if (tagAt !== undefined) {
+        tags.push({ i: tagAt, bytes });
+        continue;
+      }
       plain.push([path, bytes]);
     }
 
@@ -443,7 +455,14 @@ export class FilePileStorage implements IPileStorage {
       const [exists, est] = await fileExists(`${this.dir}/${blockFile}`);
       if (est !== Status.Success) return err(est);
       if (!exists) made = true;
-      const [, st] = await this.#writeBlocks(blocks);
+      const [, st] = await this.#writePacked(blockFile, blocks);
+      if (st !== Status.Success) return err(st);
+    }
+    if (tags.length > 0) {
+      const [exists, est] = await fileExists(`${this.dir}/${tagFile}`);
+      if (est !== Status.Success) return err(est);
+      if (!exists) made = true;
+      const [, st] = await this.#writePacked(tagFile, tags);
       if (st !== Status.Success) return err(st);
     }
     for (const [path, bytes] of plain) {
@@ -461,9 +480,12 @@ export class FilePileStorage implements IPileStorage {
     return ok(undefined);
   }
 
-  // writeBlocks stores the batch in blocks and syncs that file once.
-  async #writeBlocks(puts: readonly BlkPut[]): Promise<ValStat<void>> {
-    const path = `${this.dir}/${blockFile}`;
+  // writePacked stores the batch in the packed file and syncs it once.
+  async #writePacked(
+    name: string,
+    puts: readonly BlkPut[],
+  ): Promise<ValStat<void>> {
+    const path = `${this.dir}/${name}`;
     let fh: Deno.FsFile;
     try {
       fh = await Deno.open(path, { read: true, write: true, create: true });
@@ -496,12 +518,13 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readBlocks fills wanted blocks. A few seeks. Most of the file is one read.
-  async #readBlocks(
+  // readPacked fills wanted spans. A few seeks. Most of the file is one read.
+  async #readPacked(
+    name: string,
     want: readonly { i: number; at: number }[],
     out: ValStat<Uint8Array>[],
   ): Promise<ValStat<void>> {
-    const path = `${this.dir}/${blockFile}`;
+    const path = `${this.dir}/${name}`;
     let fh: Deno.FsFile;
     try {
       fh = await Deno.open(path, { read: true });
@@ -519,7 +542,7 @@ export class FilePileStorage implements IPileStorage {
         return ok(undefined);
       }
 
-      // A load of most blocks reads the file once. A query reads its spans.
+      // A load of most spans reads the file once. A query reads its spans.
       if (mostBlocks(want.length, pack.slots.length)) {
         let size = 0;
         try {
@@ -670,7 +693,7 @@ export class FilePileStorage implements IPileStorage {
     return ok(undefined);
   }
 
-  // readMany reads plain files, packed column pages, and packed blocks.
+  // readMany reads plain files, packed pages, packed blocks, and packed tags.
   async #readMany(paths: readonly string[]): Promise<ValStat<Uint8Array>[]> {
     const out: ValStat<Uint8Array>[] = [];
     const want: { name: string; i: number; at: number }[] = [];
@@ -679,6 +702,7 @@ export class FilePileStorage implements IPileStorage {
     const maps: number[] = [];
     const orders: number[] = [];
     const blocks: { i: number; at: number }[] = [];
+    const tags: { i: number; at: number }[] = [];
     const plain: { path: string; at: number }[] = [];
     for (let at = 0; at < paths.length; at++) {
       const path = paths[at];
@@ -711,6 +735,11 @@ export class FilePileStorage implements IPileStorage {
       const blockAt = blockIndex(path);
       if (blockAt !== undefined) {
         blocks.push({ i: blockAt, at });
+        continue;
+      }
+      const tagAt = tagChunkIndex(path);
+      if (tagAt !== undefined) {
+        tags.push({ i: tagAt, at });
         continue;
       }
       plain.push({ path, at });
@@ -748,9 +777,17 @@ export class FilePileStorage implements IPileStorage {
       }
     }
     if (blocks.length > 0) {
-      const [, st] = await this.#readBlocks(blocks, out);
+      const [, st] = await this.#readPacked(blockFile, blocks, out);
       if (st !== Status.Success) {
         for (const item of blocks) {
+          if (out[item.at] === undefined) out[item.at] = err(st);
+        }
+      }
+    }
+    if (tags.length > 0) {
+      const [, st] = await this.#readPacked(tagFile, tags, out);
+      if (st !== Status.Success) {
+        for (const item of tags) {
           if (out[item.at] === undefined) out[item.at] = err(st);
         }
       }

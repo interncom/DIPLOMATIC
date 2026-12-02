@@ -611,6 +611,90 @@ Deno.test("FilePileStorage loads column chunks and a pile", async () => {
   }
 });
 
+Deno.test("FilePileStorage stores tag chunks in one file", async () => {
+  const [dir, store] = await fresh();
+  try {
+    const first = new Uint8Array([1, 2, 3, 4]);
+    const second = new Uint8Array([5, 6]);
+    assertEquals(
+      await store.writeMany([
+        ["tags00000000.tag", first],
+        ["tags00000001.tag", second],
+      ]),
+      [undefined, Status.Success],
+    );
+    assertEquals(await names(dir), ["tags"]);
+    assertEquals(await store.read("tags00000000.tag"), [
+      first,
+      Status.Success,
+    ]);
+    assertEquals(await store.read("tags00000001.tag"), [
+      second,
+      Status.Success,
+    ]);
+    assertEquals(await store.read("tags00000002.tag"), [
+      undefined,
+      Status.NotFound,
+    ]);
+
+    // A same-length rewrite keeps the file. The tail grows by the new bytes.
+    const size = (await Deno.stat(`${dir}/tags`)).size;
+    const replaced = new Uint8Array([9, 8, 7, 6]);
+    assertEquals(
+      await store.write("tags00000000.tag", replaced),
+      [undefined, Status.Success],
+    );
+    assertEquals((await Deno.stat(`${dir}/tags`)).size, size);
+    const grown = new Uint8Array([5, 6, 7]);
+    assertEquals(
+      await store.write("tags00000001.tag", grown),
+      [undefined, Status.Success],
+    );
+    assertEquals((await Deno.stat(`${dir}/tags`)).size, size + 1);
+    assertEquals(await store.read("tags00000000.tag"), [
+      replaced,
+      Status.Success,
+    ]);
+    assertEquals(await store.read("tags00000001.tag"), [
+      grown,
+      Status.Success,
+    ]);
+
+    // A chunk that outgrows its span is appended. The other chunk stays.
+    const moved = new Uint8Array([1, 2, 3, 4, 5]);
+    const before = (await Deno.stat(`${dir}/tags`)).size;
+    assertEquals(
+      await store.write("tags00000000.tag", moved),
+      [undefined, Status.Success],
+    );
+    assertEquals(
+      (await Deno.stat(`${dir}/tags`)).size,
+      before + moved.length,
+    );
+    assertEquals(await store.read("tags00000000.tag"), [
+      moved,
+      Status.Success,
+    ]);
+    assertEquals(await store.read("tags00000001.tag"), [
+      grown,
+      Status.Success,
+    ]);
+    assertEquals(
+      (await store.write("tags00000003.tag", new Uint8Array([1])))[1],
+      Status.InvalidParam,
+    );
+    assertEquals(
+      await store.readMany(["tags00000001.tag", "tags00000000.tag"]),
+      [
+        [grown, Status.Success],
+        [moved, Status.Success],
+      ],
+    );
+  } finally {
+    await drop(dir);
+  }
+});
+
 Deno.test("FilePileStorage stores body blocks in one file", async () => {
   const [dir, store] = await fresh();
   try {
@@ -753,6 +837,8 @@ Deno.test("PileDB saveDirty round-trips through FilePileStorage", async () => {
     assertEquals((await names(dir)).includes("eidorder.ord"), false);
     assertEquals((await names(dir)).includes("block00000000.blk"), false);
     assertEquals((await names(dir)).includes("blocks"), true);
+    assertEquals((await names(dir)).includes("tags00000000.tag"), false);
+    assertEquals((await names(dir)).includes("tags"), true);
     assertEquals(await store.read("gen"), [
       new Uint8Array([2, 0, 0, 0]),
       Status.Success,

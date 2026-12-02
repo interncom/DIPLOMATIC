@@ -58,7 +58,7 @@ When given a general piece of feedback — a rule that should apply beyond the e
 
 ## Pile files
 
-Callers name each chunk as its own path. IndexedDB keeps one row per path, including one row per body block. Packing several of those paths into one file (`columns`, `blocks`) is an optimization for a filesystem-like store. Do not fold IndexedDB rows that way.
+Callers name each chunk as its own path. IndexedDB keeps one row per path, including one row per body block. Packing several of those paths into one file (`columns`, `blocks`, `tags`) is an optimization for a filesystem-like store. Do not fold IndexedDB rows that way.
 
 ## Types
 

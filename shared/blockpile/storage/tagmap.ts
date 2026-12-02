@@ -95,6 +95,20 @@ export function tagChunkPath(name: string, i: number): ValStat<string> {
   return ok(`${name}${i.toString().padStart(tagNameWidth, "0")}.tag`);
 }
 
+// tagChunkIndex returns the index in a tags chunk path, or undefined otherwise.
+export function tagChunkIndex(path: string): number | undefined {
+  const head = "tags";
+  const tail = ".tag";
+  if (!path.startsWith(head) || !path.endsWith(tail)) return undefined;
+  const digits = path.slice(head.length, path.length - tail.length);
+  if (digits.length !== tagNameWidth) return undefined;
+  for (let c = 0; c < digits.length; c++) {
+    const n = digits.charCodeAt(c);
+    if (n < 48 || n > 57) return undefined;
+  }
+  return Number(digits);
+}
+
 // tagFiles returns the named chunks and the count file.
 // Undefined writes every chunk. An empty list writes only the count.
 export function tagFiles(

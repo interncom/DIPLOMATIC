@@ -33,7 +33,7 @@ An ent cap of 1,048,576 matches the tag map. One ent holds at most 255 tag codes
 
 **BlockMap.** Eid index to `[block, entry]`. An index with no body is `0xffffffff`. `get` of a missing index is `undefined`.
 
-**TagMap.** One run-length bitmap per tag code. A binary search on the run lengths finds whether an ent index carries that code. `getTags` searches each tag and returns the codes in ascending order. `setTags` extends through the ent it writes. The gap has no tags.
+**TagMap.** A posting list: ent to tag codes, and tag code to ents. Tagged ents and their codes sit in one buffer, in ent order. An ent with no codes has no slot. `setTags` extends through the ent it writes. The gap has no tags.
 
 ## Apply
 
@@ -58,6 +58,6 @@ Three structures are rebuilt in memory and are not required for that scan:
 
 - `BytesDict` builds a key and a map entry per eid.
 - `StrDict` decodes each type and tag name into its map.
-- `TagMap` reads each tag's run lengths.
+- `TagMap` rebuilds the posting lists.
 
 Those maps can wait until a lookup by eid or by tag needs them. That split is how a cold load stays a buffer read plus a column scan, rather than a pass that materializes every ent before the first row can render.

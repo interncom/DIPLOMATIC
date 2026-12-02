@@ -8,6 +8,9 @@ import {
   putU32,
   readU32,
   readU64,
+  readVarU32,
+  readWidth,
+  uvar,
   varU32MaxBytes,
   word4,
   words4,
@@ -17,9 +20,10 @@ import {
   Column,
   unsetClk,
 } from "../../../shared/blockpile/column.ts";
+import { tagIdxBytes } from "../../../shared/blockpile/consts.ts";
 import { type Ent, noneIdx, PileDB } from "../../../shared/blockpile/piledb.ts";
 import { StrDict } from "../../../shared/blockpile/strdict.ts";
-import { TagMap } from "../../../shared/blockpile/tagmap.ts";
+import { tagChunkSlots, TagMap } from "../../../shared/blockpile/tagmap.ts";
 import {
   blockCodec,
   blockFilePath,
@@ -37,6 +41,7 @@ import {
 } from "../../../shared/blockpile/storage/strdict.ts";
 import {
   loadTags,
+  tagChunkPath,
   tagCountPath,
 } from "../../../shared/blockpile/storage/tagmap.ts";
 import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
@@ -594,6 +599,31 @@ function brandEid(raw: Uint8Array): EntityID {
   return take(makeEID(obj), "eid");
 }
 
+// codesAt returns ent i's tag codes in a chunk of n ents.
+function codesAt(file: Uint8Array, n: number, i: number): number[] {
+  const width = tagIdxBytes;
+  const count = readWidth(file, i * width, width);
+  if (count === 0) return [];
+  let skip = 0;
+  for (let e = 0; e < i; e++) skip += readWidth(file, e * width, width);
+  const lenAt = readVarU32(file, n * width);
+  if (lenAt < 0) throw new Error("tag");
+  const len = uvar[0] ?? 0;
+  const raw = file.subarray(lenAt, lenAt + len);
+  let q = 0;
+  for (let s = 0; s < skip; s++) {
+    q = readVarU32(raw, q);
+    if (q < 0) throw new Error("tag");
+  }
+  const out: number[] = [];
+  for (let c = 0; c < count; c++) {
+    q = readVarU32(raw, q);
+    if (q < 0) throw new Error("tag");
+    out.push(uvar[0] ?? 0);
+  }
+  return out;
+}
+
 // namesOf resolves tag codes. No codes means the ent has no tags.
 function namesOf(dict: StrDict, codes: number[]): string[] | undefined {
   if (codes.length === 0) return undefined;
@@ -636,6 +666,15 @@ async function materialize(
     if (!blockIds.includes(coords[0])) blockIds.push(coords[0]);
   }
   for (const id of blockIds) paths.push(take(blockFilePath(id), "block"));
+  const per = tagChunkSlots();
+  const tagIds: number[] = [];
+  if (tags === undefined) {
+    for (const rank of ranks) {
+      const id = Math.floor(rank.idx / per);
+      if (!tagIds.includes(id)) tagIds.push(id);
+    }
+    for (const id of tagIds) paths.push(take(tagChunkPath("tags", id), "tag"));
+  }
   const got = await store.readMany(paths);
   const tail = openEidChunk(slot(got, 0, "eid"));
   const width = tail.lens[0];
@@ -682,15 +721,18 @@ async function materialize(
     if (bst !== Status.Success || block === undefined) throw new Error("block");
     blocks.set(id, block);
   }
-  // A type query has not loaded the bitmap yet. A tag query already has it.
-  let held = tags;
-  if (held === undefined) {
-    const cntPath = take(tagCountPath("tags"), "cnt");
-    const cnt = take(await store.read(cntPath), "cnt");
-    held = take(await loadTags(store, "tags", cnt), "tags");
+  const tagFiles = new Map<number, Uint8Array>();
+  if (tags === undefined) {
+    const at = 1 + blockIds.length;
+    for (let i = 0; i < tagIds.length; i++) {
+      const id = tagIds[i];
+      if (id === undefined) throw new Error("tag");
+      tagFiles.set(id, slot(got, at + i, "tag"));
+    }
   }
 
   // Build each ent from its eid, head, tags, and body.
+  const tagChunks = heads.num === 0 ? 0 : Math.floor((heads.num - 1) / per) + 1;
   const out: Ent[] = [];
   for (const rank of ranks) {
     const coords = map.get(rank.idx);
@@ -714,7 +756,17 @@ async function materialize(
       if (parent === undefined) throw new Error("pid");
       pid = eidOf(parent, pidx);
     }
-    const tagNames = namesOf(tagDict, held.getTags(rank.idx) ?? []);
+    let tagNames: string[] | undefined;
+    if (tags !== undefined) {
+      tagNames = namesOf(tagDict, tags.getTags(rank.idx) ?? []);
+    } else {
+      const id = Math.floor(rank.idx / per);
+      const file = tagFiles.get(id);
+      if (file === undefined) throw new Error("tag");
+      const n = id + 1 === tagChunks ? heads.num - id * per : per;
+      const local = rank.idx - id * per;
+      tagNames = namesOf(tagDict, codesAt(file, n, local));
+    }
     const ent: Ent = {
       eid: eidOf(chunk, rank.idx),
       type,

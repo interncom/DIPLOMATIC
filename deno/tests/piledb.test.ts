@@ -7,7 +7,7 @@ import {
 import { bytesEqual } from "../../shared/binary.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { readU32 } from "../../shared/blockpile/bytes.ts";
-import { unsetClk } from "../../shared/blockpile/column.ts";
+import { colChunkBytes, unsetClk } from "../../shared/blockpile/column.ts";
 import { noneIdx, PileDB } from "../../shared/blockpile/piledb.ts";
 import {
   IPileStorage,
@@ -100,7 +100,7 @@ Deno.test("PileDB apply stores a head, then updates it in place", async () => {
   assertEquals(db.eids.idx(eid), 0);
   assertEquals(db.crds.getNum(0), 1_000);
   assertEquals(db.upds.getNum(0), 1_005);
-  assertEquals(db.pids.getNum(0), noneIdx);
+  assertEquals(db.pids.numAt(0), noneIdx);
   assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
   assertEquals(db.ctrs.getNum(0), 1);
   assertEquals(db.tags.getTags(0)?.map((c) => db.tagDict.get(c)), ["a", "b"]);
@@ -163,7 +163,7 @@ Deno.test("PileDB apply keeps a tombstone and drops a stale mutate", async () =>
   assertEquals(deleted.stats, [Status.Success]);
   assertEquals([...deleted.types], ["note"]);
   assertEquals(db.typs.getNum(0), noneIdx);
-  assertEquals(db.pids.getNum(0), noneIdx);
+  assertEquals(db.pids.numAt(0), noneIdx);
   assertEquals(db.crds.getNum(0), 2_000);
   assertEquals(db.upds.getNum(0), 2_010);
   assertEquals(db.ctrs.getNum(0), 2);
@@ -243,7 +243,7 @@ Deno.test("PileDB apply interns a new pid and spills a full block", async () => 
   assertEquals(db.typs.getNum(1), noneIdx);
   assertEquals(db.crds.getNum(1), unsetClk);
   assertEquals(db.upds.getNum(1), unsetClk);
-  assertEquals(db.ctrs.getNum(1), noneIdx);
+  assertEquals(db.ctrs.getNum(1), 0);
   assertEquals(db.tags.getTags(1), undefined);
   assertEquals(db.blocks[0]?.num, 2);
   assertEquals(db.crds.num, 2);
@@ -757,10 +757,10 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
   assertEquals(loaded.typs.getNum(loaded.eids.idx(parent) ?? -1), noneIdx);
   assertEquals(loaded.crds.getNum(loaded.eids.idx(parent) ?? -1), unsetClk);
   assertEquals(loaded.upds.getNum(loaded.eids.idx(parent) ?? -1), unsetClk);
-  assertEquals(loaded.ctrs.getNum(loaded.eids.idx(parent) ?? -1), noneIdx);
+  assertEquals(loaded.ctrs.getNum(loaded.eids.idx(parent) ?? -1), 0);
   assertEquals(loaded.pids.blank, noneIdx);
   assertEquals(loaded.typs.blank, noneIdx);
-  assertEquals(loaded.ctrs.blank, noneIdx);
+  assertEquals(loaded.ctrs.blank, 0);
   assertEquals(loaded.crds.blank, unsetClk);
   assertEquals(loaded.upds.blank, unsetClk);
 
@@ -916,7 +916,6 @@ const headFiles = [
   "eids00000000.eid",
   "leaf00000000.ord",
   "pids.cnt",
-  "pids00000000.col",
   "strdict-tag.str",
   "strdict-typ.str",
   "tags.cnt",
@@ -1021,14 +1020,13 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   const crdsCnt = store.files.get("crds.cnt");
   const typsFile = store.files.get("typs00000000.col");
   const typsCnt = store.files.get("typs.cnt");
-  const pidsFile = store.files.get("pids00000000.col");
   const pidsCnt = store.files.get("pids.cnt");
   const updsFile = store.files.get("upds00000000.col");
   const ctrsFile = store.files.get("ctrs00000000.col");
   if (
     crdsFile === undefined || crdsCnt === undefined || typsFile === undefined ||
-    typsCnt === undefined || pidsFile === undefined || pidsCnt === undefined ||
-    updsFile === undefined || ctrsFile === undefined
+    typsCnt === undefined || pidsCnt === undefined || updsFile === undefined ||
+    ctrsFile === undefined
   ) {
     throw new Error("cols");
   }
@@ -1045,7 +1043,7 @@ Deno.test("saveDirty writes changed files and keeps the save counter", async () 
   assertStrictEquals(store.files.get("crds.cnt"), crdsCnt);
   assertStrictEquals(store.files.get("typs00000000.col"), typsFile);
   assertStrictEquals(store.files.get("typs.cnt"), typsCnt);
-  assertStrictEquals(store.files.get("pids00000000.col"), pidsFile);
+  assertEquals(store.files.get("pids00000000.col"), undefined);
   assertStrictEquals(store.files.get("pids.cnt"), pidsCnt);
   assertEquals(store.files.get("upds00000000.col") !== updsFile, true);
   assertEquals(store.files.get("ctrs00000000.col") !== ctrsFile, true);
@@ -1151,6 +1149,259 @@ Deno.test("saveDirty after clear writes the heads and leaves old blocks", async 
   const [ent, st] = await loaded.getEnt(eid);
   assertEquals(st, Status.Success);
   assertEquals(ent, undefined);
+});
+
+Deno.test("saveDirty leaves a blank counter and parent tail unstored", async () => {
+  const db = new PileDB();
+  const store = new MemPileStorage();
+  const first = eidAt(1, 1_000);
+  const second = eidAt(2, 2_000);
+  const gone = eidAt(3, 3_000);
+  assertEquals(
+    (await db.apply([{
+      eid: first,
+      off: 1,
+      ctr: 1,
+      type: "note",
+      body: new Uint8Array([1]),
+    }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.pids.num, 0);
+  assertEquals(db.ctrs.num, 1);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  const ctrsFile = store.files.get("ctrs00000000.col");
+  const ctrsCnt = store.files.get("ctrs.cnt");
+  const pidsCnt = store.files.get("pids.cnt");
+  if (
+    ctrsFile === undefined || ctrsCnt === undefined || pidsCnt === undefined
+  ) {
+    throw new Error("cols");
+  }
+  assertEquals(store.files.get("pids00000000.col"), undefined);
+
+  // A later insert whose counter is 0 and whose parent is absent stays inferred.
+  assertEquals(
+    (await db.apply([{
+      eid: second,
+      off: 0,
+      ctr: 0,
+      type: "note",
+      body: new Uint8Array([2]),
+    }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.ctrs.num, 1);
+  assertEquals(db.pids.num, 0);
+  assertEquals(db.ctrs.numAt(1), 0);
+  assertEquals(db.pids.numAt(1), noneIdx);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("ctrs00000000.col"), ctrsFile);
+  assertStrictEquals(store.files.get("ctrs.cnt"), ctrsCnt);
+  assertStrictEquals(store.files.get("pids.cnt"), pidsCnt);
+  const [live, liveSt] = await db.getEnt(second);
+  assertEquals(liveSt, Status.Success);
+  assertEquals(live?.ctr, 0);
+  assertEquals(live?.pid, undefined);
+
+  // A delete of an unseen eid infers the absent type and the zero counter.
+  assertEquals(
+    (await db.apply([{ eid: gone, off: 4, ctr: 0 }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.typs.num, 2);
+  assertEquals(db.ctrs.num, 1);
+  const [tomb, tombSt] = await db.getRow(gone);
+  assertEquals(tombSt, Status.Success);
+  if (tomb === undefined || "type" in tomb) throw new Error("tomb");
+  assertEquals(tomb.ctr, 0);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("ctrs00000000.col"), ctrsFile);
+
+  // Raising that counter stores it and keeps the earlier counter.
+  assertEquals(
+    (await db.apply([{
+      eid: second,
+      off: 3,
+      ctr: 2,
+      type: "note",
+      body: new Uint8Array([3]),
+    }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.ctrs.num, 2);
+  assertEquals(db.ctrs.getNum(0), 1);
+  assertEquals(db.ctrs.getNum(1), 2);
+  assertEquals(db.ctrs.numAt(2), 0);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertEquals(store.files.get("ctrs00000000.col") !== ctrsFile, true);
+
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  assertEquals(loaded.ctrs.num, 2);
+  assertEquals(loaded.ctrs.blank, 0);
+  assertEquals(loaded.pids.num, 0);
+  const [back, backSt] = await loaded.getEnt(second);
+  assertEquals(backSt, Status.Success);
+  assertEquals(back?.ctr, 2);
+  assertEquals(back?.pid, undefined);
+  const [firstEnt, firstSt] = await loaded.getEnt(first);
+  assertEquals(firstSt, Status.Success);
+  assertEquals(firstEnt?.ctr, 1);
+  const [backTomb, backTombSt] = await loaded.getRow(gone);
+  assertEquals(backTombSt, Status.Success);
+  if (backTomb === undefined || "type" in backTomb) throw new Error("tomb");
+  assertEquals(backTomb.ctr, 0);
+});
+
+Deno.test("saveDirty stores a blank column chunk when the next value lands past it", async () => {
+  const db = new PileDB();
+  const store = new MemPileStorage();
+  const per = colChunkBytes / 4;
+  const body = new Uint8Array([1]);
+  const prefix = [];
+  for (let i = 0; i < per; i++) {
+    prefix.push({
+      eid: eidAt(i + 1, 1_000),
+      off: 0,
+      ctr: 1,
+      type: "note",
+      body,
+    });
+  }
+  assertEquals(
+    (await db.apply(prefix)).stats.every((s) => s === Status.Success),
+    true,
+  );
+
+  // These stay inferred, so the counter column still ends on the chunk boundary.
+  const quiet = [];
+  for (let i = per; i < per * 2 + 4; i++) {
+    quiet.push({
+      eid: eidAt(i + 1, 1_000),
+      off: 0,
+      ctr: 0,
+      type: "note",
+      body,
+    });
+  }
+  assertEquals(
+    (await db.apply(quiet)).stats.every((s) => s === Status.Success),
+    true,
+  );
+  assertEquals(db.ctrs.num, per);
+  assertEquals(db.pids.num, 0);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  const ctr0 = store.files.get("ctrs00000000.col");
+  const pidsCnt = store.files.get("pids.cnt");
+  if (ctr0 === undefined || pidsCnt === undefined) throw new Error("ctr0");
+  assertEquals(ctr0.byteLength, colChunkBytes);
+  assertEquals(store.files.get("ctrs00000001.col"), undefined);
+
+  // The value sits at slot 4 of the chunk after a full chunk of blanks.
+  const at = per * 2 + 4;
+  const parent = prefix[0]?.eid;
+  if (parent === undefined) throw new Error("parent");
+  assertEquals(
+    (await db.apply([{
+      eid: eidAt(at + 1, 1_000),
+      off: 2,
+      ctr: 9,
+      type: "note",
+      pid: parent,
+      body,
+    }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.ctrs.num, at + 1);
+  assertEquals(db.ctrs.getNum(per), 0);
+  assertEquals(db.ctrs.getNum(per * 2 - 1), 0);
+  assertEquals(db.ctrs.getNum(per * 2 + 3), 0);
+  assertEquals(db.ctrs.getNum(at), 9);
+  assertEquals(db.pids.getNum(per), noneIdx);
+  assertEquals(db.pids.getNum(per * 2 - 1), noneIdx);
+  assertEquals(db.pids.getNum(at), 0);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("ctrs00000000.col"), ctr0);
+  const ctr1 = store.files.get("ctrs00000001.col");
+  const ctr2 = store.files.get("ctrs00000002.col");
+  const pid0 = store.files.get("pids00000000.col");
+  const pid1 = store.files.get("pids00000001.col");
+  const pid2 = store.files.get("pids00000002.col");
+  if (
+    ctr1 === undefined || ctr2 === undefined || pid0 === undefined ||
+    pid1 === undefined || pid2 === undefined
+  ) throw new Error("gap");
+  assertEquals(ctr1.byteLength, colChunkBytes);
+  assertEquals(ctr2.byteLength, 20);
+  assertEquals(pid0.byteLength, colChunkBytes);
+  assertEquals(pid1.byteLength, colChunkBytes);
+  assertEquals(pid2.byteLength, 20);
+  for (let i = 0; i < ctr1.byteLength; i++) {
+    if (ctr1[i] !== 0) throw new Error("ctr blank");
+  }
+  for (let i = 0; i < 16; i++) {
+    if (ctr2[i] !== 0) throw new Error("ctr tail");
+  }
+  assertEquals(readU32(ctr2, 16), 9);
+  for (let i = 0; i < pid0.byteLength; i++) {
+    if (pid0[i] !== 0xff) throw new Error("pid blank");
+  }
+  for (let i = 0; i < pid1.byteLength; i++) {
+    if (pid1[i] !== 0xff) throw new Error("pid blank");
+  }
+  for (let i = 0; i < 16; i++) {
+    if (pid2[i] !== 0xff) throw new Error("pid tail");
+  }
+  assertEquals(readU32(pid2, 16), 0);
+
+  // A blank after that value does not rewrite the chunks it just filled.
+  const ctrsCnt = store.files.get("ctrs.cnt");
+  if (ctrsCnt === undefined) throw new Error("cnt");
+  assertEquals(
+    (await db.apply([{
+      eid: eidAt(at + 2, 1_000),
+      off: 0,
+      ctr: 0,
+      type: "note",
+      body,
+    }])).stats,
+    [Status.Success],
+  );
+  assertEquals(db.ctrs.num, at + 1);
+  assertEquals(db.pids.num, at + 1);
+  assertEquals(db.ctrs.numAt(at + 1), 0);
+  assertEquals(db.pids.numAt(at + 1), noneIdx);
+  assertEquals(await db.saveDirty(store), [undefined, Status.Success]);
+  assertStrictEquals(store.files.get("ctrs00000000.col"), ctr0);
+  assertStrictEquals(store.files.get("ctrs00000001.col"), ctr1);
+  assertStrictEquals(store.files.get("ctrs00000002.col"), ctr2);
+  assertStrictEquals(store.files.get("ctrs.cnt"), ctrsCnt);
+  assertStrictEquals(store.files.get("pids00000000.col"), pid0);
+  assertStrictEquals(store.files.get("pids00000001.col"), pid1);
+  assertStrictEquals(store.files.get("pids00000002.col"), pid2);
+
+  const loaded = new PileDB();
+  assertEquals(await loaded.load(store), [undefined, Status.Success]);
+  assertEquals(loaded.ctrs.num, at + 1);
+  assertEquals(loaded.pids.num, at + 1);
+  assertEquals(loaded.ctrs.getNum(0), 1);
+  assertEquals(loaded.ctrs.getNum(per), 0);
+  assertEquals(loaded.ctrs.getNum(per * 2 - 1), 0);
+  assertEquals(loaded.ctrs.getNum(at), 9);
+  assertEquals(loaded.ctrs.numAt(at + 1), 0);
+  assertEquals(loaded.pids.getNum(0), noneIdx);
+  assertEquals(loaded.pids.getNum(per * 2 + 3), noneIdx);
+  assertEquals(loaded.pids.getNum(at), 0);
+  assertEquals(loaded.pids.numAt(at + 1), noneIdx);
+  const [ent, st] = await loaded.getEnt(eidAt(at + 1, 1_000));
+  assertEquals(st, Status.Success);
+  assertEquals(ent?.ctr, 9);
+  assertEquals(ent?.pid, parent);
+  const [mid, midSt] = await loaded.getEnt(eidAt(per + 1, 1_000));
+  assertEquals(midSt, Status.Success);
+  assertEquals(mid?.ctr, 0);
+  assertEquals(mid?.pid, undefined);
 });
 
 Deno.test("PileDB rebuilds the eid key order when eidOrder is false", async () => {

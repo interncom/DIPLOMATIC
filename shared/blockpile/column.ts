@@ -32,6 +32,7 @@ export function colChunkSlots(width: number): number {
 // Slot i belongs to eid index i. Slots may repeat.
 // width is the byte length of one slot.
 // blank is the number a gap slot holds when setNum extends the column. Zero leaves the bytes unset.
+// An index past the stored slots reads as blank. setNum leaves that tail unstored.
 // The saved form is the packed slots.
 export class Column {
   // buf holds the packed slots. Spare bytes past num are unused.
@@ -179,6 +180,15 @@ export class Column {
     return undefined;
   }
 
+  // numAt returns the number at i. An index past the stored slots is blank.
+  numAt(i: number): number | undefined {
+    const n = this.getNum(i);
+    if (n !== undefined) return n;
+    if (!Number.isInteger(i) || i < 0) return undefined;
+    if (this.width !== 4 && this.width !== 8) return undefined;
+    return this.blank;
+  }
+
   // setNum writes n at i, extending through i. The gap is blank. A bad i is OutOfBounds.
   setNum(i: number, n: number): ValStat<number> {
     if (!Number.isInteger(i) || i < 0) return err(Status.OutOfBounds);
@@ -192,8 +202,9 @@ export class Column {
       return err(Status.InvalidParam);
     }
 
-    // The slot already holds n, so the chunk stays clean.
-    if (i < this.#num && this.getNum(i) === n) return ok(i);
+    // A stored slot, or the blank inferred past the tail, already holds n.
+    const held = i < this.#num ? this.getNum(i) : this.blank;
+    if (held === n) return ok(i);
 
     // Extend through i, then write n over that slot.
     const st = this.#cover(i + 1);

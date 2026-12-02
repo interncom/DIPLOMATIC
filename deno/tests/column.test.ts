@@ -1,7 +1,11 @@
 // Column stores fixed-width slots, and its codec stores them packed.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { colChunkBytes, Column } from "../../shared/blockpile/column.ts";
+import {
+  colChunkBytes,
+  Column,
+  unsetClk,
+} from "../../shared/blockpile/column.ts";
 import { Decoder, encodeStruct } from "../../shared/codec.ts";
 import { columnCodec } from "../../shared/codecs/column.ts";
 import { Status } from "../../shared/consts.ts";
@@ -241,4 +245,95 @@ Deno.test("Column chunks packed slots at the chunk size", () => {
   assertEquals(exact.takeDirty(), [0]);
   assertEquals(exact.cover(per + 1), Status.Success);
   assertEquals(exact.takeDirty(), [1]);
+
+  // A blank past the stored tail is inferred, so the chunk stays clean.
+  const tail = new Column(4, 0xffffffff);
+  assertEquals(tail.setNum(0, 1), [0, Status.Success]);
+  assertEquals(tail.takeDirty(), [0]);
+  assertEquals(tail.setNum(3, 0xffffffff), [3, Status.Success]);
+  assertEquals(tail.num, 1);
+  assertEquals(tail.numAt(3), 0xffffffff);
+  assertEquals(tail.getNum(3), undefined);
+  assertEquals(tail.takeDirty(), []);
+  assertEquals(tail.setNum(2, 4), [2, Status.Success]);
+  assertEquals(tail.num, 3);
+  assertEquals(tail.getNum(1), 0xffffffff);
+  assertEquals(tail.getNum(2), 4);
+  assertEquals(tail.takeDirty(), [0]);
+});
+
+Deno.test("Column stores a whole blank chunk when the next value lands past it", () => {
+  const per = colChunkBytes / 4;
+  const col = new Column(4, 0);
+  // Chunk 0 ends on the boundary. Its bytes must stay put.
+  assertEquals(col.setNum(per - 1, 1), [per - 1, Status.Success]);
+  assertEquals(col.takeDirty(), [0]);
+  const head = col.chunkBytes(0);
+  if (head === undefined) throw new Error("head");
+  const kept = new Uint8Array(head);
+
+  // One full chunk of blanks, then a value at slot 4 of the chunk after that.
+  const at = per * 2 + 4;
+  assertEquals(col.setNum(at, 9), [at, Status.Success]);
+  assertEquals(col.num, at + 1);
+  assertEquals(col.chunkCount, 3);
+  assertEquals(col.chunkBytes(0), kept);
+  assertEquals(col.chunkBytes(1)?.byteLength, colChunkBytes);
+  assertEquals(col.chunkBytes(2)?.byteLength, 20);
+  assertEquals(col.getNum(per), 0);
+  assertEquals(col.getNum(per * 2 - 1), 0);
+  assertEquals(col.getNum(per * 2 + 3), 0);
+  assertEquals(col.getNum(at), 9);
+  assertEquals(col.numAt(at + 9), 0);
+  assertEquals(col.getNum(at + 9), undefined);
+  assertEquals(col.takeDirty(), [1, 2]);
+
+  // A value inside the blank chunk dirties only that chunk.
+  assertEquals(col.setNum(per + 2, 4), [per + 2, Status.Success]);
+  assertEquals(col.getNum(per + 1), 0);
+  assertEquals(col.getNum(per + 2), 4);
+  assertEquals(col.getNum(per + 3), 0);
+  assertEquals(col.takeDirty(), [1]);
+  assertEquals(col.setNum(per + 3, 0), [per + 3, Status.Success]);
+  assertEquals(col.takeDirty(), []);
+
+  // The same gap, with the value in the first slot of the next chunk.
+  const edge = new Column(4, 0);
+  assertEquals(edge.setNum(per, 3), [per, Status.Success]);
+  assertEquals(edge.chunkCount, 2);
+  assertEquals(edge.chunkBytes(0)?.byteLength, colChunkBytes);
+  assertEquals(edge.chunkBytes(1)?.byteLength, 4);
+  assertEquals(edge.getNum(per - 1), 0);
+  assertEquals(edge.getNum(per), 3);
+  assertEquals(edge.takeDirty(), [0, 1]);
+
+  // noneIdx fills every slot before the value, including two whole chunks.
+  const pids = new Column(4, 0xffffffff);
+  assertEquals(pids.setNum(at, 0), [at, Status.Success]);
+  assertEquals(pids.chunkBytes(0)?.byteLength, colChunkBytes);
+  assertEquals(pids.chunkBytes(1)?.byteLength, colChunkBytes);
+  assertEquals(pids.getNum(0), 0xffffffff);
+  assertEquals(pids.getNum(per * 2 - 1), 0xffffffff);
+  assertEquals(pids.getNum(per * 2 + 3), 0xffffffff);
+  assertEquals(pids.getNum(at), 0);
+  assertEquals(pids.numAt(at + 1), 0xffffffff);
+  const blank = pids.chunkBytes(1);
+  if (blank === undefined) throw new Error("blank");
+  for (let i = 0; i < blank.byteLength; i++) {
+    if (blank[i] !== 0xff) throw new Error("blank");
+  }
+  assertEquals(pids.takeDirty(), [0, 1, 2]);
+
+  // An 8-byte blank uses the same chunk split.
+  const wide = colChunkBytes / 8;
+  const times = new Column(8, unsetClk);
+  const late = wide + 3;
+  assertEquals(times.setNum(late, 5), [late, Status.Success]);
+  assertEquals(times.getNum(0), unsetClk);
+  assertEquals(times.getNum(wide - 1), unsetClk);
+  assertEquals(times.getNum(wide + 2), unsetClk);
+  assertEquals(times.getNum(late), 5);
+  assertEquals(times.chunkBytes(0)?.byteLength, colChunkBytes);
+  assertEquals(times.chunkBytes(1)?.byteLength, 32);
+  assertEquals(times.takeDirty(), [0, 1]);
 });

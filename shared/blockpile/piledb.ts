@@ -266,8 +266,8 @@ export class PileDB {
   pids = new Column(4, noneIdx);
   // typs holds each ent's type, as an index into typDict. A new slot is absent.
   typs = new Column(4, noneIdx);
-  // ctrs holds each ent's message counter, four bytes. A new slot is absent.
-  ctrs = new Column(4, noneIdx);
+  // ctrs holds each ent's message counter, four bytes. A new slot is 0.
+  ctrs = new Column(4, 0);
   // tags holds each ent's tag codes. A code is an index into tagDict.
   tags = new TagMap();
 
@@ -310,7 +310,7 @@ export class PileDB {
     this.upds = new Column(clkBytes, unsetClk);
     this.pids = new Column(4, noneIdx);
     this.typs = new Column(4, noneIdx);
-    this.ctrs = new Column(4, noneIdx);
+    this.ctrs = new Column(4, 0);
     this.tags = new TagMap();
     // Every head is dirty. Old block files and eid chunks stay.
     this.#dirty = freshDirtyFlags();
@@ -687,7 +687,7 @@ export class PileDB {
       { name: "upds", width: clkBytes, blank: unsetClk, count: updCnt },
       { name: "pids", width: 4, blank: noneIdx, count: pidCnt },
       { name: "typs", width: 4, blank: noneIdx, count: typCnt },
-      { name: "ctrs", width: 4, blank: noneIdx, count: ctrCnt },
+      { name: "ctrs", width: 4, blank: 0, count: ctrCnt },
     ]);
     if (colSt !== Status.Success) return err(colSt);
     if (cols.length !== 5) return err(Status.DatabaseError);
@@ -777,7 +777,7 @@ export class PileDB {
       const ms = this.upds.getNum(i);
       if (ms === undefined || ms === unsetClk) continue;
       const raw = this.eids.get(i);
-      const ctr = this.ctrs.getNum(i);
+      const ctr = this.ctrs.numAt(i);
 
       // A placed head with a broken eid or column is corrupt.
       if (
@@ -867,7 +867,7 @@ export class PileDB {
     const hits = this.pids.scan(idx4(pidx));
     const idxs: number[] = [];
     for (const e of hits) {
-      const typ = this.typs.getNum(e);
+      const typ = this.typs.numAt(e);
       if (typ === undefined) return err(Status.DatabaseError);
       if (typ === tidx) idxs.push(e);
     }
@@ -882,7 +882,7 @@ export class PileDB {
       const ents = this.tags.getEnts(code);
       if (ents === undefined) continue;
       for (const e of ents) {
-        const typ = this.typs.getNum(e);
+        const typ = this.typs.numAt(e);
         if (typ === undefined) return err(Status.DatabaseError);
         if (typ !== tidx || seen.has(e)) continue;
         seen.add(e);
@@ -995,8 +995,8 @@ export class PileDB {
     if (blen === undefined) return err(Status.DatabaseError);
 
     // Read the head. Updated at is written last, so a placed body has it.
-    const ctr = this.ctrs.getNum(eidx);
-    const typIdx = this.typs.getNum(eidx);
+    const ctr = this.ctrs.numAt(eidx);
+    const typIdx = this.typs.numAt(eidx);
     if (updated === undefined || ctr === undefined || typIdx === undefined) {
       return err(Status.DatabaseError);
     }
@@ -1016,7 +1016,7 @@ export class PileDB {
     }
 
     // Read the parent eid. noneIdx means the parent is absent.
-    const pidx = this.pids.getNum(eidx);
+    const pidx = this.pids.numAt(eidx);
     if (pidx === undefined) return err(Status.DatabaseError);
     let pid: EntityID | undefined;
     if (pidx !== noneIdx) {
@@ -1089,13 +1089,13 @@ export class PileDB {
       return Status.NoChange;
     }
     if (prevUpd !== undefined && prevUpd !== unsetClk && updated === prevUpd) {
-      const prevCtr = this.ctrs.getNum(eidx);
+      const prevCtr = this.ctrs.numAt(eidx);
       if (prevCtr !== undefined && op.ctr <= prevCtr) return Status.NoChange;
     }
 
     // Record prev typ (if any), before we update it.
     // We'll use this at the end to signal which types need UI updates.
-    const prevTypIdx = this.typs.getNum(eidx);
+    const prevTypIdx = this.typs.numAt(eidx);
     const prevTyp = this.typDict.get(prevTypIdx);
 
     // Handle mutation.

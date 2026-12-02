@@ -3,20 +3,22 @@
 // A chunk path such as crds00000000.col is one page in columns. A count
 // path such as upds.cnt is the slot count in that column's index record.
 // The save counter gen is the u32 in that file's trailer. The block map
-// blockmap-bodies.map is a span in that same file. The page bytes and the
-// index are described in colpack.ts. Body blocks, eid files, and tag chunk
-// files stay one file per path. The name columns is reserved so a pile path
-// cannot overwrite that file. The directory is synced when this batch
-// creates a file.
+// blockmap-bodies.map and the eid order file eidorder.ord are spans in
+// that same file. The page bytes and the index are described in colpack.ts.
+// Body blocks, eid chunks, leaf groups, and tag chunks stay one file per
+// path. The name columns is reserved so a pile path cannot overwrite that
+// file. The directory is synced when this batch creates a file.
 
 import { putU32, readU32 } from "../../../shared/blockpile/bytes.ts";
 import {
   colChunkRef,
   ColCount,
   colCountRef,
+  ColMap,
   ColPack,
   colPackMagic,
   colPackMapMax,
+  colPackOrderMax,
   colPackTailBytes,
   ColPut,
   ColSpot,
@@ -39,6 +41,9 @@ const genFile = "gen";
 
 // mapFile is the bodies block map. Its bytes live in the column payload.
 const mapFile = "blockmap-bodies.map";
+
+// orderFile is the stitch plan and leaf directory. Its bytes live in columns.
+const orderFile = "eidorder.ord";
 
 // pathOk reports whether path is one pile filename.
 function pathOk(path: string): boolean {
@@ -194,13 +199,25 @@ function genBytes(gen: number): Uint8Array {
   return buf;
 }
 
-// mapView returns the stored block map. A missing map is NotFound.
-function mapView(file: Uint8Array, pack: ColPack): ValStat<Uint8Array> {
-  const map = pack.map;
-  if (map === undefined) return err(Status.NotFound);
-  if (map.len === 0) return ok(new Uint8Array(0));
-  if (map.off > file.byteLength - map.len) return err(Status.InvalidMessage);
-  return ok(file.subarray(map.off, map.off + map.len));
+// spanView returns one stored span. A missing span is NotFound.
+function spanView(
+  file: Uint8Array,
+  span: ColMap | undefined,
+): ValStat<Uint8Array> {
+  if (span === undefined) return err(Status.NotFound);
+  if (span.len === 0) return ok(new Uint8Array(0));
+  if (span.off > file.byteLength - span.len) return err(Status.InvalidMessage);
+  return ok(file.subarray(span.off, span.off + span.len));
+}
+
+// readSpanBytes reads one span from an open file. A missing span is NotFound.
+async function readSpanBytes(
+  fh: Deno.FsFile,
+  span: ColMap | undefined,
+): Promise<ValStat<Uint8Array>> {
+  if (span === undefined) return err(Status.NotFound);
+  if (span.len === 0) return ok(new Uint8Array(0));
+  return await readExact(fh, span.off, span.len);
 }
 
 // countOf returns the stored slot count. A missing count is NotFound.
@@ -216,7 +233,7 @@ function countOf(pack: ColPack, name: string): ValStat<Uint8Array> {
 }
 
 // FilePileStorage stores each pile path as a file in one directory.
-// Column pages, the block map, and the save counter share one file.
+// Column pages, the map, the eid order, and gen share one file.
 export class FilePileStorage implements IPileStorage {
   #chain: Promise<void> = Promise.resolve();
 
@@ -258,13 +275,14 @@ export class FilePileStorage implements IPileStorage {
     return run;
   }
 
-  // writeMany stores the batch. Columns, the map, and gen share one file.
+  // writeMany stores the batch. Columns, map, order, and gen share one file.
   async #writeMany(files: readonly PileFile[]): Promise<ValStat<void>> {
     const puts: ColPut[] = [];
     const counts: ColCount[] = [];
     const plain: PileFile[] = [];
     let gen: number | undefined;
     let map: Uint8Array | undefined;
+    let order: Uint8Array | undefined;
     for (const [path, bytes] of files) {
       if (!pathOk(path)) return err(Status.InvalidParam);
 
@@ -284,6 +302,16 @@ export class FilePileStorage implements IPileStorage {
         map = bytes;
         continue;
       }
+
+      // The eid order file is one span in the column file, not its own file.
+      if (path === orderFile) {
+        if (bytes.byteLength % 4 !== 0) return err(Status.InvalidMessage);
+        if (bytes.byteLength > colPackOrderMax) {
+          return err(Status.VarLimitExceeded);
+        }
+        order = bytes;
+        continue;
+      }
       const ref = colChunkRef(path);
       if (ref !== undefined) {
         puts.push({ name: ref.name, i: ref.i, bytes });
@@ -298,16 +326,16 @@ export class FilePileStorage implements IPileStorage {
       plain.push([path, bytes]);
     }
 
-    // Pages, counts, the map, and gen share one file.
+    // Pages, counts, the map, the order, and gen share one file.
     let made = false;
     if (
       puts.length > 0 || counts.length > 0 || gen !== undefined ||
-      map !== undefined
+      map !== undefined || order !== undefined
     ) {
       const [exists, est] = await fileExists(`${this.dir}/${colFile}`);
       if (est !== Status.Success) return err(est);
       if (!exists) made = true;
-      const [, st] = await this.#writeCols(puts, counts, gen, map);
+      const [, st] = await this.#writeCols(puts, counts, gen, map, order);
       if (st !== Status.Success) return err(st);
     }
     for (const [path, bytes] of plain) {
@@ -346,12 +374,13 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // writeCols stores pages, the map, counts, and gen in one file.
+  // writeCols stores pages, the map, the order, counts, and gen in one file.
   async #writeCols(
     puts: ColPut[],
     counts: readonly ColCount[],
     gen: number | undefined,
     map: Uint8Array | undefined,
+    order: Uint8Array | undefined,
   ): Promise<ValStat<void>> {
     const path = `${this.dir}/${colFile}`;
     let fh: Deno.FsFile;
@@ -363,7 +392,7 @@ export class FilePileStorage implements IPileStorage {
     try {
       const [pack, ist] = await readPack(fh);
       if (ist !== Status.Success) return err(ist);
-      const [plan, pst] = planColPack(pack, puts, counts, gen, map);
+      const [plan, pst] = planColPack(pack, puts, counts, gen, map, order);
       if (pst !== Status.Success) return err(pst);
       if (plan.kind === "inplace") {
         return await this.#putSpots(fh, plan.puts, plan.gen);
@@ -456,6 +485,7 @@ export class FilePileStorage implements IPileStorage {
     const counts: { name: string; at: number }[] = [];
     const gens: number[] = [];
     const maps: number[] = [];
+    const orders: number[] = [];
     const plain: { path: string; at: number }[] = [];
     for (let at = 0; at < paths.length; at++) {
       const path = paths[at];
@@ -471,6 +501,10 @@ export class FilePileStorage implements IPileStorage {
         maps.push(at);
         continue;
       }
+      if (path === orderFile) {
+        orders.push(at);
+        continue;
+      }
       const ref = colChunkRef(path);
       if (ref !== undefined) {
         want.push({ name: ref.name, i: ref.i, at });
@@ -484,12 +518,19 @@ export class FilePileStorage implements IPileStorage {
       plain.push({ path, at });
     }
 
-    // One column-file read serves pages, counts, the map, and gen.
+    // One column-file read serves pages, counts, the map, the order, and gen.
     if (
       want.length > 0 || counts.length > 0 || gens.length > 0 ||
-      maps.length > 0
+      maps.length > 0 || orders.length > 0
     ) {
-      const [, st] = await this.#readCols(want, counts, gens, maps, out);
+      const [, st] = await this.#readCols(
+        want,
+        counts,
+        gens,
+        maps,
+        orders,
+        out,
+      );
       if (st !== Status.Success) {
         for (const item of want) {
           if (out[item.at] === undefined) out[item.at] = err(st);
@@ -501,6 +542,9 @@ export class FilePileStorage implements IPileStorage {
           if (out[at] === undefined) out[at] = err(st);
         }
         for (const at of maps) {
+          if (out[at] === undefined) out[at] = err(st);
+        }
+        for (const at of orders) {
           if (out[at] === undefined) out[at] = err(st);
         }
       }
@@ -524,28 +568,37 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readCols fills pages, counts, the block map, and gen from the column file.
+  // readCols fills pages, counts, the map, the order, and gen from columns.
   async #readCols(
     want: readonly { name: string; i: number; at: number }[],
     counts: readonly { name: string; at: number }[],
     gens: readonly number[],
     maps: readonly number[],
+    orders: readonly number[],
     out: ValStat<Uint8Array>[],
   ): Promise<ValStat<void>> {
     const path = `${this.dir}/${colFile}`;
     const only = want.length === 1 ? want[0] : undefined;
     if (
       only !== undefined && counts.length === 0 && gens.length === 0 &&
-      maps.length === 0
+      maps.length === 0 && orders.length === 0
     ) {
       out[only.at] = await this.#readColOne(path, only.name, only.i);
       return ok(undefined);
     }
     if (want.length > 1) {
-      return await this.#readColFile(path, want, counts, gens, maps, out);
+      return await this.#readColFile(
+        path,
+        want,
+        counts,
+        gens,
+        maps,
+        orders,
+        out,
+      );
     }
 
-    // Counts, gen, and the map come from the index, then one page.
+    // Counts, gen, the map, and the order come from the index, then one page.
     let fh: Deno.FsFile;
     try {
       fh = await Deno.open(path, { read: true });
@@ -557,6 +610,7 @@ export class FilePileStorage implements IPileStorage {
       for (const item of counts) out[item.at] = err(st);
       for (const at of gens) out[at] = err(st);
       for (const at of maps) out[at] = err(st);
+      for (const at of orders) out[at] = err(st);
       return ok(undefined);
     }
     try {
@@ -566,22 +620,13 @@ export class FilePileStorage implements IPileStorage {
         for (const item of counts) out[item.at] = err(st);
         for (const at of gens) out[at] = err(st);
         for (const at of maps) out[at] = err(st);
+        for (const at of orders) out[at] = err(st);
         return ok(undefined);
       }
       for (const item of counts) out[item.at] = countOf(pack, item.name);
       for (const at of gens) out[at] = ok(genBytes(pack.gen));
-      for (const at of maps) {
-        const spot = pack.map;
-        if (spot === undefined) {
-          out[at] = err(Status.NotFound);
-          continue;
-        }
-        if (spot.len === 0) {
-          out[at] = ok(new Uint8Array(0));
-          continue;
-        }
-        out[at] = await readExact(fh, spot.off, spot.len);
-      }
+      for (const at of maps) out[at] = await readSpanBytes(fh, pack.map);
+      for (const at of orders) out[at] = await readSpanBytes(fh, pack.order);
       if (only === undefined) return ok(undefined);
       const [spot, spotSt] = pageSpot(pack, only.name, only.i);
       if (spotSt !== Status.Success) {
@@ -599,13 +644,14 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readColFile reads columns once and fills every page, count, map, and gen.
+  // readColFile reads columns once and fills every page, count, span, and gen.
   async #readColFile(
     path: string,
     want: readonly { name: string; i: number; at: number }[],
     counts: readonly { name: string; at: number }[],
     gens: readonly number[],
     maps: readonly number[],
+    orders: readonly number[],
     out: ValStat<Uint8Array>[],
   ): Promise<ValStat<void>> {
     let file: Uint8Array;
@@ -619,6 +665,7 @@ export class FilePileStorage implements IPileStorage {
       for (const item of counts) out[item.at] = err(st);
       for (const at of gens) out[at] = err(st);
       for (const at of maps) out[at] = err(st);
+      for (const at of orders) out[at] = err(st);
       return ok(undefined);
     }
     const [pack, st] = readColPack(file);
@@ -627,6 +674,7 @@ export class FilePileStorage implements IPileStorage {
       for (const item of counts) out[item.at] = err(st);
       for (const at of gens) out[at] = err(st);
       for (const at of maps) out[at] = err(st);
+      for (const at of orders) out[at] = err(st);
       return ok(undefined);
     }
     for (const item of want) {
@@ -634,7 +682,8 @@ export class FilePileStorage implements IPileStorage {
     }
     for (const item of counts) out[item.at] = countOf(pack, item.name);
     for (const at of gens) out[at] = ok(genBytes(pack.gen));
-    for (const at of maps) out[at] = mapView(file, pack);
+    for (const at of maps) out[at] = spanView(file, pack.map);
+    for (const at of orders) out[at] = spanView(file, pack.order);
     return ok(undefined);
   }
 

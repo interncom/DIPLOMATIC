@@ -36,22 +36,22 @@ and order-leaf groups use `chunkBytes` (16 KiB).
 `IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers still
 name each chunk as its own path. IndexedDB stores one record per path. The
 filesystem store stores one file per path, except the head-column pages, the
-slot counts, the block map, and the save counter, which share the file
-`columns`. A save syncs the directory when it creates a file.
+slot counts, the block map, the eid order file, and the save counter, which
+share the file `columns`. A save syncs the directory when it creates a file.
 
-| Path                                 | Bytes                                                                                         |
-| ------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `crds00000000.col`                   | One head page. The digits are the page index. Also `upds`, `pids`, `typs`, `ctrs`.            |
-| `crds.cnt`                           | u32 slot count. On disk it is a field in the `columns` index.                                 |
-| `eids00000000.eid`                   | One eid chunk.                                                                                |
-| `eidorder.ord`                       | The stitch plan for the eid chunks, and the leaf directory.                                   |
-| `leaf00000000.ord`                   | One group of key-order leaves.                                                                |
-| `tags00000000.tag`                   | One tag chunk.                                                                                |
-| `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                                  |
-| `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                               |
-| `block00000000.blk`                  | One body block.                                                                               |
-| `blockmap-bodies.map`                | The block map, a span in `columns`. One count per body block. IndexedDB keeps its own record. |
-| `gen`                                | The save counter, a u32 in the `columns` trailer. IndexedDB keeps its own record.             |
+| Path                                 | Bytes                                                                                                |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `crds00000000.col`                   | One head page. The digits are the page index. Also `upds`, `pids`, `typs`, `ctrs`.                   |
+| `crds.cnt`                           | u32 slot count. On disk it is a field in the `columns` index.                                        |
+| `eids00000000.eid`                   | One eid chunk.                                                                                       |
+| `eidorder.ord`                       | The eid order file, a span in `columns`. Chunk lengths and leaf ids. IndexedDB keeps its own record. |
+| `leaf00000000.ord`                   | One group of key-order leaves.                                                                       |
+| `tags00000000.tag`                   | One tag chunk.                                                                                       |
+| `tags.cnt`                           | u32 ent count. On disk it is a field in the `columns` index.                                         |
+| `strdict-typ.str`, `strdict-tag.str` | The type dict and the tag dict.                                                                      |
+| `block00000000.blk`                  | One body block.                                                                                      |
+| `blockmap-bodies.map`                | The block map, a span in `columns`. One count per body block. IndexedDB keeps its own record.        |
+| `gen`                                | The save counter, a u32 in the `columns` trailer. IndexedDB keeps its own record.                    |
 
 ## Column file
 
@@ -59,11 +59,11 @@ slot counts, the block map, and the save counter, which share the file
 `columns`. The layout is `shared/blockpile/storage/colpack.ts`. A path such as
 `crds00000000.col` names a page. `crds.cnt` names that column's slot count, and
 `tags.cnt` names the tag ent count. Both counts sit in the index. `gen` is the
-save counter in the trailer, not a column. `blockmap-bodies.map` is one span in
-the payload. The index ends with a flag: 0 when that map is absent, or 1 plus
-its offset and length. A map of the same length is overwritten in place. The
-name `columns` is reserved. IndexedDB still stores `gen` and the block map as
-their own records.
+save counter in the trailer, not a column. `blockmap-bodies.map` and
+`eidorder.ord` are spans in the payload. The index ends with a flag for each: 0
+when that span is absent, or 1 plus its offset and length. A span of the same
+length is overwritten in place. The name `columns` is reserved. IndexedDB still
+stores `gen`, the block map, and the order file as their own records.
 
 The file is three regions:
 
@@ -76,8 +76,8 @@ u32 index length | u32 gen | u32 magic 0x736c6f63 ("cols")
 The index length does not include the 12-byte trailer. A missing `columns` file
 reads as no counter (`NotFound`). A counter that did not change is left as it
 is. A new index carries the previous counter unless this save replaces it. A
-file with no pages and no block map is an empty index plus the trailer, 17
-bytes, so a counter of 0 still round-trips. The index is:
+file with no pages, no block map, and no order file is an empty index plus the
+trailer, 18 bytes, so a counter of 0 still round-trips. The index is:
 
 ```
 u32 column count
@@ -93,6 +93,9 @@ repeat, in name order:
 u8 block map flag           (0 absent, or 1)
 u32 block map offset        (only when the flag is 1)
 u32 block map length        (only when the flag is 1, a multiple of 4)
+u8 eid order flag           (0 absent, or 1)
+u32 eid order offset        (only when the flag is 1)
+u32 eid order length        (only when the flag is 1, a multiple of 4)
 ```
 
 A count length of 0 means that `name.cnt` has not been stored. A read of it is
@@ -110,15 +113,16 @@ later write follows three rules:
 
 - The same length overwrites that offset. The index stays where it is when the
   slot count is unchanged. A changed counter is 4 bytes in the trailer, in that
-  same sync, and the index stays. A block map of the same length overwrites its
-  span in that same sync. A changed count rewrites the index and keeps those
-  offsets. The new index carries the counter and the block map.
+  same sync, and the index stays. A block map or eid order file of the same
+  length overwrites its span in that same sync. A changed count rewrites the
+  index and keeps those offsets. The new index carries the counter, the block
+  map, and the order file.
 - A shorter page keeps its offset and records the new length. The spare bytes
   stay in the file.
 - A longer page is appended at the payload end, which is where the old index
   began. The new index is written after the new bytes. The previous span remains
-  as a gap. A longer block map is appended the same way. A shorter one keeps its
-  offset.
+  as a gap. A longer block map or order file is appended the same way. A shorter
+  one keeps its offset.
 
 The index sits at the end so appending a page does not move pages already
 stored. A missing page number between 0 and a written page is an empty page:

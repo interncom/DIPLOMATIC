@@ -8,19 +8,20 @@
 // length, the slot count when that length is 4, a u32 page count, then
 // one u32 offset and one u32 length per page. The slot count is the
 // name.cnt file. A length of 0 means that count is not stored yet. The
-// index ends with the block map: a u8 flag, then a u32 offset and a u32
-// length when the flag is 1. A flag of 0 means the map is not stored. A
-// page may leave a gap in the payload. The first write packs pages from
-// offset 0 in name order, then page order. A later write that keeps a
-// page's length overwrites those bytes and leaves the index in place. A
-// changed gen overwrites its 4 trailer bytes in that same write. A block
-// map of the same length overwrites its offset too. A longer page or a
-// longer map is appended at the payload end, where the old index began,
-// and a new index is written after it. The old span stays as a gap. A
-// shorter page keeps its offset. A slot count that matches the stored one
-// does not rewrite the index. An omitted gen keeps the stored counter. An
-// omitted map keeps the stored map. The index sits at the end so growing
-// the file does not move pages already stored.
+// index ends with two spans, the block map and then the eid order file.
+// Each span is a u8 flag, then a u32 offset and a u32 length when the
+// flag is 1. A flag of 0 means that span is not stored. A page may leave
+// a gap in the payload. The first write packs pages from offset 0 in name
+// order, then page order. A later write that keeps a page's length
+// overwrites those bytes and leaves the index in place. A changed gen
+// overwrites its 4 trailer bytes in that same write. A block map or an
+// order file of the same length overwrites its offset too. A longer page,
+// map, or order file is appended at the payload end, where the old index
+// began, and a new index is written after it. The old span stays as a
+// gap. A shorter page keeps its offset. A slot count that matches the
+// stored one does not rewrite the index. An omitted gen keeps the stored
+// counter. An omitted map or order file keeps the stored span. The index
+// sits at the end so growing the file does not move pages already stored.
 
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
@@ -35,6 +36,10 @@ export const colPackTailBytes = 12;
 
 // colPackMapMax is the longest block map, one u32 count per ent.
 export const colPackMapMax = tagMapEntMaxNum * 4;
+
+// colPackOrderMax is the longest eid order file. It holds three header
+// words, one length per eid chunk, and one leaf id per leaf.
+export const colPackOrderMax = (2 * tagMapEntMaxNum + 3) * 4;
 
 // colPackMaxCols is the most columns one file holds.
 const colPackMaxCols = 256;
@@ -51,17 +56,19 @@ export type ColPages = {
   lens: number[];
 };
 
-// ColMap is the block map span in the payload. len may be 0.
+// ColMap is one payload span. len may be 0.
 export type ColMap = { off: number; len: number };
 
 // ColPack is every column in the file. end is the first index byte.
 // gen is the save counter stored in the trailer.
 // map is absent when the block map has not been stored.
+// order is absent when the eid order file has not been stored.
 export type ColPack = {
   cols: ColPages[];
   end: number;
   gen: number;
   map?: ColMap;
+  order?: ColMap;
 };
 
 // ColPut is one page to store at its chunk index.
@@ -136,11 +143,97 @@ export function colChunkRef(
   return { name, i };
 }
 
-// colPackTail builds the index and trailer, including gen and the map.
+// spanWidth is the index bytes of one span. An absent span is one flag byte.
+function spanWidth(span: ColMap | undefined, max: number): ValStat<number> {
+  if (span === undefined) return ok(1);
+  if (
+    !Number.isInteger(span.off) || !Number.isInteger(span.len) ||
+    span.off < 0 || span.len < 0 || span.len % 4 !== 0
+  ) {
+    return err(Status.InvalidParam);
+  }
+  if (span.len > max) return err(Status.VarLimitExceeded);
+  if (span.off > 0xffffffff - span.len) return err(Status.VarLimitExceeded);
+  return ok(9);
+}
+
+// writeSpan writes the flag and, when present, the offset and length.
+function writeSpan(
+  buf: Uint8Array,
+  p: number,
+  span: ColMap | undefined,
+): number {
+  if (span === undefined) {
+    buf[p] = 0;
+    return p + 1;
+  }
+  buf[p] = 1;
+  putU32(buf, p + 1, span.off);
+  putU32(buf, p + 5, span.len);
+  return p + 9;
+}
+
+// SpanAt is a decoded span and the cursor just past it.
+type SpanAt = { span?: ColMap; p: number };
+
+// readSpan reads one flag. 0 means absent. 1 is the offset and length.
+function readSpan(
+  index: Uint8Array,
+  p: number,
+  end: number,
+  max: number,
+): ValStat<SpanAt> {
+  if (p >= index.byteLength) return err(Status.InvalidMessage);
+  const flag = index[p];
+  if (flag === undefined) return err(Status.InvalidMessage);
+  p++;
+  if (flag === 0) return ok({ p });
+  if (flag !== 1) return err(Status.InvalidMessage);
+  if (p + 8 > index.byteLength) return err(Status.InvalidMessage);
+  const off = readU32(index, p);
+  const len = readU32(index, p + 4);
+  p += 8;
+  if (len > max || len % 4 !== 0) return err(Status.InvalidMessage);
+  if (len > end || off > end - len) return err(Status.InvalidMessage);
+  return ok({ span: { off, len }, p });
+}
+
+// Place is where a span landed, and whether the index must move.
+type Place = { end: number; span: ColMap | undefined; moved: boolean };
+
+// placeSpan keeps a same-length span and appends a longer one.
+// bytes is omitted when this save does not replace the span.
+function placeSpan(
+  spots: ColSpot[],
+  end: number,
+  old: ColMap | undefined,
+  bytes: Uint8Array | undefined,
+  max: number,
+): ValStat<Place> {
+  if (bytes === undefined) return ok({ end, span: old, moved: false });
+  const len = bytes.byteLength;
+  if (len % 4 !== 0) return err(Status.InvalidMessage);
+  if (len > max) return err(Status.VarLimitExceeded);
+  if (old !== undefined && len === old.len) {
+    if (len > 0) spots.push({ off: old.off, bytes });
+    return ok({ end, span: old, moved: false });
+  }
+  if (old !== undefined && len < old.len) {
+    if (len > 0) spots.push({ off: old.off, bytes });
+    return ok({ end, span: { off: old.off, len }, moved: true });
+  }
+  if (end > 0xffffffff - len) return err(Status.VarLimitExceeded);
+  const off = len === 0 ? 0 : end;
+  if (len > 0) spots.push({ off, bytes });
+  return ok({ end: end + len, span: { off, len }, moved: true });
+}
+
+// colPackTail builds the index and trailer with gen, the map, and the order.
 export function colPackTail(
   cols: readonly ColPages[],
   gen: number,
   map?: ColMap,
+  order?: ColMap,
 ): ValStat<Uint8Array> {
   if (!Number.isInteger(gen) || gen < 0 || gen > 0xffffffff) {
     return err(Status.InvalidParam);
@@ -166,19 +259,11 @@ export function colPackTail(
     const countBytes = col.num === undefined ? 0 : 4;
     n += 1 + col.name.length + 1 + countBytes + 4 + col.offs.length * 8;
   }
-  if (map !== undefined) {
-    if (
-      !Number.isInteger(map.off) || !Number.isInteger(map.len) ||
-      map.off < 0 || map.len < 0 || map.len % 4 !== 0
-    ) {
-      return err(Status.InvalidParam);
-    }
-    if (map.len > colPackMapMax) return err(Status.VarLimitExceeded);
-    if (map.off > 0xffffffff - map.len) return err(Status.VarLimitExceeded);
-    n += 9;
-  } else {
-    n += 1;
-  }
+  const [mapBytes, mapSt] = spanWidth(map, colPackMapMax);
+  if (mapSt !== Status.Success) return err(mapSt);
+  const [orderBytes, orderSt] = spanWidth(order, colPackOrderMax);
+  if (orderSt !== Status.Success) return err(orderSt);
+  n += mapBytes + orderBytes;
   if (n > 0xffffffff - colPackTailBytes) return err(Status.VarLimitExceeded);
 
   // n is the index. The trailer after it stores n, gen, then the magic.
@@ -210,17 +295,9 @@ export function colPackTail(
       p += 8;
     }
   }
-  // The flag is the last index byte when the block map is absent.
-  if (map === undefined) {
-    buf[p] = 0;
-    p++;
-  } else {
-    buf[p] = 1;
-    p++;
-    putU32(buf, p, map.off);
-    putU32(buf, p + 4, map.len);
-    p += 8;
-  }
+  // The block map flag comes first. The eid order flag follows it.
+  p = writeSpan(buf, p, map);
+  p = writeSpan(buf, p, order);
   if (p !== n) return err(Status.DatabaseError);
   putU32(buf, n, n);
   putU32(buf, n + 4, gen);
@@ -291,26 +368,12 @@ export function readColIndex(
     }
     cols.push({ name, num, offs, lens });
   }
-  if (p >= index.byteLength) return err(Status.InvalidMessage);
-  const flag = index[p];
-  p++;
-  let map: ColMap | undefined;
-  // 0 means the block map is absent. 1 is its offset and length.
-  if (flag === 1) {
-    if (p + 8 > index.byteLength) return err(Status.InvalidMessage);
-    const off = readU32(index, p);
-    const len = readU32(index, p + 4);
-    p += 8;
-    if (len > colPackMapMax || len % 4 !== 0) {
-      return err(Status.InvalidMessage);
-    }
-    if (len > end || off > end - len) return err(Status.InvalidMessage);
-    map = { off, len };
-  } else if (flag !== 0) {
-    return err(Status.InvalidMessage);
-  }
-  if (p !== index.byteLength) return err(Status.InvalidMessage);
-  return ok({ cols, end, gen, map });
+  const [mapAt, mst] = readSpan(index, p, end, colPackMapMax);
+  if (mst !== Status.Success) return err(mst);
+  const [orderAt, ost] = readSpan(index, mapAt.p, end, colPackOrderMax);
+  if (ost !== Status.Success) return err(ost);
+  if (orderAt.p !== index.byteLength) return err(Status.InvalidMessage);
+  return ok({ cols, end, gen, map: mapAt.span, order: orderAt.span });
 }
 
 // readColPack reads the page index from the end of a packed column file.
@@ -328,13 +391,14 @@ export function readColPack(file: Uint8Array): ValStat<ColPack> {
   return readColIndex(file.subarray(end, end + indexLen), end, gen);
 }
 
-// planColPack places puts, counts, gen, and the map. A longer span appends.
+// planColPack places puts, counts, gen, the map, and the order.
 export function planColPack(
   pack: ColPack,
   puts: readonly ColPut[],
   counts: readonly ColCount[] = [],
   gen?: number,
   map?: Uint8Array,
+  order?: Uint8Array,
 ): ValStat<ColPlan> {
   if (
     gen !== undefined &&
@@ -448,31 +512,25 @@ export function planColPack(
     }
   }
 
-  // A block map of the same length overwrites its span. A longer one appends.
-  let nextMap = pack.map;
-  if (map !== undefined) {
-    const len = map.byteLength;
-    if (len % 4 !== 0) return err(Status.InvalidMessage);
-    if (len > colPackMapMax) return err(Status.VarLimitExceeded);
-    const old = pack.map;
-    if (old !== undefined && len === old.len) {
-      if (len > 0) spots.push({ off: old.off, bytes: map });
-    } else if (old !== undefined && len < old.len) {
-      nextMap = { off: old.off, len };
-      if (len > 0) spots.push({ off: old.off, bytes: map });
-      moved = true;
-    } else {
-      if (end > 0xffffffff - len) return err(Status.VarLimitExceeded);
-      nextMap = { off: len === 0 ? 0 : end, len };
-      if (len > 0) spots.push({ off: end, bytes: map });
-      end += len;
-      moved = true;
-    }
-  }
+  // A same-length map or order file overwrites its span. A longer one appends.
+  const [mapped, mapSt] = placeSpan(spots, end, pack.map, map, colPackMapMax);
+  if (mapSt !== Status.Success) return err(mapSt);
+  end = mapped.end;
+  if (mapped.moved) moved = true;
+  const [ordered, ordSt] = placeSpan(
+    spots,
+    end,
+    pack.order,
+    order,
+    colPackOrderMax,
+  );
+  if (ordSt !== Status.Success) return err(ordSt);
+  end = ordered.end;
+  if (ordered.moved) moved = true;
 
   // No pages yet writes the trailer whole. A stored file patches a changed gen.
   const fresh = pack.cols.length === 0 && pack.end === 0 &&
-    pack.map === undefined;
+    pack.map === undefined && pack.order === undefined;
   const nextGen = gen === undefined ? pack.gen : gen;
   const genWrite = gen !== undefined && (gen !== pack.gen || fresh)
     ? gen
@@ -482,7 +540,7 @@ export function planColPack(
   }
 
   const cols = [...spans.values()];
-  const [tail, tst] = colPackTail(cols, nextGen, nextMap);
+  const [tail, tst] = colPackTail(cols, nextGen, mapped.span, ordered.span);
   if (tst !== Status.Success) return err(tst);
   if (end > 0xffffffff - tail.byteLength) return err(Status.VarLimitExceeded);
   return ok({

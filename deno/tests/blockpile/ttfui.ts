@@ -7,6 +7,7 @@ import { BlockMap } from "../../../shared/blockpile/blockmap.ts";
 import {
   putU32,
   readU32,
+  readU64,
   readVarU32,
   readWidth,
   uvar,
@@ -14,7 +15,11 @@ import {
   word4,
   words4,
 } from "../../../shared/blockpile/bytes.ts";
-import { Column, unsetClk } from "../../../shared/blockpile/column.ts";
+import {
+  colChunkSlots,
+  Column,
+  unsetClk,
+} from "../../../shared/blockpile/column.ts";
 import { tagIdxBytes } from "../../../shared/blockpile/consts.ts";
 import { type Ent, noneIdx, PileDB } from "../../../shared/blockpile/piledb.ts";
 import { StrDict } from "../../../shared/blockpile/strdict.ts";
@@ -25,7 +30,10 @@ import {
   type IPileStorage,
   type PileFile,
 } from "../../../shared/blockpile/storage/block.ts";
-import { loadCols } from "../../../shared/blockpile/storage/column.ts";
+import {
+  colChunkPath,
+  loadCols,
+} from "../../../shared/blockpile/storage/column.ts";
 import { eidChunkPath } from "../../../shared/blockpile/storage/eid.ts";
 import {
   strDictCodec,
@@ -58,19 +66,19 @@ const idBuf = new Uint8Array(8);
 // Rank is an ent index and its updated time.
 type Rank = { idx: number; ms: number };
 
-// Heads is the column file, the dicts, and the block map for one frame.
+// Heads is the type and updated-time columns for one frame.
 type Heads = {
-  crds: Column;
   upds: Column;
-  pids: Column;
   typs: Column;
-  ctrs: Column;
   typDict: StrDict;
-  tagDict: StrDict;
-  map: BlockMap;
-  order: Uint8Array;
-  tagCnt: Uint8Array;
   num: number;
+};
+
+// PageSet is the column pages that hold a set of ent indexes.
+type PageSet = {
+  width: number;
+  per: number;
+  files: Map<number, Uint8Array>;
 };
 
 // EidChunk is one decoded eid file and the ent index it starts at.
@@ -409,65 +417,69 @@ function dictOf(bytes: Uint8Array): StrDict {
   return dict;
 }
 
-// loadHeads reads the column file, both dicts, the block map, and the order.
-async function loadHeads(store: Meter): Promise<Heads> {
+// loadRank reads the type column, the updated-time column, and the type dict.
+async function loadRank(store: Meter): Promise<Heads> {
   const typPath = take(strdictPath("typ"), "typ");
-  const tagPath = take(strdictPath("tag"), "tag");
-  const tagCnt = take(tagCountPath("tags"), "tags.cnt");
-  const got = await store.readMany([
-    "crds.cnt",
-    "upds.cnt",
-    "pids.cnt",
-    "typs.cnt",
-    "ctrs.cnt",
-    tagCnt,
-    typPath,
-    tagPath,
-    "blockmap-bodies.map",
-    "eidorder.ord",
-  ]);
+  const got = await store.readMany(["upds.cnt", "typs.cnt", typPath]);
   const specs = [
-    {
-      name: "crds",
-      width: clkBytes,
-      blank: unsetClk,
-      count: slot(got, 0, "crds"),
-    },
     {
       name: "upds",
       width: clkBytes,
       blank: unsetClk,
-      count: slot(got, 1, "upds"),
+      count: slot(got, 0, "upds"),
     },
-    { name: "pids", width: 4, blank: noneIdx, count: slot(got, 2, "pids") },
-    { name: "typs", width: 4, blank: noneIdx, count: slot(got, 3, "typs") },
-    { name: "ctrs", width: 4, blank: 0, count: slot(got, 4, "ctrs") },
+    { name: "typs", width: 4, blank: noneIdx, count: slot(got, 1, "typs") },
   ];
   const cols = take(await loadCols(store, specs), "cols");
-  const crds = cols[0];
-  const upds = cols[1];
-  const pids = cols[2];
-  const typs = cols[3];
-  const ctrs = cols[4];
-  if (
-    crds === undefined || upds === undefined || pids === undefined ||
-    typs === undefined || ctrs === undefined
-  ) throw new Error("cols");
-  const [map, mst] = BlockMap.open(slot(got, 8, "map"));
-  if (mst !== Status.Success || map === undefined) throw new Error("map");
+  const upds = cols[0];
+  const typs = cols[1];
+  if (upds === undefined || typs === undefined) throw new Error("cols");
   return {
-    crds,
     upds,
-    pids,
     typs,
-    ctrs,
-    typDict: dictOf(slot(got, 6, "typ")),
-    tagDict: dictOf(slot(got, 7, "tag")),
-    map,
-    order: slot(got, 9, "order"),
-    tagCnt: slot(got, 5, "tags"),
+    typDict: dictOf(slot(got, 2, "typ")),
     num: typs.num,
   };
+}
+
+// readPages reads the pages of name that hold idxs.
+async function readPages(
+  store: Meter,
+  name: string,
+  width: number,
+  idxs: readonly number[],
+): Promise<PageSet> {
+  const per = colChunkSlots(width);
+  if (per < 1) throw new Error(name);
+  const ids: number[] = [];
+  for (const idx of idxs) {
+    const id = Math.floor(idx / per);
+    if (!ids.includes(id)) ids.push(id);
+  }
+  const paths: string[] = [];
+  for (const id of ids) paths.push(take(colChunkPath(name, id), name));
+  const got = paths.length === 0 ? [] : await store.readMany(paths);
+  const files = new Map<number, Uint8Array>();
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const row = got[i];
+    if (id === undefined || row === undefined) throw new Error(name);
+    if (row[1] === Status.NotFound) continue;
+    files.set(id, take(row, name));
+  }
+  return { width, per, files };
+}
+
+// numOn reads slot i. Past the stored tail is blank.
+function numOn(pages: PageSet, i: number, blank: number): number {
+  const id = Math.floor(i / pages.per);
+  const file = pages.files.get(id);
+  if (file === undefined) return blank;
+  const off = (i - id * pages.per) * pages.width;
+  if (off + pages.width > file.byteLength) return blank;
+  if (pages.width === 4) return readU32(file, off);
+  if (pages.width === 8) return readU64(file, off);
+  throw new Error("width");
 }
 
 // topType keeps the newest ents whose type is task.
@@ -495,8 +507,8 @@ function topType(heads: Heads): Rank[] {
 }
 
 // topTag keeps the newest live ents that carry hot.
-function topTag(heads: Heads, tags: TagMap): Rank[] {
-  const code = heads.tagDict.idx("hot");
+function topTag(heads: Heads, tags: TagMap, tagDict: StrDict): Rank[] {
+  const code = tagDict.idx("hot");
   if (code === undefined) throw new Error("hot");
   const ents = tags.getEnts(code);
   if (ents === undefined) throw new Error("hot");
@@ -630,13 +642,26 @@ async function materialize(
   heads: Heads,
   ranks: Rank[],
   tags: TagMap | undefined,
+  tagDict: StrDict,
 ): Promise<Ent[]> {
-  const count = readU32(heads.order, 4);
+  const meta = await store.readMany([
+    "blockmap-bodies.map",
+    "eidorder.ord",
+  ]);
+  const [map, mst] = BlockMap.open(slot(meta, 0, "map"));
+  if (mst !== Status.Success || map === undefined) throw new Error("map");
+  const order = slot(meta, 1, "order");
+  const idxs: number[] = [];
+  for (const rank of ranks) idxs.push(rank.idx);
+  const crds = await readPages(store, "crds", clkBytes, idxs);
+  const pids = await readPages(store, "pids", 4, idxs);
+  const ctrs = await readPages(store, "ctrs", 4, idxs);
+  const count = readU32(order, 4);
   const tailI = count - 1;
   const paths: string[] = [take(eidChunkPath(tailI), "eid")];
   const blockIds: number[] = [];
   for (const rank of ranks) {
-    const coords = heads.map.get(rank.idx);
+    const coords = map.get(rank.idx);
     if (coords === undefined) throw new Error("block");
     if (!blockIds.includes(coords[0])) blockIds.push(coords[0]);
   }
@@ -655,7 +680,7 @@ async function materialize(
   const width = tail.lens[0];
   if (width === undefined) throw new Error("eid");
   for (const n of tail.lens) if (n !== width) throw new Error("eid width");
-  const cuts = eidCuts(heads.order, width);
+  const cuts = eidCuts(order, width);
   const chunks = new Map<number, EidChunk>();
   const base = cuts[tailI];
   if (base === undefined) throw new Error("cut");
@@ -666,8 +691,7 @@ async function materialize(
   for (const rank of ranks) {
     const c = chunkAt(cuts, rank.idx);
     if (!chunks.has(c) && !moreI.includes(c)) moreI.push(c);
-    const pidx = heads.pids.numAt(rank.idx);
-    if (pidx === undefined) throw new Error("pid");
+    const pidx = numOn(pids, rank.idx, noneIdx);
     if (pidx === noneIdx) continue;
     const pc = chunkAt(cuts, pidx);
     if (!chunks.has(pc) && !moreI.includes(pc)) moreI.push(pc);
@@ -711,7 +735,7 @@ async function materialize(
   const tagChunks = heads.num === 0 ? 0 : Math.floor((heads.num - 1) / per) + 1;
   const out: Ent[] = [];
   for (const rank of ranks) {
-    const coords = heads.map.get(rank.idx);
+    const coords = map.get(rank.idx);
     if (coords === undefined) throw new Error("block");
     const [blockIdx, entry] = coords;
     const block = blocks.get(blockIdx);
@@ -722,13 +746,10 @@ async function materialize(
     if (chunk === undefined) throw new Error("eid");
     const typIdx = heads.typs.numAt(rank.idx);
     const type = typIdx === undefined ? undefined : heads.typDict.get(typIdx);
-    const crd = heads.crds.getNum(rank.idx);
-    const ctr = heads.ctrs.numAt(rank.idx);
-    if (type === undefined || crd === undefined || ctr === undefined) {
-      throw new Error("head");
-    }
-    const pidx = heads.pids.numAt(rank.idx);
-    if (pidx === undefined) throw new Error("pid");
+    const crd = numOn(crds, rank.idx, unsetClk);
+    const ctr = numOn(ctrs, rank.idx, 0);
+    if (type === undefined || crd === unsetClk) throw new Error("head");
+    const pidx = numOn(pids, rank.idx, noneIdx);
     let pid: EntityID | undefined;
     if (pidx !== noneIdx) {
       const parent = chunks.get(chunkAt(cuts, pidx));
@@ -737,14 +758,14 @@ async function materialize(
     }
     let tagNames: string[] | undefined;
     if (tags !== undefined) {
-      tagNames = namesOf(heads.tagDict, tags.getTags(rank.idx) ?? []);
+      tagNames = namesOf(tagDict, tags.getTags(rank.idx) ?? []);
     } else {
       const id = Math.floor(rank.idx / per);
       const file = tagFiles.get(id);
       if (file === undefined) throw new Error("tag");
       const n = id + 1 === tagChunks ? heads.num - id * per : per;
       const local = rank.idx - id * per;
-      tagNames = namesOf(heads.tagDict, codesAt(file, n, local));
+      tagNames = namesOf(tagDict, codesAt(file, n, local));
     }
     const ent: Ent = {
       eid: eidOf(chunk, rank.idx),
@@ -764,21 +785,27 @@ async function materialize(
 // pileType reads the 50 newest tasks and the blocks that hold them.
 async function pileType(store: Meter): Promise<Frame> {
   const t0 = performance.now();
-  const heads = await loadHeads(store);
+  const heads = await loadRank(store);
   const ranks = topType(heads);
   const head = performance.now() - t0;
-  const ents = await materialize(store, heads, ranks, undefined);
+  const tagPath = take(strdictPath("tag"), "tag");
+  const tagDict = dictOf(take(await store.read(tagPath), "tag"));
+  const ents = await materialize(store, heads, ranks, undefined, tagDict);
   return { ents, head, ms: performance.now() - t0 };
 }
 
 // pileTag reads the 50 newest hot ents and the blocks that hold them.
 async function pileTag(store: Meter): Promise<Frame> {
   const t0 = performance.now();
-  const heads = await loadHeads(store);
-  const tags = take(await loadTags(store, "tags", heads.tagCnt), "tags");
-  const ranks = topTag(heads, tags);
+  const heads = await loadRank(store);
+  const tagPath = take(strdictPath("tag"), "tag");
+  const tagCnt = take(tagCountPath("tags"), "tags.cnt");
+  const got = await store.readMany([tagPath, tagCnt]);
+  const tagDict = dictOf(slot(got, 0, "tag"));
+  const tags = take(await loadTags(store, "tags", slot(got, 1, "cnt")), "tags");
+  const ranks = topTag(heads, tags, tagDict);
   const head = performance.now() - t0;
-  const ents = await materialize(store, heads, ranks, tags);
+  const ents = await materialize(store, heads, ranks, tags, tagDict);
   return { ents, head, ms: performance.now() - t0 };
 }
 

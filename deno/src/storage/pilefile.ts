@@ -34,7 +34,6 @@ import {
   ColSpot,
   planColPack,
   readColIndex,
-  readColPack,
 } from "../../../shared/blockpile/storage/colpack.ts";
 import { Status } from "../../../shared/consts.ts";
 import {
@@ -154,6 +153,53 @@ function mostBlocks(want: number, stored: number): boolean {
   return stored > 0 && want * 2 > stored;
 }
 
+// mostCols reports that the wanted bytes are most of the column file.
+function mostCols(want: number, size: number): boolean {
+  return size > 0 && want * 2 > size;
+}
+
+// PageSpot is one wanted column page in the payload.
+type PageSpot = { at: number; off: number; len: number };
+
+// ColSpan is pages that sit on one contiguous payload range.
+type ColSpan = { off: number; len: number; spots: PageSpot[] };
+
+// joinPages groups spots that share a contiguous range, in file order.
+function joinPages(spots: readonly PageSpot[]): ColSpan[] {
+  const sorted = spots.slice().sort((a, b) => a.off - b.off);
+  const spans: ColSpan[] = [];
+  for (const spot of sorted) {
+    const prev = spans[spans.length - 1];
+    if (prev !== undefined && spot.off <= prev.off + prev.len) {
+      const end = Math.max(prev.off + prev.len, spot.off + spot.len);
+      prev.len = end - prev.off;
+      prev.spots.push(spot);
+      continue;
+    }
+    spans.push({ off: spot.off, len: spot.len, spots: [spot] });
+  }
+  return spans;
+}
+
+// readJoined reads each contiguous page range and fills those slots.
+async function readJoined(
+  fh: Deno.FsFile,
+  spots: readonly PageSpot[],
+  out: ValStat<Uint8Array>[],
+): Promise<void> {
+  for (const span of joinPages(spots)) {
+    const [buf, st] = await readExact(fh, span.off, span.len);
+    if (st !== Status.Success) {
+      for (const spot of span.spots) out[spot.at] = err(st);
+      continue;
+    }
+    for (const spot of span.spots) {
+      const local = spot.off - span.off;
+      out[spot.at] = ok(buf.subarray(local, local + spot.len));
+    }
+  }
+}
+
 // readBlkFh reads the block directory. An empty file has no blocks.
 async function readBlkFh(fh: Deno.FsFile): Promise<ValStat<BlkPack>> {
   let size = 0;
@@ -238,18 +284,6 @@ function pageSpot(
     return ok({ off, len });
   }
   return err(Status.NotFound);
-}
-
-// pageAt returns a view of one column page. Past the index is NotFound.
-function pageAt(
-  file: Uint8Array,
-  pack: ColPack,
-  name: string,
-  i: number,
-): ValStat<Uint8Array> {
-  const [spot, st] = pageSpot(pack, name, i);
-  if (st !== Status.Success) return err(st);
-  return ok(file.subarray(spot.off, spot.off + spot.len));
 }
 
 // genBytes encodes the save counter as four little-endian bytes.
@@ -740,7 +774,7 @@ export class FilePileStorage implements IPileStorage {
     }
   }
 
-  // readCols fills pages, counts, the map, the order, and gen from columns.
+  // readCols fills requested pages from columns. Most of the file is one read.
   async #readCols(
     want: readonly { name: string; i: number; at: number }[],
     counts: readonly { name: string; at: number }[],
@@ -758,19 +792,20 @@ export class FilePileStorage implements IPileStorage {
       out[only.at] = await this.#readColOne(path, only.name, only.i);
       return ok(undefined);
     }
-    if (want.length > 1) {
-      return await this.#readColFile(
-        path,
-        want,
-        counts,
-        gens,
-        maps,
-        orders,
-        out,
-      );
-    }
 
-    // Counts, gen, the map, and the order come from the index, then one page.
+    // A missing file fills every slot that this read owns.
+    const fail = (st: StatusNOK) => {
+      for (const item of want) {
+        if (out[item.at] === undefined) out[item.at] = err(st);
+      }
+      for (const item of counts) {
+        if (out[item.at] === undefined) out[item.at] = err(st);
+      }
+      for (const at of gens) if (out[at] === undefined) out[at] = err(st);
+      for (const at of maps) if (out[at] === undefined) out[at] = err(st);
+      for (const at of orders) if (out[at] === undefined) out[at] = err(st);
+    };
+
     let fh: Deno.FsFile;
     try {
       fh = await Deno.open(path, { read: true });
@@ -778,85 +813,74 @@ export class FilePileStorage implements IPileStorage {
       const st: StatusNOK = e instanceof Deno.errors.NotFound
         ? Status.NotFound
         : Status.StorageError;
-      for (const item of want) out[item.at] = err(st);
-      for (const item of counts) out[item.at] = err(st);
-      for (const at of gens) out[at] = err(st);
-      for (const at of maps) out[at] = err(st);
-      for (const at of orders) out[at] = err(st);
+      fail(st);
       return ok(undefined);
     }
     try {
       const [pack, st] = await readPack(fh);
       if (st !== Status.Success) {
-        for (const item of want) out[item.at] = err(st);
-        for (const item of counts) out[item.at] = err(st);
-        for (const at of gens) out[at] = err(st);
-        for (const at of maps) out[at] = err(st);
-        for (const at of orders) out[at] = err(st);
+        fail(st);
         return ok(undefined);
       }
       for (const item of counts) out[item.at] = countOf(pack, item.name);
       for (const at of gens) out[at] = ok(genBytes(pack.gen));
+
+      // Resolve page spans. An empty page is a stored zero.
+      const spots: PageSpot[] = [];
+      let wantBytes = 0;
+      for (const item of want) {
+        const [spot, spotSt] = pageSpot(pack, item.name, item.i);
+        if (spotSt !== Status.Success || spot === undefined) {
+          out[item.at] = err(spotSt);
+          continue;
+        }
+        if (spot.len === 0) {
+          out[item.at] = ok(new Uint8Array(0));
+          continue;
+        }
+        spots.push({ at: item.at, off: spot.off, len: spot.len });
+        wantBytes += spot.len;
+      }
+      let extra = 0;
+      if (maps.length > 0 && pack.map !== undefined) extra += pack.map.len;
+      if (orders.length > 0 && pack.order !== undefined) {
+        extra += pack.order.len;
+      }
+
+      let size = 0;
+      try {
+        size = (await fh.stat()).size;
+      } catch {
+        fail(Status.StorageError);
+        return ok(undefined);
+      }
+
+      // A load of most of the file reads it once. A query reads its spans.
+      if (mostCols(wantBytes + extra, size)) {
+        const [file, fst] = await readExact(fh, 0, size);
+        if (fst !== Status.Success) {
+          fail(fst);
+          return ok(undefined);
+        }
+        for (const spot of spots) {
+          if (spot.off + spot.len > file.byteLength) {
+            out[spot.at] = err(Status.InvalidMessage);
+            continue;
+          }
+          out[spot.at] = ok(file.subarray(spot.off, spot.off + spot.len));
+        }
+        for (const at of maps) out[at] = spanView(file, pack.map);
+        for (const at of orders) out[at] = spanView(file, pack.order);
+        return ok(undefined);
+      }
+
+      await readJoined(fh, spots, out);
       for (const at of maps) out[at] = await readSpanBytes(fh, pack.map);
       for (const at of orders) out[at] = await readSpanBytes(fh, pack.order);
-      if (only === undefined) return ok(undefined);
-      const [spot, spotSt] = pageSpot(pack, only.name, only.i);
-      if (spotSt !== Status.Success) {
-        out[only.at] = err(spotSt);
-        return ok(undefined);
-      }
-      if (spot.len === 0) {
-        out[only.at] = ok(new Uint8Array(0));
-        return ok(undefined);
-      }
-      out[only.at] = await readExact(fh, spot.off, spot.len);
       return ok(undefined);
     } finally {
       fh.close();
     }
-  }
-
-  // readColFile reads columns once and fills every page, count, span, and gen.
-  async #readColFile(
-    path: string,
-    want: readonly { name: string; i: number; at: number }[],
-    counts: readonly { name: string; at: number }[],
-    gens: readonly number[],
-    maps: readonly number[],
-    orders: readonly number[],
-    out: ValStat<Uint8Array>[],
-  ): Promise<ValStat<void>> {
-    let file: Uint8Array;
-    try {
-      file = await Deno.readFile(path);
-    } catch (e) {
-      const st: StatusNOK = e instanceof Deno.errors.NotFound
-        ? Status.NotFound
-        : Status.StorageError;
-      for (const item of want) out[item.at] = err(st);
-      for (const item of counts) out[item.at] = err(st);
-      for (const at of gens) out[at] = err(st);
-      for (const at of maps) out[at] = err(st);
-      for (const at of orders) out[at] = err(st);
-      return ok(undefined);
-    }
-    const [pack, st] = readColPack(file);
-    if (st !== Status.Success) {
-      for (const item of want) out[item.at] = err(st);
-      for (const item of counts) out[item.at] = err(st);
-      for (const at of gens) out[at] = err(st);
-      for (const at of maps) out[at] = err(st);
-      for (const at of orders) out[at] = err(st);
-      return ok(undefined);
-    }
-    for (const item of want) {
-      out[item.at] = pageAt(file, pack, item.name, item.i);
-    }
-    for (const item of counts) out[item.at] = countOf(pack, item.name);
-    for (const at of gens) out[at] = ok(genBytes(pack.gen));
-    for (const at of maps) out[at] = spanView(file, pack.map);
-    for (const at of orders) out[at] = spanView(file, pack.order);
-    return ok(undefined);
   }
 
   // readColOne reads one page. Past the index is NotFound.

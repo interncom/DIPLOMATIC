@@ -130,9 +130,10 @@ stored. A missing page number between 0 and a written page is an empty page:
 length 0, and it takes no payload bytes. A page past the stored count is
 `NotFound`.
 
-A read of several pages reads `columns` once and returns a view of each page. A
-read of one page seeks to that offset. `loadCols` asks for pages `0 .. count-1`
-and copies each view into the column buffer.
+A read of one page seeks to that offset. A read of a few pages reads the index
+and those spans, joining pages that sit together. A read of most of the file
+reads it once. `loadCols` of every column takes that path. A query asks for the
+columns it scans and copies each page into that column's buffer.
 
 ## Block file
 

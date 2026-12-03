@@ -1,10 +1,12 @@
-// PileDB apply stores heads in columns and bodies in blocks. save writes that pile.
+// PileDB apply stores heads in columns and ent records in blocks. save writes that pile.
 
 import {
   assertEquals,
   assertStrictEquals,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { bytesEqual } from "../../shared/binary.ts";
+import { Decoder } from "../../shared/codec.ts";
+import { entRowCodec } from "../../shared/codecs/ent.ts";
 import { blockSoftMaxLen } from "../../shared/blockpile/block.ts";
 import { readU32 } from "../../shared/blockpile/bytes.ts";
 import { colChunkBytes, unsetClk } from "../../shared/blockpile/column.ts";
@@ -59,11 +61,15 @@ function eidAt(n: number, ms: number): EntityID {
   return eid;
 }
 
-// bodyAt returns the bytes blockMap stores for eid index i.
+// bodyAt returns the application body stored for eid index i.
 function bodyAt(db: PileDB, i: number): Uint8Array | undefined {
   const coords = db.blockMap.get(i);
   if (coords === undefined) return undefined;
-  return db.blocks[coords[0]]?.get(coords[1]);
+  const raw = db.blocks[coords[0]]?.get(coords[1]);
+  if (raw === undefined || raw.byteLength === 0) return undefined;
+  const [row, st] = new Decoder(raw).readStruct(entRowCodec);
+  if (st !== Status.Success || row === undefined) throw new Error("ent");
+  return row.body;
 }
 
 Deno.test("PileDB starts with empty heads, dicts, and body blocks", () => {
@@ -207,7 +213,7 @@ Deno.test("PileDB apply keeps a tombstone and drops a stale mutate", async () =>
   assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
   assertEquals(bodyAt(db, 0), back);
 
-  // A live body of length 0 keeps the type and stores no bytes.
+  // A live body of length 0 keeps the type. The entry holds the ent record.
   const cleared = await db.apply([{
     eid,
     off: 12,
@@ -218,7 +224,8 @@ Deno.test("PileDB apply keeps a tombstone and drops a stale mutate", async () =>
   assertEquals(cleared.stats, [Status.Success]);
   assertEquals(db.typDict.get(db.typs.getNum(0) ?? -1), "note");
   assertEquals(bodyAt(db, 0), undefined);
-  assertEquals(db.blocks[0]?.len(0), 0);
+  const clearedLen = db.blocks[0]?.len(0);
+  assertEquals(clearedLen !== undefined && clearedLen > 0, true);
   assertEquals(db.blocks[0]?.num, 1);
 });
 
@@ -345,7 +352,7 @@ Deno.test("PileDB getEnt returns a live ent and getRow keeps a tombstone", async
   assertEquals(ent.createdAt, new Date(3_000));
   assertEquals(ent.updatedAt, new Date(3_001));
   assertEquals(ent.ctr, 1);
-  assertStrictEquals(ent.body, bodyAt(db, 0));
+  assertEquals(ent.body, bodyAt(db, 0));
   assertEquals(ent.body, body);
 
   const cleared = await db.apply([{
@@ -440,7 +447,7 @@ Deno.test("PileDB getEntities lists live ents by type, pid, tag, and time", asyn
   assertEquals(taskN, 1);
   assertEquals(notes?.[1]?.tags, ["hot", "hat"]);
   assertEquals(bytesEqual(notes?.[1]?.pid ?? new Uint8Array(), parent), true);
-  assertStrictEquals(notes?.[1]?.body, bodyAt(db, db.eids.idx(a) ?? -1));
+  assertEquals(notes?.[1]?.body, bodyAt(db, db.eids.idx(a) ?? -1));
 
   const deleted = await db.apply([{ eid: d, off: 1, ctr: 2 }]);
   assertEquals(deleted.stats, [Status.Success]);
@@ -775,7 +782,7 @@ Deno.test("PileDB save and load round-trip the pile", async () => {
   assertEquals(ent.updatedAt, new Date(3_001));
   assertEquals(ent.ctr, 1);
   assertEquals(ent.body, new Uint8Array([8, 9]));
-  assertStrictEquals(ent.body, bodyAt(loaded, 0));
+  assertEquals(ent.body, bodyAt(loaded, 0));
 
   const [bare, bareSt] = await loaded.getRow(parent);
   assertEquals(bareSt, Status.Success);

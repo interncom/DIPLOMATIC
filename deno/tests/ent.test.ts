@@ -3,7 +3,12 @@
 import { assertEquals } from "https://deno.land/std/testing/asserts.ts";
 import { bytesEqual } from "../../shared/binary.ts";
 import { Decoder } from "../../shared/codec.ts";
-import { encodeEnt, entCodec } from "../../shared/codecs/ent.ts";
+import {
+  encodeEnt,
+  encodeEntRow,
+  entCodec,
+  entRowCodec,
+} from "../../shared/codecs/ent.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
 import { Status } from "../../shared/consts.ts";
 
@@ -69,6 +74,96 @@ Deno.test("entCodec rejects a tag count past the buffer", () => {
   const dec = new Decoder(new Uint8Array([0x00, 0x05]));
   const [, st] = dec.readStruct(entCodec);
   assertEquals(st, Status.InvalidMessage);
+});
+
+Deno.test("entRowCodec roundtrip stores the head beside the body", () => {
+  const [eid, se] = makeEID({
+    id: new Uint8Array([0x11]),
+    ts: new Date(0),
+  });
+  assertEquals(se, Status.Success);
+  if (se !== Status.Success || eid === undefined) return;
+  const [pid, sp] = makeEID({
+    id: new Uint8Array([0x22]),
+    ts: new Date(0),
+  });
+  assertEquals(sp, Status.Success);
+  if (sp !== Status.Success || pid === undefined) return;
+  const body = new Uint8Array([0x0a]);
+  const [raw, st] = encodeEntRow({
+    eid,
+    crd: 1000,
+    upd: 1000,
+    ctr: 1,
+    typ: "n",
+    pid,
+    tags: ["a"],
+    rlm: "r",
+    body,
+  });
+  assertEquals(st, Status.Success);
+  if (st !== Status.Success || raw === undefined) return;
+  const dec = new Decoder(raw);
+  const [row, sd] = dec.readStruct(entRowCodec);
+  assertEquals(sd, Status.Success);
+  if (sd !== Status.Success || row === undefined) return;
+  assertEquals(dec.done(), true);
+  assertEquals(bytesEqual(row.eid, eid), true);
+  assertEquals(bytesEqual(row.pid ?? new Uint8Array(), pid), true);
+  assertEquals(row.crd, 1000);
+  assertEquals(row.upd, 1000);
+  assertEquals(row.ctr, 1);
+  assertEquals(row.typ, "n");
+  assertEquals(row.tags, ["a"]);
+  assertEquals(row.rlm, "r");
+  assertEquals(row.body, body);
+  const got = row.body;
+  if (got === undefined) return;
+  assertEquals(got.buffer, raw.buffer);
+});
+
+Deno.test("entRowCodec minimum ent is the head and empty tail fields", () => {
+  const [eid, se] = makeEID({
+    id: new Uint8Array([0x11]),
+    ts: new Date(0),
+  });
+  assertEquals(se, Status.Success);
+  if (se !== Status.Success || eid === undefined) return;
+  const [raw, st] = encodeEntRow({
+    eid,
+    crd: 1000,
+    upd: 1000,
+    ctr: 1,
+    typ: "n",
+  });
+  assertEquals(st, Status.Success);
+  if (st !== Status.Success || raw === undefined) return;
+  assertEquals(
+    raw,
+    new Uint8Array([
+      0x03,
+      0x01,
+      0x11,
+      0x00,
+      0xe8,
+      0x07,
+      0xe8,
+      0x07,
+      0x01,
+      0x01,
+      0x6e,
+      0x00,
+      0x00,
+      0x00,
+    ]),
+  );
+  const [row, sd] = new Decoder(raw).readStruct(entRowCodec);
+  assertEquals(sd, Status.Success);
+  if (sd !== Status.Success || row === undefined) return;
+  assertEquals(row.pid, undefined);
+  assertEquals(row.tags, undefined);
+  assertEquals(row.rlm, undefined);
+  assertEquals(row.body, undefined);
 });
 
 Deno.test("encodeEnt rejects a non-byte body", () => {

@@ -45,6 +45,7 @@ import {
   tagCountPath,
 } from "../../../shared/blockpile/storage/tagmap.ts";
 import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
+import { entRowCodec } from "../../../shared/codecs/ent.ts";
 import { clkBytes, Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { ValStat } from "../../../shared/valstat.ts";
@@ -605,49 +606,19 @@ function brandEid(raw: Uint8Array): EntityID {
   return take(makeEID(obj), "eid");
 }
 
-// onePage wraps the single column page that holds idx.
-function onePage(width: number, idx: number, file: Uint8Array): PageSet {
-  const per = colChunkSlots(width);
-  if (per < 1) throw new Error("page");
-  const files = new Map<number, Uint8Array>();
-  files.set(Math.floor(idx / per), file);
-  return { width, per, files };
+// rowBody reads the application body from one stored ent.
+function rowBody(stored: Uint8Array): Uint8Array {
+  const [row, st] = new Decoder(stored).readStruct(entRowCodec);
+  if (st !== Status.Success || row === undefined) throw new Error("ent");
+  return row.body ?? new Uint8Array(0);
 }
 
-// pileOne reads the live ent at idx. The slot is known, so eid chunks stay unread.
+// pileOne reads the live ent at idx from its block. The slot is known.
 async function pileOne(store: Meter, idx: number): Promise<Frame> {
   const t0 = performance.now();
-  const names = ["crds", "upds", "pids", "typs", "ctrs"];
-  const widths = [clkBytes, clkBytes, 4, 4, 4];
-  const paths: string[] = [];
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
-    const width = widths[i];
-    if (name === undefined || width === undefined) throw new Error("col");
-    const per = colChunkSlots(width);
-    const id = Math.floor(idx / per);
-    paths.push(take(colChunkPath(name, id), name));
-  }
-  const tagId = Math.floor(idx / tagChunkSlots());
-  paths.push(
-    take(strdictPath("typ"), "typ"),
-    take(strdictPath("tag"), "tag"),
-    "typs.cnt",
-    "blockmap-bodies.map",
-    take(tagChunkPath("tags", tagId), "tag"),
+  const [map, mst] = BlockMap.open(
+    take(await store.read("blockmap-bodies.map"), "map"),
   );
-  const got = await store.readMany(paths);
-
-  // Read the head slots and the dicts from that one batch.
-  const crds = onePage(clkBytes, idx, slot(got, 0, "crds"));
-  const upds = onePage(clkBytes, idx, slot(got, 1, "upds"));
-  const pids = onePage(4, idx, slot(got, 2, "pids"));
-  const typs = onePage(4, idx, slot(got, 3, "typs"));
-  const ctrs = onePage(4, idx, slot(got, 4, "ctrs"));
-  const typDict = dictOf(slot(got, 5, "typ"));
-  const tagDict = dictOf(slot(got, 6, "tag"));
-  const num = readU32(slot(got, 7, "cnt"), 0);
-  const [map, mst] = BlockMap.open(slot(got, 8, "map"));
   if (mst !== Status.Success || map === undefined) throw new Error("map");
   const coords = map.get(idx);
   if (coords === undefined) throw new Error("block");
@@ -658,35 +629,19 @@ async function pileOne(store: Meter, idx: number): Promise<Frame> {
   ).readStruct(blockCodec);
   if (bst !== Status.Success || block === undefined) throw new Error("block");
   const stored = block.get(entry);
-  if (stored === undefined) throw new Error("body");
-
-  // pid is the parent slot. Its eid is that slot in the fixture, not a pile read.
-  const pidx = numOn(pids, idx, noneIdx);
-  const typIdx = numOn(typs, idx, noneIdx);
-  const type = typDict.get(typIdx);
-  const crd = numOn(crds, idx, unsetClk);
-  const ms = numOn(upds, idx, unsetClk);
-  const ctr = numOn(ctrs, idx, 0);
-  if (type === undefined || crd === unsetClk || ms === unsetClk) {
-    throw new Error("head");
-  }
-  const per = tagChunkSlots();
-  const tagChunks = num === 0 ? 0 : Math.floor((num - 1) / per) + 1;
-  const n = tagId + 1 === tagChunks ? num - tagId * per : per;
-  const tagNames = namesOf(
-    tagDict,
-    codesAt(slot(got, 9, "tag"), n, idx - tagId * per),
-  );
+  if (stored === undefined) throw new Error("ent");
+  const [row, rst] = new Decoder(stored).readStruct(entRowCodec);
+  if (rst !== Status.Success || row === undefined) throw new Error("ent");
   const ent: Ent = {
-    eid: eidAt(1_000 + idx),
-    type,
-    createdAt: new Date(crd),
-    updatedAt: new Date(ms),
-    ctr,
-    body: stored,
+    eid: row.eid,
+    type: row.typ,
+    createdAt: new Date(row.crd),
+    updatedAt: new Date(row.upd),
+    ctr: row.ctr,
+    body: row.body ?? new Uint8Array(0),
   };
-  if (pidx !== noneIdx) ent.pid = eidAt(1_000 + pidx);
-  if (tagNames !== undefined) ent.tags = tagNames;
+  if (row.pid !== undefined) ent.pid = row.pid;
+  if (row.tags !== undefined) ent.tags = row.tags;
   const msAll = performance.now() - t0;
   return { ents: [ent], head: msAll, ms: msAll };
 }
@@ -834,6 +789,7 @@ async function materialize(
     if (block === undefined) throw new Error("block");
     const stored = block.get(entry);
     if (stored === undefined) throw new Error("body");
+    const body = rowBody(stored);
     const chunk = chunks.get(chunkAt(cuts, rank.idx));
     if (chunk === undefined) throw new Error("eid");
     const typIdx = heads.typs.numAt(rank.idx);
@@ -865,7 +821,7 @@ async function materialize(
       createdAt: new Date(crd),
       updatedAt: new Date(rank.ms),
       ctr,
-      body: stored,
+      body,
     };
     if (pid !== undefined) ent.pid = pid;
     if (tagNames !== undefined) ent.tags = tagNames;
@@ -1192,7 +1148,7 @@ console.log(
 );
 console.log(
   `one ent is index ${oneIdx}, a note whose parent is ent 0. ` +
-    "pile reads that index. sqlite reads its eid.",
+    "pile reads that block. sqlite reads its eid.",
 );
 const pileTaskCold = await pileSamples("task", true);
 const pileTaskWarm = await pileSamples("task", false);

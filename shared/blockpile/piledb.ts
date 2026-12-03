@@ -1,4 +1,4 @@
-// PileDB stores ent heads, the dicts those columns index, and the body blocks.
+// PileDB stores ent heads, the dicts those columns index, and the ent blocks.
 
 import {
   Decoder,
@@ -7,6 +7,7 @@ import {
   ICodecStruct,
 } from "../codec.ts";
 import { eidCreated } from "../codecs/eid.ts";
+import { encodeEntRow, entRowCodec } from "../codecs/ent.ts";
 import { checksumSet } from "../checksum.ts";
 import { clkBytes, Status } from "../consts.ts";
 import { EntityID, Hash, ICrypto, IOp, isMutateOp } from "../types.ts";
@@ -252,7 +253,7 @@ export class PileDB {
   // tagDict means the tag strings tags stores as codes.
   tagDict = new StrDict();
 
-  // blocks holds the ent body data chunked together into blocks, in block-index order.
+  // blocks holds stored ents, chunked into blocks, in block-index order.
   blocks: Block[] = [];
   // blockMap locates where each eid index sits in blocks.
   blockMap = new BlockMap();
@@ -1040,10 +1041,14 @@ export class PileDB {
       tags = names;
     }
 
-    // A stored body aliases the block. An empty body is a new 0-length array.
+    // A non-empty body aliases the entry. An empty body is a new 0-length array.
     const stored = block.get(entryIdx);
-    if (stored === undefined && blen !== 0) return err(Status.DatabaseError);
-    const body = stored ?? new Uint8Array(0);
+    if (stored === undefined) return err(Status.DatabaseError);
+    const [row, rst] = new Decoder(stored).readStruct(entRowCodec);
+    if (rst !== Status.Success || row === undefined) {
+      return err(Status.DatabaseError);
+    }
+    const body = row.body ?? new Uint8Array(0);
     const ent: Ent = {
       eid,
       type,
@@ -1106,8 +1111,35 @@ export class PileDB {
         return Status.InvalidParam;
       }
 
-      // Store body.
-      const bst = this.#storeBody(eidx, op.body);
+      // Dictionary-code the tags before the entry, so the entry stores those names.
+      const [tagged, tagCodeSt] = this.tags.internTags(
+        op.tags,
+        this.tagDict,
+      );
+      if (tagCodeSt !== Status.Success) return tagCodeSt;
+      if (tagged === undefined) return Status.InvalidMessage;
+      const [tagCodes, tagGrew] = tagged;
+      if (tagGrew) this.#dirty.tag = true;
+      const names: string[] = [];
+      for (const code of tagCodes) {
+        const name = this.tagDict.get(code);
+        if (name === undefined) return Status.DatabaseError;
+        names.push(name);
+      }
+
+      // Store the ent. The body bytes sit after the head fields.
+      const [packed, pst] = encodeEntRow({
+        eid: op.eid,
+        crd: created,
+        upd: updated,
+        ctr: op.ctr,
+        typ: op.type,
+        pid: op.pid,
+        tags: names.length > 0 ? names : undefined,
+        body: op.body.byteLength > 0 ? op.body : undefined,
+      });
+      if (pst !== Status.Success) return pst;
+      const bst = this.#storeBody(eidx, packed);
       if (bst !== Status.Success) return bst;
 
       // Dictionary-code and store type.
@@ -1118,15 +1150,7 @@ export class PileDB {
       const [, typSt] = this.typs.setNum(eidx, tidx);
       if (typSt !== Status.Success) return typSt;
 
-      // Dictionary-code and store tags. A new string dirties the tag dict.
-      const [tagged, tagCodeSt] = this.tags.internTags(
-        op.tags,
-        this.tagDict,
-      );
-      if (tagCodeSt !== Status.Success) return tagCodeSt;
-      if (tagged === undefined) return Status.InvalidMessage;
-      const [tagCodes, tagGrew] = tagged;
-      if (tagGrew) this.#dirty.tag = true;
+      // Store the tag codes.
       const [, tagSt] = this.tags.setTags(eidx, tagCodes);
       if (tagSt !== Status.Success) return tagSt;
     } else {
@@ -1215,9 +1239,9 @@ export class PileDB {
     if (this.tags.hasDirty()) this.#dirty.tags = true;
   }
 
-  // storeBody copies a non-empty body into the ent's block.
+  // storeBody copies a block entry into the ent's slot. No bytes clears it.
   #storeBody(eidx: number, body: Uint8Array | undefined): Status {
-    // Copy a non-empty body. A 0-length entry stores nothing.
+    // Copy a non-empty entry. A 0-length entry stores nothing.
     const stored = body === undefined || body.byteLength === 0
       ? undefined
       : new Uint8Array(body);

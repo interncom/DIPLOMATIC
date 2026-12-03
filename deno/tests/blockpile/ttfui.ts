@@ -50,10 +50,14 @@ import { clkBytes, Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { ValStat } from "../../../shared/valstat.ts";
 import { FilePileStorage, openFilePile } from "../../src/storage/pilefile.ts";
+import { openPageFile } from "../../src/storage/pagefile.ts";
+import { Pager } from "../../../shared/blockpile/pager.ts";
+import { TreeDB } from "../../../shared/blockpile/treedb.ts";
 
 const root = "/home/rdr/.cache/diplomatic-pile-bench/ttfui";
 const pileDir = `${root}/pile`;
 const sqlPath = `${root}/ents.sqlite`;
+const treePath = `${root}/ents.tree`;
 const listN = 1_000_000;
 const frameN = 50;
 const oneIdx = 500_001;
@@ -988,6 +992,48 @@ function checkEids(ents: Ent[], idxs: number[]): void {
   }
 }
 
+// buildTree writes the fixture into a TreeDB file.
+function buildTree(): void {
+  const db = createTree();
+  let parent: EntityID | undefined;
+  for (let i = 0; i < listN; i++) {
+    const id = eidAt(1_000 + i);
+    if (i === 0) parent = id;
+    const upd = createdMs + (i === tombAt ? listN : i);
+    const live = i !== tombAt;
+    const name = i % taskStep === 0 ? "task" : "note";
+    const hot = live && i % hotStep === 0;
+    const pid = live && i % 32 === 1 ? parent : undefined;
+    const st = db.put({
+      eid: id,
+      crd: createdMs,
+      upd,
+      ctr: live ? 1 : 2,
+      typ: live ? name : "",
+      pid,
+      tags: hot ? ["hot"] : undefined,
+      body: live ? body : undefined,
+    });
+    if (st !== Status.Success) throw new Error("put");
+  }
+  if (db.flush() !== Status.Success) throw new Error("flush");
+  db.close();
+}
+
+// createTree creates an empty TreeDB on treePath.
+function createTree(): TreeDB {
+  const io = take(openPageFile(treePath), "tree");
+  const pager = take(Pager.open(io), "pager");
+  return take(TreeDB.create(pager), "tree");
+}
+
+// openTree opens the TreeDB written by buildTree.
+function openTree(): TreeDB {
+  const io = take(openPageFile(treePath), "tree");
+  const pager = take(Pager.open(io), "pager");
+  return take(TreeDB.open(pager), "tree");
+}
+
 await Deno.remove(root, { recursive: true }).catch(() => undefined);
 console.log("building pile");
 const builtPile = performance.now();
@@ -997,9 +1043,14 @@ console.log("building sqlite");
 const builtSql = performance.now();
 buildSql();
 console.log(`sqlite build ${(performance.now() - builtSql).toFixed(0)} ms`);
+console.log("building tree");
+const builtTree = performance.now();
+buildTree();
+console.log(`tree build ${(performance.now() - builtTree).toFixed(0)} ms`);
 const colBytes = (await Deno.stat(`${pileDir}/columns`)).size;
 const sqlBytes = (await Deno.stat(sqlPath)).size;
-console.log(`columns ${colBytes} sqlite ${sqlBytes}`);
+const treeBytes = (await Deno.stat(treePath)).size;
+console.log(`columns ${colBytes} sqlite ${sqlBytes} tree ${treeBytes}`);
 
 const meter = new Meter(new FilePileStorage(pileDir));
 let db = openRead();
@@ -1038,6 +1089,13 @@ check(piledOne.ents, [oneIdx], "one");
 checkEids(piledOne.ents, [oneIdx]);
 check(sqlFrame(byEid, oneEid), [oneIdx], "one");
 checkEids(sqlFrame(byEid, oneEid), [oneIdx]);
+let trees = openTree();
+check(take(trees.byType("task", frameN), "task"), taskIdxs, "task");
+checkEids(take(trees.byType("task", frameN), "task"), taskIdxs);
+check(take(trees.byTag("hot", frameN), "hot"), hotIdxs, "hot");
+checkEids(take(trees.byTag("hot", frameN), "hot"), hotIdxs);
+check(treeOne(trees, oneEid).ents, [oneIdx], "one");
+checkEids(treeOne(trees, oneEid).ents, [oneIdx]);
 console.log("checked");
 
 // pileSamples times kind. Cold drops the pile directory's page cache first.
@@ -1089,6 +1147,56 @@ function sqlSamples(kind: "task" | "hot", cold: boolean): Sample[] {
     const ms = performance.now() - t0;
     check(ents, idxs, kind);
     rows.push({ ms, head: ms, bytes: 0, files: 0 });
+  }
+  return rows;
+}
+
+// treeOne times one ent from the eid tree.
+function treeOne(trees: TreeDB, eid: Uint8Array): Frame {
+  const t0 = performance.now();
+  const [ent, st] = trees.get(eid);
+  if (st !== Status.Success || ent === undefined) throw new Error("ent");
+  const ms = performance.now() - t0;
+  return { ents: [ent], head: ms, ms };
+}
+
+// treeSamples times kind on the order index. Cold reopens the pager after dropping its cache.
+function treeSamples(kind: "task" | "hot", cold: boolean): Sample[] {
+  const rows: Sample[] = [];
+  const n = cold ? 5 : 10;
+  const idxs = kind === "task" ? taskIdxs : hotIdxs;
+  for (let i = 0; i < n; i++) {
+    if (cold) {
+      trees.close();
+      dropCache(treePath);
+      trees = openTree();
+    }
+    const t0 = performance.now();
+    const ents = kind === "task"
+      ? take(trees.byType("task", frameN), "task")
+      : take(trees.byTag("hot", frameN), "hot");
+    const ms = performance.now() - t0;
+    check(ents, idxs, kind);
+    checkEids(ents, idxs);
+    rows.push({ ms, head: ms, bytes: 0, files: 0 });
+  }
+  return rows;
+}
+
+// treeOneSamples times one ent. Cold reopens the pager after dropping its cache.
+function treeOneSamples(cold: boolean): Sample[] {
+  const rows: Sample[] = [];
+  const n = cold ? 5 : 10;
+  for (let i = 0; i < n; i++) {
+    if (cold) {
+      trees.close();
+      dropCache(treePath);
+      trees = openTree();
+    }
+    const frame = treeOne(trees, oneEid);
+    check(frame.ents, [oneIdx], "one");
+    checkEids(frame.ents, [oneIdx]);
+    rows.push({ ms: frame.ms, head: frame.head, bytes: 0, files: 0 });
   }
   return rows;
 }
@@ -1162,6 +1270,12 @@ const pileOneCold = await pileOneSamples(true);
 const pileOneWarm = await pileOneSamples(false);
 const sqlOneCold = sqlOneSamples(true);
 const sqlOneWarm = sqlOneSamples(false);
+const treeTaskCold = treeSamples("task", true);
+const treeTaskWarm = treeSamples("task", false);
+const treeHotCold = treeSamples("hot", true);
+const treeHotWarm = treeSamples("hot", false);
+const treeOneCold = treeOneSamples(true);
+const treeOneWarm = treeOneSamples(false);
 report("pile type cold", pileTaskCold);
 report("pile type warm", pileTaskWarm);
 report("sqlite type cold", sqlTaskCold);
@@ -1174,6 +1288,12 @@ report("pile one cold", pileOneCold);
 report("pile one warm", pileOneWarm);
 report("sqlite one cold", sqlOneCold);
 report("sqlite one warm", sqlOneWarm);
+report("tree type cold", treeTaskCold);
+report("tree type warm", treeTaskWarm);
+report("tree tag cold", treeHotCold);
+report("tree tag warm", treeHotWarm);
+report("tree one cold", treeOneCold);
+report("tree one warm", treeOneWarm);
 const first = pileTaskCold[0];
 const hotFirst = pileHotCold[0];
 const oneFirst = pileOneCold[0];
@@ -1183,4 +1303,5 @@ console.log(
     `one bytes ${oneFirst?.bytes ?? 0} files ${oneFirst?.files ?? 0}`,
 );
 db.close();
+trees.close();
 await Deno.remove(root, { recursive: true });

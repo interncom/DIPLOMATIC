@@ -10,6 +10,7 @@ import { makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { err, ok, ValStat } from "../../../shared/valstat.ts";
+import { FilePileStorage } from "../../src/storage/pilefile.ts";
 import crypto from "../../src/crypto.ts";
 
 let sink = 0;
@@ -362,4 +363,45 @@ Deno.bench("PileDB.saveDirty insert", heavy, async () => {
   const saved = await list.saveDirty(dirtyStore);
   if (saved[1] !== Status.Success) throw new Error("saveDirty");
   keep(added);
+});
+
+// warmIdx is a note past block 0. getEnt faults its block and its head slots.
+const warmIdx = 500_001;
+const warmEid = eidAt(1_000 + warmIdx);
+const warmed = await list.getEnt(warmEid);
+if (warmed[1] !== Status.Success || warmed[0] === undefined) {
+  throw new Error("warm");
+}
+keep(list.crds.getNum(warmIdx) ?? 0);
+keep(list.upds.getNum(warmIdx) ?? 0);
+keep(list.pids.getNum(warmIdx) ?? 0);
+keep(list.typs.getNum(warmIdx) ?? 0);
+keep(list.ctrs.getNum(warmIdx) ?? 0);
+keep(warmed[0].body[0] ?? 0);
+
+// warmDisk holds the 1mm pile, so a later save rewrites the dirty spans in place.
+const warmDir = "/home/rdr/.cache/diplomatic-pile-bench/warm-upd";
+await Deno.remove(warmDir, { recursive: true }).catch(() => undefined);
+await Deno.mkdir(warmDir, { recursive: true });
+const warmDisk = new FilePileStorage(warmDir);
+const warmStored = await list.save(warmDisk);
+if (warmStored[1] !== Status.Success) throw new Error("warm save");
+
+// Each pass updates that one ent and fsyncs the dirty spans.
+// Its block and the head columns are already resident.
+let warmOff = listN;
+Deno.bench("PileDB.apply update warm disk", async () => {
+  warmOff++;
+  const res = await list.apply([{
+    eid: warmEid,
+    off: warmOff,
+    ctr: warmOff,
+    type: "note",
+    pid: listParent,
+    body: repl,
+  }]);
+  if (res.stats[0] !== Status.Success) throw new Error("apply");
+  const saved = await list.saveDirty(warmDisk);
+  if (saved[1] !== Status.Success) throw new Error("saveDirty");
+  keep(warmOff);
 });

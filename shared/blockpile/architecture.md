@@ -31,6 +31,61 @@ width-8 column holds 512 slots per page and a width-4 column holds 1,024. The
 last page is short when the slot count does not fill it. Eid chunks, tag chunks,
 and order-leaf groups use `chunkBytes` (16 KiB).
 
+## Head columns
+
+`crds`, `upds`, `pids`, `typs`, and `ctrs` are each a `Column`: one packed
+little-endian buffer, slot `i` for eid index `i`, and a set of dirty page
+indexes. `getNum` and `setNum` are Θ(1). A load reads that column's pages and
+copies them into a buffer of `num × width` bytes, Θ(N) in the stored slot count.
+Loading every head reads `columns` once, then copies each column out of that
+buffer. One update marks one page. `saveDirty` rewrites that page, at most 4
+KiB, in place when the length is unchanged. A value equal to the blank, written
+past the stored tail, is left unstored, so disk and RAM follow the stored count.
+Growing the buffer doubles it: one Θ(N) copy, amortized Θ(1) per appended slot.
+After a load the buffer is exact. A later grow holds spare up to just under
+twice the stored bytes.
+
+| Column | Slot                                      | Per stored ent | At 1,048,576 stored slots |
+| ------ | ----------------------------------------- | -------------- | ------------------------- |
+| `crds` | u64 milliseconds. Blank is `unsetClk`.    | 8 B            | 8,388,608 B, 2,048 pages  |
+| `upds` | u64 milliseconds. Blank is `unsetClk`.    | 8 B            | 8,388,608 B, 2,048 pages  |
+| `pids` | u32 eid index. Blank is `noneIdx`.        | 4 B            | 4,194,304 B, 1,024 pages  |
+| `typs` | u32 index in `typDict`. Blank is `noneIdx`. | 4 B            | 4,194,304 B, 1,024 pages  |
+| `ctrs` | u32 counter. Blank is `0`.                | 4 B            | 4,194,304 B, 1,024 pages  |
+
+With every slot stored the five columns are 28 B per ent, 29,360,128 B at the
+cap. The page index is 8 B per page, 56 KiB for those five at the cap.
+
+## Body blocks
+
+`blocks` is a `Block` array in block-index order. A block is an array of byte
+views. It takes entries until the payload reaches 16 KiB or 16,384 entries. A
+later `modify` may push that block past 16 KiB. An empty entry keeps its index
+and stores no bytes. `blockMap` is a prefix sum, one u32 per block. `get` binary
+searches it, Θ(log B), and the entry view is then Θ(1).
+
+On disk a block is a varint count, a varint length per entry, then the payloads.
+`blocks` stores one span per block. Its directory is 12 B per block (offset,
+length, capacity) plus an 8 B trailer. The map is 4 B per block, a span in
+`columns`.
+
+A load reads `blocks` once, Θ(file bytes), parses each block's lengths,
+Θ(entries), and views the payloads. The map opens in Θ(B). The views alias the
+load buffer, so those file bytes stay in RAM, plus one array slot and one view
+per entry.
+
+For N ents of average body S, the payload is about N·S. A length under 128 is a
+1 B varint. The block count B is about N / k, where k is how many bodies fit in
+16 KiB, and at most 16,384. Directory and map add 16 B per block. Empty bodies
+are about 1 B of varint per ent, and B is N / 16,384 (64 blocks at the cap).
+
+An update of an ent that already has a slot replaces the view, Θ(1), and marks
+that block dirty. The save re-encodes the block, Θ(bytes in it), and overwrites
+the span when the encoding fits the reserved capacity. The tail block grows in
+place. A block that no longer fits is appended, and the old span stays as a gap.
+A new ent appends to the open tail, Θ(1), and extends the prefix sum. That save
+rewrites the tail block. Opening a block also rewrites the map, Θ(B) bytes.
+
 ## Files
 
 `IPileStorage` is `write`, `read`, `writeMany`, and `readMany`. Callers name

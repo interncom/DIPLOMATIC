@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import libsodiumCrypto from "../src/crypto";
+import { EntDBMemory } from "../src/entdb/memory";
 import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 import { bytesEqual } from "../src/shared/binary";
@@ -273,6 +274,15 @@ describe("TreeEntDB apply", () => {
       tags: ["a", "a", ""],
     };
   }
+
+  test("apply works when held unbound", async () => {
+    const { trees } = treeWith([]);
+    const db = new TreeEntDB(trees);
+    const apply = db.apply;
+    const wrote = await apply([ins()]);
+    expect(wrote.stats).toEqual([Status.Success]);
+    db.close();
+  });
 
   test("apply, count, and clear", async () => {
     const { trees } = treeWith([]);
@@ -663,6 +673,44 @@ describe("TreeEntDB list and checksum", () => {
     const [cleared, cst] = await db.checksum(libsodiumCrypto);
     expect(cst).toBe(Status.Success);
     expect(bytesEqual(cleared ?? blank, blank)).toBe(true);
+    db.close();
+  });
+
+  test("a body-less update advances the existing row", async () => {
+    const { trees } = treeWith([]);
+    const db = new TreeEntDB(trees);
+    const mem = new EntDBMemory();
+    const first: IOp = {
+      eid: a,
+      off: 0,
+      ctr: 1,
+      type: "goal",
+      body: Uint8Array.of(1),
+    };
+    const second: IOp = {
+      eid: a,
+      off: 50,
+      ctr: 2,
+      type: "goal",
+      body: undefined,
+    };
+    expect((await db.apply([first])).stats).toEqual([Status.Success]);
+    expect((await db.apply([second])).stats).toEqual([Status.Success]);
+    expect((await mem.apply([first, second])).stats).toEqual([
+      Status.Success,
+      Status.Success,
+    ]);
+    const [row, rst] = await db.getRow<Uint8Array>(a);
+    expect(rst).toBe(Status.Success);
+    expect(row?.ctr).toBe(2);
+    expect(row?.updatedAt.getTime()).toBe(1050);
+    expect(row?.body.byteLength).toBe(0);
+    const [treeSum, tst] = await db.checksum(libsodiumCrypto);
+    const [memSum, mst] = await mem.checksum(libsodiumCrypto);
+    expect(tst).toBe(Status.Success);
+    expect(mst).toBe(Status.Success);
+    expect(bytesEqual(treeSum ?? new Uint8Array(), memSum ?? new Uint8Array()))
+      .toBe(true);
     db.close();
   });
 });

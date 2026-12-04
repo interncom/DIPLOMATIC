@@ -32,7 +32,7 @@ import {
 } from "../keyTag";
 import { accountLabel } from "../label";
 import { deleteDatabase } from "./idbutil";
-import { assignEnts, placeAccount } from "./names";
+import { assignEnts, placeAccount, treeEntsName } from "./names";
 import { ACCOUNTS_TABLE } from "./store";
 
 /**
@@ -259,7 +259,10 @@ export class IDBAccountStore implements IAccountStore {
     this.#closeData?.();
     for (const row of rows) {
       if (row.data !== undefined) await deleteDatabase(row.data);
-      if (row.ents !== undefined) await deleteDatabase(row.ents);
+      if (row.ents !== undefined) {
+        await deleteDatabase(row.ents);
+        await deleteDatabase(treeEntsName(row.ents));
+      }
     }
     const tx = this.db.transaction(ACCOUNTS_TABLE, "readwrite");
     const store = tx.objectStore(ACCOUNTS_TABLE);

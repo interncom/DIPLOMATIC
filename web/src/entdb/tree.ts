@@ -110,8 +110,8 @@ export class TreeEntDB implements IEntDB {
     return checksumEntRevs(revs, crypto);
   }
 
-  // apply runs ops in order, then flushes. A later op sees the earlier write.
-  async apply(ops: IOp[]) {
+  // apply runs ops in order, then flushes. An arrow so it can be stored unbound.
+  apply = async (ops: IOp[]) => {
     const types = new Set<string>();
     const eids: EntityID[] = [];
     const stats: Status[] = [];
@@ -154,7 +154,7 @@ export class TreeEntDB implements IEntDB {
       };
     }
     return { stats, types, eids };
-  }
+  };
 
   // clear drops every ent and tombstone, then writes the empty image.
   async clear(): Promise<Status> {
@@ -314,7 +314,10 @@ function recordOf(row: IEntRow): IEntRecord | undefined {
       typ: "",
     };
   }
-  if (!(row.body instanceof Uint8Array)) return undefined;
+  // A missing body is an empty payload. The rev still advances.
+  const body = row.body instanceof Uint8Array ? row.body : undefined;
+  if (row.body !== undefined && body === undefined) return undefined;
+  const bytes = body ?? new Uint8Array(0);
   const rec: IEntRecord = {
     eid: row.eid,
     crd: row.createdAt.getTime(),
@@ -324,7 +327,7 @@ function recordOf(row: IEntRow): IEntRecord | undefined {
   };
   if (row.pid !== undefined) rec.pid = row.pid;
   if (row.tags !== undefined) rec.tags = row.tags;
-  if (row.body.byteLength > 0) rec.body = row.body;
+  if (bytes.byteLength > 0) rec.body = bytes;
   const rlm = realmLabel(row.rlm);
   if (rlm !== undefined) rec.rlm = rlm;
   return rec;

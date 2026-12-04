@@ -1,4 +1,4 @@
-// TreeEntDB is IEntDB over a TreeDB. IndexedDB holds the pager pages.
+// TreeEntDB is IEntDB over a TreeDB. A PageStore holds the pager pages.
 
 import { bytesEqual } from "../shared/binary";
 import { type Ent } from "../shared/blockpile/ent.ts";
@@ -21,8 +21,8 @@ import {
   TagSpec,
 } from "../shared/types";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
-import { openAt } from "../stores/idb/idbutil";
 import { realmLabel } from "../stores/realm";
+import { PageIDB, type PageStore } from "./pages";
 import {
   applyOp,
   dateSpecMayMatch,
@@ -32,31 +32,28 @@ import {
   typesChanged,
 } from "./entdb";
 
-const pageStore = "pages";
-const treeIdbVersion = 1;
-
-// TreeEntDB reads ents from a TreeDB. open loads that tree from IndexedDB.
+// TreeEntDB reads ents from a TreeDB. open loads that tree from a page store.
 export class TreeEntDB implements IEntDB {
-  // constructor wraps an open tree. io is the image flush writes. db stores it.
+  // constructor wraps an open tree. io is the image flush writes. store saves it.
   constructor(
     private trees: TreeDB,
     private io?: BufIO,
-    private db?: IDBDatabase,
+    private store?: PageStore,
   ) {}
 
-  // open reads every page from db. An empty store creates a tree.
-  static async open(db: IDBDatabase): Promise<ValStat<TreeEntDB>> {
-    const [buf, bst] = await readPages(db);
+  // open reads every page from store. An empty store creates a tree.
+  static async open(store: PageStore): Promise<ValStat<TreeEntDB>> {
+    const [buf, bst] = await store.read();
     if (bst !== Status.Success) return err(bst);
     const [opened, st] = openImage(buf);
     if (st !== Status.Success || opened === undefined) return err(st);
-    return ok(new TreeEntDB(opened.trees, opened.io, db));
+    return ok(new TreeEntDB(opened.trees, opened.io, store));
   }
 
-  // close releases the tree and the IndexedDB connection.
+  // close releases the tree and the page store.
   close() {
     this.trees.close();
-    if (this.db !== undefined) this.db.close();
+    if (this.store !== undefined) this.store.close();
   }
 
   // getRow returns the live ent or the tombstone for eid.
@@ -168,8 +165,8 @@ export class TreeEntDB implements IEntDB {
       opened.trees.close();
       return fst;
     }
-    if (this.db !== undefined) {
-      const wst = await writePages(this.db, opened.io.buf);
+    if (this.store !== undefined) {
+      const wst = await commitPages(this.store, opened.io);
       if (wst !== Status.Success) {
         opened.trees.close();
         return wst;
@@ -223,12 +220,14 @@ export class TreeEntDB implements IEntDB {
     return ok(liveEnt(ent, body));
   }
 
-  // persist flushes the pager, then writes pages when this tree has a database.
+  // persist flushes the tree, then commits the dirty pages.
   async #persist(): Promise<Status> {
     const st = this.trees.flush();
     if (st !== Status.Success) return st;
-    if (this.db === undefined || this.io === undefined) return Status.Success;
-    return writePages(this.db, this.io.buf);
+    if (this.store === undefined || this.io === undefined) {
+      return Status.Success;
+    }
+    return commitPages(this.store, this.io);
   }
 
   // restore reopens a flushed image after a failed persist.
@@ -331,54 +330,21 @@ function recordOf(row: IEntRow): IEntRecord | undefined {
   return rec;
 }
 
-// writePages replaces the page store with buf. Keys stay dense from 0.
-function writePages(db: IDBDatabase, buf: Uint8Array): Promise<Status> {
-  if (buf.byteLength % pageBytes !== 0) {
-    return Promise.resolve(Status.DatabaseError);
-  }
-  let tx: IDBTransaction;
-  try {
-    tx = db.transaction(pageStore, "readwrite");
-  } catch {
-    return Promise.resolve(Status.DatabaseError);
-  }
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (st: Status) => {
-      if (done) return;
-      done = true;
-      resolve(st);
-    };
-    const store = tx.objectStore(pageStore);
-    const n = buf.byteLength / pageBytes;
-    let failed = false;
-    tx.oncomplete = () => {
-      finish(failed ? Status.DatabaseError : Status.Success);
-    };
-    tx.onerror = () => finish(Status.DatabaseError);
-    store.clear();
-    for (let i = 0; i < n; i++) {
-      const page = buf.slice(i * pageBytes, (i + 1) * pageBytes);
-      const req = store.put(page, i);
-      req.onerror = () => {
-        failed = true;
-      };
-    }
-  });
+// commitPages writes io's dirty pages. A failed commit leaves the store as it was.
+function commitPages(store: PageStore, io: BufIO): Promise<Status> {
+  const count = io.buf.byteLength / pageBytes;
+  if (!Number.isInteger(count)) return Promise.resolve(Status.DatabaseError);
+  return store.write(count, io.takeDirty());
 }
 
-// openTreeEntDB opens name and loads its pager pages.
+// openTreeEntDB opens a new page database and loads its tree.
 export async function openTreeEntDB(
   name: string,
 ): Promise<ValStat<TreeEntDB>> {
-  let db: IDBDatabase;
-  try {
-    db = await openAt(name, treeIdbVersion, upgradePages);
-  } catch {
-    return err(Status.DatabaseClosed);
-  }
-  const opened = await TreeEntDB.open(db);
-  if (opened[1] !== Status.Success) db.close();
+  const [store, st] = await PageIDB.open(name);
+  if (st !== Status.Success || store === undefined) return err(st);
+  const opened = await TreeEntDB.open(store);
+  if (opened[1] !== Status.Success) store.close();
   return opened;
 }
 
@@ -410,85 +376,24 @@ function isByteBody<T>(body: Uint8Array): body is Uint8Array & T {
   return body instanceof Uint8Array;
 }
 
-// upgradePages creates the out-of-line page store.
-function upgradePages(db: IDBDatabase): void {
-  if (!db.objectStoreNames.contains(pageStore)) {
-    db.createObjectStore(pageStore);
-  }
-}
-
-// readPages loads pages 0..n into one buffer. An empty store is undefined.
-function readPages(
-  db: IDBDatabase,
-): Promise<ValStat<Uint8Array | undefined>> {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (res: ValStat<Uint8Array | undefined>) => {
-      if (done) return;
-      done = true;
-      resolve(res);
-    };
-    const tx = db.transaction(pageStore, "readonly");
-    const pages: Uint8Array[] = [];
-    const req = tx.objectStore(pageStore).openCursor();
-    tx.onerror = () => finish(err(Status.DatabaseError));
-    req.onerror = (ev) => {
-      ev.preventDefault();
-      finish(err(Status.DatabaseError));
-    };
-    req.onsuccess = () => {
-      if (done) return;
-      const cur = req.result;
-      if (cur === null) {
-        finish(ok(packPages(pages)));
-        return;
-      }
-      const page = pageOf(cur.key, cur.value, pages.length);
-      if (page === undefined) {
-        finish(err(Status.InvalidMessage));
-        return;
-      }
-      pages.push(page);
-      cur.continue();
-    };
-  });
-}
-
-// packPages joins pages in order. No pages is an empty file.
-function packPages(pages: Uint8Array[]): Uint8Array | undefined {
-  if (pages.length === 0) return undefined;
-  const buf = new Uint8Array(pages.length * pageBytes);
-  for (let i = 0; i < pages.length; i++) buf.set(pages[i], i * pageBytes);
-  return buf;
-}
-
-// pageOf accepts the next page id and one full page. Anything else is absent.
-function pageOf(
-  key: IDBValidKey,
-  value: unknown,
-  next: number,
-): Uint8Array | undefined {
-  if (key !== next) return undefined;
-  let bytes: Uint8Array | undefined;
-  if (value instanceof Uint8Array && value.byteLength === pageBytes) {
-    bytes = value;
-  } else if (value instanceof ArrayBuffer && value.byteLength === pageBytes) {
-    bytes = new Uint8Array(value);
-  }
-  if (bytes === undefined) return undefined;
-
-  // Copy before the cursor moves. IndexedDB may reuse the value buffer.
-  const copy = new Uint8Array(pageBytes);
-  copy.set(bytes);
-  return copy;
-}
-
 // BufIO is the pager file image. Reads copy so the cache can outlive the source.
 class BufIO implements PageIO {
   buf: Uint8Array;
+  #dirty = new Set<number>();
 
   constructor(buf: Uint8Array | undefined) {
     this.buf = buf ?? new Uint8Array(0);
+  }
+
+  // takeDirty copies the dirty pages and clears the set.
+  takeDirty(): Array<readonly [number, Uint8Array]> {
+    const out: Array<readonly [number, Uint8Array]> = [];
+    for (const id of this.#dirty) {
+      const off = id * pageBytes;
+      out.push([id, this.buf.slice(off, off + pageBytes)]);
+    }
+    this.#dirty.clear();
+    return out;
   }
 
   // read copies len bytes at off. An empty file is NotFound.
@@ -500,19 +405,23 @@ class BufIO implements PageIO {
     return ok(this.buf.slice(off, off + len));
   }
 
-  // write copies bytes at off, growing the buffer.
+  // write copies one page at off. off is a page boundary.
   write(off: number, bytes: Uint8Array): Status {
-    const end = off + bytes.byteLength;
+    if (off % pageBytes !== 0 || bytes.byteLength !== pageBytes) {
+      return Status.StorageError;
+    }
+    const end = off + pageBytes;
     if (end > this.buf.byteLength) {
       const next = new Uint8Array(end);
       next.set(this.buf);
       this.buf = next;
     }
     this.buf.set(bytes, off);
+    this.#dirty.add(off / pageBytes);
     return Status.Success;
   }
 
-  // sync keeps the buffer. IndexedDB is written by a later flush.
+  // sync keeps the buffer. The page store is written by a later commit.
   sync(): Status {
     return Status.Success;
   }

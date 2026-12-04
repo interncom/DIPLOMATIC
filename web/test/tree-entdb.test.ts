@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import libsodiumCrypto from "../src/crypto";
+import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 import { bytesEqual } from "../src/shared/binary";
 import { pageBytes, type PageIO, Pager } from "../src/shared/blockpile/pager";
@@ -90,6 +91,12 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                 const copy = new Uint8Array(val.byteLength);
                 copy.set(val);
                 stored.set(key, copy);
+              });
+              return { onerror: null };
+            },
+            delete(key: number) {
+              ops.push(() => {
+                stored.delete(key);
               });
               return { onerror: null };
             },
@@ -202,7 +209,7 @@ describe("TreeEntDB get", () => {
   test("open reads the same ent back from IndexedDB pages", async () => {
     const { trees, pages } = treeWith([row]);
     trees.close();
-    const [db, st] = await TreeEntDB.open(fakePageDb(pages));
+    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb(pages)));
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     const [ent, est] = await db.getEnt<Uint8Array>(eid);
@@ -216,7 +223,7 @@ describe("TreeEntDB get", () => {
   });
 
   test("an empty store opens and misses", async () => {
-    const [db, st] = await TreeEntDB.open(fakePageDb([]));
+    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb([])));
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     const [ent, est] = await db.getRow(eid);
@@ -227,14 +234,14 @@ describe("TreeEntDB get", () => {
 
   test("a short page is an invalid file", async () => {
     const [db, st] = await TreeEntDB.open(
-      fakePageDb([new Uint8Array(3)]),
+      new PageIDB(fakePageDb([new Uint8Array(3)])),
     );
     expect(st).toBe(Status.InvalidMessage);
     expect(db).toBeUndefined();
   });
 
   test("a cursor error is DatabaseError", async () => {
-    const [db, st] = await TreeEntDB.open(fakePageDb([], true));
+    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb([], true)));
     expect(st).toBe(Status.DatabaseError);
     expect(db).toBeUndefined();
   });
@@ -336,13 +343,13 @@ describe("TreeEntDB apply", () => {
 
   test("apply and clear persist pages", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(idb);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
     db.close();
 
-    const [again, ast] = await TreeEntDB.open(idb);
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [ent, est] = await again.getEnt<Uint8Array>(eid);
@@ -354,7 +361,7 @@ describe("TreeEntDB apply", () => {
     expect(await again.clear()).toBe(Status.Success);
     again.close();
 
-    const [blank, bst] = await TreeEntDB.open(idb);
+    const [blank, bst] = await TreeEntDB.open(new PageIDB(idb));
     expect(bst).toBe(Status.Success);
     if (blank === undefined) return;
     const [row, rst] = await blank.getRow(eid);
@@ -368,7 +375,7 @@ describe("TreeEntDB apply", () => {
 
   test("a failed page write rolls the apply back", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(idb);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
@@ -392,7 +399,7 @@ describe("TreeEntDB apply", () => {
     db.close();
 
     idb.failWrite = false;
-    const [again, ast] = await TreeEntDB.open(idb);
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [kept, kst] = await again.getEnt<Uint8Array>(eid);
@@ -418,7 +425,7 @@ describe("TreeEntDB list and checksum", () => {
 
   test("lists a type and an updatedAt window", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(idb);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect(
@@ -502,7 +509,7 @@ describe("TreeEntDB list and checksum", () => {
     expect(nums(left)).toEqual([1, 3]);
     db.close();
 
-    const [again, ast] = await TreeEntDB.open(idb);
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [kept] = await again.getEntities<Uint8Array>({ type: "goal" });
@@ -657,5 +664,49 @@ describe("TreeEntDB list and checksum", () => {
     expect(cst).toBe(Status.Success);
     expect(bytesEqual(cleared ?? blank, blank)).toBe(true);
     db.close();
+  });
+});
+
+describe("PageIDB", () => {
+  test("a commit updates dirty rows and drops the tail", async () => {
+    const keep = new Uint8Array(pageBytes).fill(1);
+    const mid = new Uint8Array(pageBytes).fill(2);
+    const tail = new Uint8Array(pageBytes).fill(3);
+    const store = new PageIDB(fakePageDb([keep, mid, tail]));
+    const [buf, st] = await store.read();
+    expect(st).toBe(Status.Success);
+    expect(buf?.byteLength).toBe(pageBytes * 3);
+
+    const next = new Uint8Array(pageBytes).fill(9);
+    expect(await store.write(3, [[1, next]])).toBe(Status.Success);
+    const [kept, kst] = await store.read();
+    expect(kst).toBe(Status.Success);
+    expect(kept?.[0]).toBe(1);
+    expect(kept?.[pageBytes]).toBe(9);
+    expect(kept?.[pageBytes * 2]).toBe(3);
+
+    const head = new Uint8Array(pageBytes).fill(4);
+    expect(await store.write(1, [[0, head]])).toBe(Status.Success);
+    const [shrunk, sst] = await store.read();
+    expect(sst).toBe(Status.Success);
+    expect(shrunk?.byteLength).toBe(pageBytes);
+    expect(shrunk?.[0]).toBe(4);
+    store.close();
+  });
+
+  test("a failed commit leaves every row", async () => {
+    const idb = fakePageDb([new Uint8Array(pageBytes).fill(1)]);
+    const store = new PageIDB(idb);
+    const [first, fst] = await store.read();
+    expect(fst).toBe(Status.Success);
+    expect(first?.byteLength).toBe(pageBytes);
+    idb.failWrite = true;
+    expect(await store.write(0, [])).toBe(Status.DatabaseError);
+    idb.failWrite = false;
+    const [buf, st] = await store.read();
+    expect(st).toBe(Status.Success);
+    expect(buf?.byteLength).toBe(pageBytes);
+    expect(buf?.[0]).toBe(1);
+    store.close();
   });
 });

@@ -18,6 +18,7 @@ import {
   revFromHead,
 } from "./entdb/entdb";
 import { EntIDB } from "./entdb/idb";
+import { openTreeEntDB, TreeEntDB } from "./entdb/tree";
 import { EntDBMemory, type EntDBMemoryOptions } from "./entdb/memory";
 import {
   useClient,
@@ -241,6 +242,7 @@ export {
   openDiplomaticClient,
   openEntDB,
   openIDBStore,
+  openTreeEntDB,
   PasskeySeedStore,
   prfCapable,
   PrfSeedStore,
@@ -254,6 +256,7 @@ export {
   StateManager,
   Status,
   SyncClient,
+  TreeEntDB,
   TypedEventEmitter,
   useClient,
   useClientState,

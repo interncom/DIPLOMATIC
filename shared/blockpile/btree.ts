@@ -32,7 +32,7 @@ export class Btree {
   static create(pager: Pager): ValStat<Btree> {
     const id = pager.alloc();
     const [page, st] = pager.page(id);
-    if (st !== Status.Success || page === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     init(page, kindLeaf, 0);
     pager.dirty(id);
     return ok(new Btree(pager, id));
@@ -71,7 +71,7 @@ export class Btree {
     // The root split. The new root has one separator and two children.
     const id = this.#pager.alloc();
     const [page, pst] = this.#pager.page(id);
-    if (pst !== Status.Success || page === undefined) return pst;
+    if (pst !== Status.Success) return pst;
     init(page, kindBranch, this.#root);
     if (!place(page, 0, up.sep, idBytes(up.right))) {
       return Status.DatabaseError;
@@ -89,12 +89,11 @@ export class Btree {
   ): Status {
     const [found, st] = this.#seek(this.#root, prefix);
     if (st !== Status.Success) return st;
-    if (found === undefined) return Status.DatabaseError;
     let id = found[0];
     let i = found[1];
     while (id !== 0) {
       const [page, pst] = this.#pager.page(id);
-      if (pst !== Status.Success || page === undefined) return pst;
+      if (pst !== Status.Success) return pst;
       if ((page[0] ?? 0) !== kindLeaf) return Status.DatabaseError;
       const n = nOf(page);
       while (i < n) {
@@ -117,10 +116,9 @@ export class Btree {
   ): Status {
     const [found, st] = this.#seek(this.#root, end);
     if (st !== Status.Success) return st;
-    if (found === undefined) return Status.DatabaseError;
     let id = found[0];
     const [first, fst] = this.#pager.page(id);
-    if (fst !== Status.Success || first === undefined) return fst;
+    if (fst !== Status.Success) return fst;
     let page = first;
     let i = found[1];
 
@@ -129,7 +127,7 @@ export class Btree {
       id = prevOf(page);
       if (id === 0) return Status.Success;
       const [prev, pst] = this.#pager.page(id);
-      if (pst !== Status.Success || prev === undefined) return pst;
+      if (pst !== Status.Success) return pst;
       page = prev;
       i = nOf(page);
     }
@@ -143,7 +141,7 @@ export class Btree {
       id = prevOf(page);
       if (id === 0) return Status.Success;
       const [prev, pst] = this.#pager.page(id);
-      if (pst !== Status.Success || prev === undefined) return pst;
+      if (pst !== Status.Success) return pst;
       page = prev;
       i = nOf(page);
     }
@@ -153,7 +151,7 @@ export class Btree {
   // get walks to the leaf that would hold key.
   #get(id: number, key: Uint8Array): ValStat<Uint8Array | undefined> {
     const [page, st] = this.#pager.page(id);
-    if (st !== Status.Success || page === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if ((page[0] ?? 0) === kindLeaf) {
       const i = lower(page, key);
       if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
@@ -171,7 +169,6 @@ export class Btree {
   #del(id: number, key: Uint8Array): Status {
     const [page, st] = this.#pager.page(id);
     if (st !== Status.Success) return st;
-    if (page === undefined) return Status.DatabaseError;
     if ((page[0] ?? 0) === kindLeaf) {
       const i = lower(page, key);
       if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
@@ -195,7 +192,7 @@ export class Btree {
     edge: boolean,
   ): ValStat<Split | undefined> {
     const [page, st] = this.#pager.page(id);
-    if (st !== Status.Success || page === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if ((page[0] ?? 0) === kindLeaf) {
       return this.#insLeaf(id, page, key, val, edge);
     }
@@ -215,10 +212,10 @@ export class Btree {
       return ok(undefined);
     }
     const [split, sst] = this.#split(id, page, kindBranch);
-    if (sst !== Status.Success || split === undefined) return err(sst);
+    if (sst !== Status.Success) return err(sst);
     const dest = cmp(up.sep, split.sep) < 0 ? id : split.right;
     const [into, dst] = this.#pager.page(dest);
-    if (dst !== Status.Success || into === undefined) return err(dst);
+    if (dst !== Status.Success) return err(dst);
     const j = lower(into, up.sep);
     if (!insertCell(into, j, up.sep, idBytes(up.right))) {
       return err(Status.DatabaseError);
@@ -250,10 +247,10 @@ export class Btree {
     }
     // An ordered insert lands at an edge. Keep that full page and open a sibling.
     const [split, st] = this.#splitLeaf(id, page, key, edge);
-    if (st !== Status.Success || split === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     const dest = cmp(key, split.sep) < 0 ? id : split.right;
     const [into, dst] = this.#pager.page(dest);
-    if (dst !== Status.Success || into === undefined) return err(dst);
+    if (dst !== Status.Success) return err(dst);
     if (!insertCell(into, lower(into, key), key, val)) {
       return err(Status.DatabaseError);
     }
@@ -267,7 +264,7 @@ export class Btree {
     probe: Uint8Array,
   ): ValStat<[number, number]> {
     const [page, st] = this.#pager.page(id);
-    if (st !== Status.Success || page === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if ((page[0] ?? 0) === kindLeaf) return ok([id, lower(page, probe)]);
     if ((page[0] ?? 0) !== kindBranch) return err(Status.DatabaseError);
     const child = childAt(page, descend(page, probe));
@@ -300,7 +297,7 @@ export class Btree {
     const sep = keyAt(page, at).slice();
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
-    if (st !== Status.Success || right === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     init(right, kindLeaf, 0);
     for (let i = at; i < n; i++) {
       const k = keyAt(page, i).slice();
@@ -321,7 +318,7 @@ export class Btree {
     const n = nOf(page);
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
-    if (st !== Status.Success || right === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     init(right, kindLeaf, 0);
     for (let i = 0; i < n; i++) {
       const k = keyAt(page, i).slice();
@@ -346,7 +343,7 @@ export class Btree {
   ): ValStat<Split> {
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
-    if (st !== Status.Success || right === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     const sep = key.slice();
     init(right, kindLeaf, 0);
     const tst = this.#tie(id, page, rightId, right);
@@ -369,7 +366,7 @@ export class Btree {
     putU32(right, 12, leftId);
     if (oldNext === 0) return Status.Success;
     const [nxt, st] = this.#pager.page(oldNext);
-    if (st !== Status.Success || nxt === undefined) return st;
+    if (st !== Status.Success) return st;
     putU32(nxt, 12, rightId);
     this.#pager.dirty(oldNext);
     return Status.Success;
@@ -383,7 +380,7 @@ export class Btree {
     const sep = keyAt(page, mid).slice();
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
-    if (st !== Status.Success || right === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
 
     // A leaf keeps the separator key. A branch pushes it up.
     const from = kind === kindLeaf ? mid : mid + 1;

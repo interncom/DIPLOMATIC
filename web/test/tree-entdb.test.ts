@@ -1,12 +1,15 @@
 import { describe, expect, test } from "vitest";
-import { pageBytes, Pager, type PageIO } from "../src/shared/blockpile/pager";
+import libsodiumCrypto from "../src/crypto";
+import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
+import { bytesEqual } from "../src/shared/binary";
+import { pageBytes, type PageIO, Pager } from "../src/shared/blockpile/pager";
 import { TreeDB } from "../src/shared/blockpile/treedb";
+import { checksumEntRevs } from "../src/shared/checksum";
 import { type IEntRecord } from "../src/shared/codecs/ent";
 import { makeEID } from "../src/shared/codecs/eid";
 import { Status } from "../src/shared/consts";
-import type { EntityID, IOp } from "../src/shared/types";
+import type { EntityID, IEntRev, IOp } from "../src/shared/types";
 import { err, ok, type ValStat } from "../src/shared/valstat";
-import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 
 class MemIO implements PageIO {
   buf = new Uint8Array(0);
@@ -396,5 +399,168 @@ describe("TreeEntDB apply", () => {
     expect(kst).toBe(Status.Success);
     expect(kept?.type).toBe("note");
     again.close();
+  });
+});
+
+describe("TreeEntDB list and checksum", () => {
+  const a = eidOf(1);
+  const b = eidOf(2);
+  const c = eidOf(3);
+  const task = eidOf(4);
+
+  function op(eid: EntityID, off: number, type: string, n: number): IOp {
+    return { eid, off, ctr: 1, type, body: Uint8Array.of(n) };
+  }
+
+  function nums(ents: { body: Uint8Array }[] | undefined): number[] {
+    return (ents ?? []).map((ent) => ent.body[0] ?? -1);
+  }
+
+  test("lists a type and an updatedAt window", async () => {
+    const idb = fakePageDb([]);
+    const [db, st] = await TreeEntDB.open(idb);
+    expect(st).toBe(Status.Success);
+    if (db === undefined) return;
+    expect(
+      (await db.apply([
+        op(b, 100, "goal", 2),
+        op(a, 0, "goal", 1),
+        op(c, 200, "goal", 3),
+        op(task, 100, "task", 9),
+      ])).stats,
+    ).toEqual([
+      Status.Success,
+      Status.Success,
+      Status.Success,
+      Status.Success,
+    ]);
+
+    const [goals, gst] = await db.getEntities<Uint8Array>({ type: "goal" });
+    expect(gst).toBe(Status.Success);
+    expect(nums(goals)).toEqual([1, 2, 3]);
+    const [tasks] = await db.getEntities<Uint8Array>({ type: "task" });
+    expect(nums(tasks)).toEqual([9]);
+    const [other] = await db.getEntities<Uint8Array>({ type: "note" });
+    expect(nums(other)).toEqual([]);
+
+    const range = { range: { start: new Date(1000), end: new Date(1100) } };
+    const [win, wst] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      updatedAt: range,
+    });
+    expect(wst).toBe(Status.Success);
+    expect(nums(win)).toEqual([1, 2]);
+
+    const [exStart] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      updatedAt: {
+        range: {
+          start: new Date(1000),
+          end: new Date(1200),
+          excludeStart: true,
+        },
+      },
+    });
+    expect(nums(exStart)).toEqual([2, 3]);
+
+    const [exEnd] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      updatedAt: {
+        range: {
+          start: new Date(1000),
+          end: new Date(1100),
+          excludeEnd: true,
+        },
+      },
+    });
+    expect(nums(exEnd)).toEqual([1]);
+
+    const [exact, est] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      updatedAt: new Date(1100),
+    });
+    expect(est).toBe(Status.Success);
+    expect(nums(exact)).toEqual([2]);
+
+    const [none] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      updatedAt: new Date(Number.NaN),
+    });
+    expect(nums(none)).toEqual([]);
+
+    const [bad, bst] = await db.getEntities({
+      type: "goal",
+      updatedAt: { range: { start: new Date(1200), end: new Date(1000) } },
+    });
+    expect(bst).toBe(Status.InvalidParam);
+    expect(bad).toBeUndefined();
+
+    const [byPid, pst] = await db.getEntities({ type: "goal", pid: task });
+    expect(pst).toBe(Status.NotImplemented);
+    expect(byPid).toBeUndefined();
+    const [byTag, tst] = await db.getEntities({ type: "goal", tag: "a" });
+    expect(tst).toBe(Status.NotImplemented);
+    expect(byTag).toBeUndefined();
+
+    expect((await db.apply([{ eid: b, off: 300, ctr: 2 }])).stats).toEqual([
+      Status.Success,
+    ]);
+    const [left] = await db.getEntities<Uint8Array>({ type: "goal" });
+    expect(nums(left)).toEqual([1, 3]);
+    db.close();
+
+    const [again, ast] = await TreeEntDB.open(idb);
+    expect(ast).toBe(Status.Success);
+    if (again === undefined) return;
+    const [kept] = await again.getEntities<Uint8Array>({ type: "goal" });
+    expect(nums(kept)).toEqual([1, 3]);
+    again.close();
+  });
+
+  test("checksum covers live ents and tombstones", async () => {
+    const { trees } = treeWith([]);
+    const db = new TreeEntDB(trees);
+    const [empty, emptySt] = await db.checksum(libsodiumCrypto);
+    expect(emptySt).toBe(Status.Success);
+    const blank = await libsodiumCrypto.blake3(new Uint8Array(0));
+    expect(bytesEqual(empty ?? blank, blank)).toBe(true);
+
+    expect(
+      (await db.apply([
+        op(a, 0, "goal", 1),
+        op(b, 100, "goal", 2),
+      ])).stats,
+    ).toEqual([Status.Success, Status.Success]);
+    const revA: IEntRev = { eid: a, updatedAt: new Date(1000), ctr: 1 };
+    const revB: IEntRev = { eid: b, updatedAt: new Date(1100), ctr: 1 };
+    const [sum, sst] = await db.checksum(libsodiumCrypto);
+    expect(sst).toBe(Status.Success);
+    const [ab, abSt] = await checksumEntRevs([revA, revB], libsodiumCrypto);
+    const [ba, baSt] = await checksumEntRevs([revB, revA], libsodiumCrypto);
+    expect(abSt).toBe(Status.Success);
+    expect(baSt).toBe(Status.Success);
+    expect(bytesEqual(sum ?? blank, ab ?? blank)).toBe(true);
+    expect(bytesEqual(sum ?? blank, ba ?? blank)).toBe(true);
+    expect(bytesEqual(sum ?? blank, blank)).toBe(false);
+
+    expect((await db.apply([{ eid: b, off: 300, ctr: 2 }])).stats).toEqual([
+      Status.Success,
+    ]);
+    const tomb: IEntRev = { eid: b, updatedAt: new Date(1300), ctr: 2 };
+    const [after, afterSt] = await db.checksum(libsodiumCrypto);
+    const [want, wantSt] = await checksumEntRevs(
+      [revA, tomb],
+      libsodiumCrypto,
+    );
+    expect(afterSt).toBe(Status.Success);
+    expect(wantSt).toBe(Status.Success);
+    expect(bytesEqual(after ?? blank, want ?? blank)).toBe(true);
+    expect(bytesEqual(after ?? blank, sum ?? blank)).toBe(false);
+
+    expect(await db.clear()).toBe(Status.Success);
+    const [cleared, cst] = await db.checksum(libsodiumCrypto);
+    expect(cst).toBe(Status.Success);
+    expect(bytesEqual(cleared ?? blank, blank)).toBe(true);
+    db.close();
   });
 });

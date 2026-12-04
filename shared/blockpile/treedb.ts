@@ -4,7 +4,7 @@ import { Decoder } from "../codec.ts";
 import { encodeEntRow, entRowCodec, IEntRecord } from "../codecs/ent.ts";
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
-import { putBE, putU32, readBE, readU32 } from "./bytes.ts";
+import { putBE, putU32, readBE, readTime, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
@@ -123,6 +123,54 @@ export class TreeDB {
     });
     if (st !== Status.Success) return err(st);
     return ok(n);
+  }
+
+  // ofType returns live ents of typ, oldest update first.
+  // lo and hi bound that time, inclusive. Omit a side to leave it open.
+  ofType(typ: string, lo?: number, hi?: number): ValStat<Ent[]> {
+    const pre = this.#prefix(typ);
+    if (pre === undefined) return err(Status.VarLimitExceeded);
+    const out: Ent[] = [];
+    let fail = Status.Success;
+    const st = this.typ.scan(pre, (key) => {
+      if (key.byteLength < pre.byteLength + 12) {
+        fail = Status.InvalidMessage;
+        return false;
+      }
+      const ms = readTime(key, pre.byteLength);
+      if (lo !== undefined && ms < lo) return true;
+      if (hi !== undefined && ms > hi) return false;
+      const [ent, est] = this.#at(readBE(key, key.byteLength - 4));
+      if (est !== Status.Success) {
+        fail = est;
+        return false;
+      }
+      if (ent === undefined) {
+        fail = Status.DatabaseError;
+        return false;
+      }
+      out.push(ent);
+      return true;
+    });
+    if (st !== Status.Success) return err(st);
+    if (fail !== Status.Success) return err(fail);
+    return ok(out);
+  }
+
+  // each visits every stored ent, including tombstones, in row-id order.
+  // The body aliases the page until fn returns.
+  each(fn: (ent: Ent) => boolean): Status {
+    let fail = Status.Success;
+    const st = this.row.scan(new Uint8Array(0), (_key, val) => {
+      const [row, rst] = new Decoder(val).readStruct(entRowCodec);
+      if (rst !== Status.Success) {
+        fail = rst;
+        return false;
+      }
+      return fn(entOf(row));
+    });
+    if (st !== Status.Success) return st;
+    return fail;
   }
 
   // flush stores the four roots, the next row id, and writes dirty pages.

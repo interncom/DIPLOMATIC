@@ -4,21 +4,24 @@ import { type Ent } from "../shared/blockpile/ent.ts";
 import { pageBytes, type PageIO, Pager } from "../shared/blockpile/pager.ts";
 import { TreeDB } from "../shared/blockpile/treedb.ts";
 import { type IEntRecord } from "../shared/codecs/ent.ts";
+import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";
 import {
+  DateSpec,
   EntitiesQuery,
   EntityID,
   Hash,
   ICrypto,
   IEntDB,
   IEntity,
+  IEntRev,
   IEntRow,
   IOp,
 } from "../shared/types";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";
 import { realmLabel } from "../stores/realm";
-import { applyOp, isLiveEnt, typesChanged } from "./entdb";
+import { applyOp, dateSpecMayMatch, isLiveEnt, typesChanged } from "./entdb";
 
 const pageStore = "pages";
 const treeIdbVersion = 1;
@@ -64,11 +67,24 @@ export class TreeEntDB implements IEntDB {
     return ok(row);
   }
 
-  // getEntities is not implemented yet.
+  // getEntities lists live ents of one type. pid and tag are not implemented yet.
   async getEntities<T>(
-    _query: EntitiesQuery,
+    query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    return err(Status.NotImplemented);
+    if ("pid" in query || "tag" in query) return err(Status.NotImplemented);
+    const [win, bst] = bounds(query);
+    if (bst !== Status.Success) return err(bst);
+    if (win === undefined) return ok([]);
+    const [ents, st] = this.trees.ofType(query.type, win.lo, win.hi);
+    if (st !== Status.Success) return err(st);
+    const out: IEntity<T>[] = [];
+    for (const ent of ents ?? []) {
+      if (ent.type.length === 0) continue;
+      const body = byteBody<T>(ent.body);
+      if (body === undefined) return err(Status.InvalidMessage);
+      out.push(liveEnt(ent, body));
+    }
+    return ok(out);
   }
 
   // countEntities counts live ents of one type. Tombstones are not indexed.
@@ -76,9 +92,19 @@ export class TreeEntDB implements IEntDB {
     return this.trees.countType(type);
   }
 
-  // checksum is not implemented yet.
-  async checksum(_crypto: ICrypto): Promise<ValStat<Hash>> {
-    return err(Status.NotImplemented);
+  // checksum covers live ents and tombstones. Order does not matter.
+  async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
+    const revs: IEntRev[] = [];
+    const st = this.trees.each((ent) => {
+      revs.push({
+        eid: ent.eid,
+        updatedAt: ent.updatedAt,
+        ctr: ent.ctr,
+      });
+      return true;
+    });
+    if (st !== Status.Success) return err(st);
+    return checksumEntRevs(revs, crypto);
   }
 
   // apply runs ops in order, then flushes. A later op sees the earlier write.
@@ -183,6 +209,29 @@ export class TreeEntDB implements IEntDB {
     this.trees = opened.trees;
     this.io = opened.io;
   }
+}
+
+// bounds is the inclusive update window. Undefined matches nothing.
+function bounds(
+  query: { type: string } | { type: string; updatedAt: DateSpec },
+): ValStat<{ lo?: number; hi?: number } | undefined> {
+  if (!("updatedAt" in query)) return ok({});
+  const spec = query.updatedAt;
+  const [may, st] = dateSpecMayMatch(spec);
+  if (st !== Status.Success) return err(st);
+  if (!may) return ok(undefined);
+  if (spec instanceof Date) {
+    const ms = spec.getTime();
+    if (!Number.isFinite(ms)) return ok(undefined);
+    return ok({ lo: ms, hi: ms });
+  }
+  let lo = spec.range.start.getTime();
+  let hi = spec.range.end.getTime();
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return ok(undefined);
+  if (spec.range.excludeStart === true) lo += 1;
+  if (spec.range.excludeEnd === true) hi -= 1;
+  if (lo > hi) return ok(undefined);
+  return ok({ lo, hi });
 }
 
 // openImage opens buf, or creates a tree when buf is missing or empty.

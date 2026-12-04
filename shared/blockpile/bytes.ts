@@ -55,3 +55,12 @@ export function putTime(buf: Uint8Array, off: number, ms: number) {
     x >>= 8n;
   }
 }
+
+// readTime reads the 8 big-endian bytes written by putTime.
+export function readTime(buf: Uint8Array, off: number): number {
+  let x = 0n;
+  for (let i = 0; i < 8; i++) {
+    x = (x << 8n) | BigInt(buf[off + i] ?? 0);
+  }
+  return Number(x);
+}

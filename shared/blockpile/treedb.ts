@@ -112,6 +112,19 @@ export class TreeDB {
     return this.#top(this.tag, tag, n);
   }
 
+  // countType counts live ents of typ. An empty type is not indexed.
+  countType(typ: string): ValStat<number> {
+    const pre = this.#prefix(typ);
+    if (pre === undefined) return err(Status.VarLimitExceeded);
+    let n = 0;
+    const st = this.typ.scan(pre, () => {
+      n++;
+      return true;
+    });
+    if (st !== Status.Success) return err(st);
+    return ok(n);
+  }
+
   // flush stores the four roots, the next row id, and writes dirty pages.
   flush(): Status {
     const meta = this.pager.meta();

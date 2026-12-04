@@ -3,6 +3,7 @@
 import { type Ent } from "../shared/blockpile/ent.ts";
 import { pageBytes, type PageIO, Pager } from "../shared/blockpile/pager.ts";
 import { TreeDB } from "../shared/blockpile/treedb.ts";
+import { type IEntRecord } from "../shared/codecs/ent.ts";
 import { Status } from "../shared/consts";
 import {
   EntitiesQuery,
@@ -17,31 +18,27 @@ import {
 import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";
 import { realmLabel } from "../stores/realm";
-import { isLiveEnt } from "./entdb";
+import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 
 const pageStore = "pages";
 const treeIdbVersion = 1;
 
 // TreeEntDB reads ents from a TreeDB. open loads that tree from IndexedDB.
 export class TreeEntDB implements IEntDB {
-  // constructor wraps an open tree. db is set when the pages came from IndexedDB.
-  constructor(private trees: TreeDB, private db?: IDBDatabase) {}
+  // constructor wraps an open tree. io is the image flush writes. db stores it.
+  constructor(
+    private trees: TreeDB,
+    private io?: BufIO,
+    private db?: IDBDatabase,
+  ) {}
 
   // open reads every page from db. An empty store creates a tree.
   static async open(db: IDBDatabase): Promise<ValStat<TreeEntDB>> {
     const [buf, bst] = await readPages(db);
     if (bst !== Status.Success) return err(bst);
-    const io = new BufIO(buf);
-    const [pager, pst] = Pager.open(io);
-    if (pst !== Status.Success || pager === undefined) return err(pst);
-    const [trees, tst] = buf === undefined
-      ? TreeDB.create(pager)
-      : TreeDB.open(pager);
-    if (tst !== Status.Success || trees === undefined) {
-      pager.close();
-      return err(tst);
-    }
-    return ok(new TreeEntDB(trees, db));
+    const [opened, st] = openImage(buf);
+    if (st !== Status.Success || opened === undefined) return err(st);
+    return ok(new TreeEntDB(opened.trees, opened.io, db));
   }
 
   // close releases the tree and the IndexedDB connection.
@@ -74,11 +71,9 @@ export class TreeEntDB implements IEntDB {
     return err(Status.NotImplemented);
   }
 
-  // countEntities is not implemented yet.
-  async countEntities(
-    _query: { type: string },
-  ): Promise<ValStat<number>> {
-    return err(Status.NotImplemented);
+  // countEntities counts live ents of one type. Tombstones are not indexed.
+  async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
+    return this.trees.countType(type);
   }
 
   // checksum is not implemented yet.
@@ -86,18 +81,72 @@ export class TreeEntDB implements IEntDB {
     return err(Status.NotImplemented);
   }
 
-  // apply is not implemented yet.
+  // apply runs ops in order, then flushes. A later op sees the earlier write.
   async apply(ops: IOp[]) {
-    return {
-      stats: ops.map(() => Status.NotImplemented),
-      types: new Set<string>(),
-      eids: [],
-    };
+    const types = new Set<string>();
+    const eids: EntityID[] = [];
+    const stats: Status[] = [];
+    const prior = this.io?.buf.slice();
+    let changed = false;
+    for (const op of ops) {
+      const [curr, cst] = this.#row<Uint8Array>(op.eid);
+      if (cst !== Status.Success) {
+        stats.push(cst);
+        continue;
+      }
+      const [next, st] = applyOp(curr, op);
+      if (st !== Status.Success || next === undefined) {
+        stats.push(st === Status.Success ? Status.InternalError : st);
+        continue;
+      }
+      const rec = recordOf(next);
+      if (rec === undefined) {
+        stats.push(Status.InvalidParam);
+        continue;
+      }
+      const pst = this.trees.put(rec);
+      if (pst !== Status.Success) {
+        stats.push(pst);
+        continue;
+      }
+      for (const t of typesChanged(curr, next)) types.add(t);
+      eids.push(op.eid);
+      stats.push(Status.Success);
+      changed = true;
+    }
+    if (!changed) return { stats, types, eids };
+    const fst = await this.#persist();
+    if (fst !== Status.Success) {
+      this.#restore(prior);
+      return {
+        stats: stats.map((s) => s === Status.Success ? fst : s),
+        types: new Set<string>(),
+        eids: [],
+      };
+    }
+    return { stats, types, eids };
   }
 
-  // clear is not implemented yet.
+  // clear drops every ent and tombstone, then writes the empty image.
   async clear(): Promise<Status> {
-    return Status.NotImplemented;
+    const [opened, st] = openImage(undefined);
+    if (st !== Status.Success || opened === undefined) return st;
+    const fst = opened.trees.flush();
+    if (fst !== Status.Success) {
+      opened.trees.close();
+      return fst;
+    }
+    if (this.db !== undefined) {
+      const wst = await writePages(this.db, opened.io.buf);
+      if (wst !== Status.Success) {
+        opened.trees.close();
+        return wst;
+      }
+    }
+    this.trees.close();
+    this.trees = opened.trees;
+    this.io = opened.io;
+    return Status.Success;
   }
 
   // row reads eid once. An empty type is a tombstone, so getEnt can drop it.
@@ -116,6 +165,103 @@ export class TreeEntDB implements IEntDB {
     if (body === undefined) return err(Status.InvalidMessage);
     return ok(liveEnt(ent, body));
   }
+
+  // persist flushes the pager, then writes pages when this tree has a database.
+  async #persist(): Promise<Status> {
+    const st = this.trees.flush();
+    if (st !== Status.Success) return st;
+    if (this.db === undefined || this.io === undefined) return Status.Success;
+    return writePages(this.db, this.io.buf);
+  }
+
+  // restore reopens a flushed image after a failed persist.
+  #restore(buf: Uint8Array | undefined): void {
+    if (buf === undefined) return;
+    const [opened, st] = openImage(buf);
+    if (st !== Status.Success || opened === undefined) return;
+    this.trees.close();
+    this.trees = opened.trees;
+    this.io = opened.io;
+  }
+}
+
+// openImage opens buf, or creates a tree when buf is missing or empty.
+function openImage(
+  buf: Uint8Array | undefined,
+): ValStat<{ trees: TreeDB; io: BufIO }> {
+  const empty = buf === undefined || buf.byteLength === 0;
+  const io = new BufIO(empty ? undefined : buf);
+  const [pager, pst] = Pager.open(io);
+  if (pst !== Status.Success || pager === undefined) return err(pst);
+  const [trees, tst] = empty ? TreeDB.create(pager) : TreeDB.open(pager);
+  if (tst !== Status.Success || trees === undefined) {
+    pager.close();
+    return err(tst);
+  }
+  return ok({ trees, io });
+}
+
+// recordOf packs a live ent or a tombstone. A non-byte body is undefined.
+function recordOf(row: IEntRow): IEntRecord | undefined {
+  if (!isLiveEnt(row)) {
+    return {
+      eid: row.eid,
+      crd: row.updatedAt.getTime(),
+      upd: row.updatedAt.getTime(),
+      ctr: row.ctr,
+      typ: "",
+    };
+  }
+  if (!(row.body instanceof Uint8Array)) return undefined;
+  const rec: IEntRecord = {
+    eid: row.eid,
+    crd: row.createdAt.getTime(),
+    upd: row.updatedAt.getTime(),
+    ctr: row.ctr,
+    typ: row.type,
+  };
+  if (row.pid !== undefined) rec.pid = row.pid;
+  if (row.tags !== undefined) rec.tags = row.tags;
+  if (row.body.byteLength > 0) rec.body = row.body;
+  const rlm = realmLabel(row.rlm);
+  if (rlm !== undefined) rec.rlm = rlm;
+  return rec;
+}
+
+// writePages replaces the page store with buf. Keys stay dense from 0.
+function writePages(db: IDBDatabase, buf: Uint8Array): Promise<Status> {
+  if (buf.byteLength % pageBytes !== 0) {
+    return Promise.resolve(Status.DatabaseError);
+  }
+  let tx: IDBTransaction;
+  try {
+    tx = db.transaction(pageStore, "readwrite");
+  } catch {
+    return Promise.resolve(Status.DatabaseError);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (st: Status) => {
+      if (done) return;
+      done = true;
+      resolve(st);
+    };
+    const store = tx.objectStore(pageStore);
+    const n = buf.byteLength / pageBytes;
+    let failed = false;
+    tx.oncomplete = () => {
+      finish(failed ? Status.DatabaseError : Status.Success);
+    };
+    tx.onerror = () => finish(Status.DatabaseError);
+    store.clear();
+    for (let i = 0; i < n; i++) {
+      const page = buf.slice(i * pageBytes, (i + 1) * pageBytes);
+      const req = store.put(page, i);
+      req.onerror = () => {
+        failed = true;
+      };
+    }
+  });
 }
 
 // openTreeEntDB opens name and loads its pager pages.

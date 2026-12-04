@@ -31,13 +31,13 @@ export class TreeDB {
   // create allocates an empty row tree and empty eid, type, and tag indexes.
   static create(pager: Pager): ValStat<TreeDB> {
     const [row, rs] = Btree.create(pager);
-    if (rs !== Status.Success || row === undefined) return err(rs);
+    if (rs !== Status.Success) return err(rs);
     const [eid, es] = Btree.create(pager);
-    if (es !== Status.Success || eid === undefined) return err(es);
+    if (es !== Status.Success) return err(es);
     const [typ, ts] = Btree.create(pager);
-    if (ts !== Status.Success || typ === undefined) return err(ts);
+    if (ts !== Status.Success) return err(ts);
     const [tag, gs] = Btree.create(pager);
-    if (gs !== Status.Success || tag === undefined) return err(gs);
+    if (gs !== Status.Success) return err(gs);
     return ok(new TreeDB(pager, row, eid, typ, tag, 1));
   }
 
@@ -63,7 +63,6 @@ export class TreeDB {
   put(row: IEntRecord): Status {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
-    if (raw === undefined) return Status.DatabaseError;
     const [idRaw, ist] = this.eid.get(row.eid);
     if (ist !== Status.Success) return ist;
 
@@ -88,7 +87,6 @@ export class TreeDB {
     if (oldRaw === undefined) return Status.DatabaseError;
     const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
     if (dst !== Status.Success) return dst;
-    if (old === undefined) return Status.DatabaseError;
     const pst = this.row.put(rowKey, raw, true);
     if (pst !== Status.Success) return pst;
     const ust = this.#unindex(old, rowId);
@@ -141,7 +139,6 @@ export class TreeDB {
     if (raw === undefined) return ok(undefined);
     const [row, rst] = new Decoder(raw).readStruct(entRowCodec);
     if (rst !== Status.Success) return err(rst);
-    if (row === undefined) return err(Status.DatabaseError);
     return ok(entOf(row));
   }
 

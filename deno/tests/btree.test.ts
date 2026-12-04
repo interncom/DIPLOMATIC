@@ -1,8 +1,10 @@
 // Pager and B+ tree round-trips.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { makeEID } from "../../shared/codecs/eid.ts";
 import { Btree } from "../../shared/blockpile/btree.ts";
 import { PageIO, Pager } from "../../shared/blockpile/pager.ts";
+import { TreeDB } from "../../shared/blockpile/treedb.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
@@ -93,6 +95,50 @@ Deno.test("btree puts, overwrites, and scans across splits", () => {
   });
   assertEquals(sst, Status.Success);
   assertEquals(seen, [256, 257, 258]);
+  const back: number[] = [];
+  const rst = tree.rscan(prefix, Uint8Array.of(0, 0, 2), (k) => {
+    back.push((k[2] ?? 0) * 256 + (k[3] ?? 0));
+    return back.length < 3;
+  });
+  assertEquals(rst, Status.Success);
+  assertEquals(back, [511, 510, 509]);
+});
+
+Deno.test("btree keeps an ordered insert packed", () => {
+  const desc = new MemIO();
+  const { pager, tree } = openTree(desc);
+  const n = 4000;
+  for (let i = n; i >= 1; i--) {
+    assertEquals(tree.put(key(i), val(i)), Status.Success);
+  }
+  assertEquals(idsOf(tree), range(1, n));
+  // A half split of this key would take about twice the pages.
+  assertEquals(pager.count <= 16, true);
+
+  const mid = new MemIO();
+  const { tree: gaps } = openTree(mid);
+  for (let i = 0; i < n; i += 2) {
+    assertEquals(gaps.put(key(i), val(i)), Status.Success);
+  }
+  for (let i = 1; i < n; i += 2) {
+    assertEquals(gaps.put(key(i), val(i)), Status.Success);
+  }
+  assertEquals(idsOf(gaps), range(0, n - 1));
+
+  // Two prefixes, each appended in time order, stay packed after they split apart.
+  const both = new MemIO();
+  const { pager: wide, tree: groups } = openTree(both);
+  const m = 8000;
+  for (let i = 0; i < m; i++) {
+    const buf = new Uint8Array(5);
+    buf[0] = i % 5 === 0 ? 2 : 1;
+    buf[1] = (i >>> 24) & 0xff;
+    buf[2] = (i >>> 16) & 0xff;
+    buf[3] = (i >>> 8) & 0xff;
+    buf[4] = i & 0xff;
+    assertEquals(groups.put(buf, val(i), true), Status.Success);
+  }
+  assertEquals(wide.count <= 40, true);
 });
 
 Deno.test("btree reopens from the pager file", () => {
@@ -123,6 +169,91 @@ Deno.test("btree reopens from the pager file", () => {
   assertEquals(lst, Status.Success);
   assertEquals(last, val(299));
   re.close();
+});
+
+// range is lo through hi.
+function range(lo: number, hi: number): number[] {
+  const out: number[] = [];
+  for (let i = lo; i <= hi; i++) out.push(i);
+  return out;
+}
+
+// idsOf scans every key and returns its integer.
+function idsOf(tree: Btree): number[] {
+  const out: number[] = [];
+  const st = tree.scan(new Uint8Array(0), (k) => {
+    const b0 = k[0] ?? 0;
+    const b1 = k[1] ?? 0;
+    const b2 = k[2] ?? 0;
+    const b3 = k[3] ?? 0;
+    out.push(((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0);
+    return true;
+  });
+  if (st !== Status.Success) throw new Error("scan");
+  return out;
+}
+
+Deno.test("btree remove leaves neighbors and a bump appends", () => {
+  const { tree } = openTree(new MemIO());
+  for (let i = 1; i <= 40; i++) {
+    assertEquals(tree.put(key(i), val(i), true), Status.Success);
+  }
+  assertEquals(tree.remove(key(10)), Status.Success);
+  assertEquals(tree.remove(key(10)), Status.Success);
+  const [gone, gst] = tree.get(key(10));
+  assertEquals(gst, Status.Success);
+  assertEquals(gone, undefined);
+  const [stay, sst] = tree.get(key(11));
+  assertEquals(sst, Status.Success);
+  assertEquals(stay, val(11));
+  assertEquals(tree.put(key(41), val(41), true), Status.Success);
+  const ids = idsOf(tree);
+  assertEquals(ids[ids.length - 1], 41);
+  assertEquals(ids.includes(10), false);
+});
+
+Deno.test("treedb bump moves the ent to the end of its type", () => {
+  const io = new MemIO();
+  const [pager, pst] = Pager.open(io);
+  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
+  const [db, dst] = TreeDB.create(pager);
+  if (dst !== Status.Success || db === undefined) throw new Error("tree");
+  for (const n of [1, 2, 3]) {
+    const [eid, est] = makeEID({ id: Uint8Array.of(n), ts: new Date(0) });
+    if (est !== Status.Success || eid === undefined) throw new Error("eid");
+    assertEquals(
+      db.put({ eid, crd: 0, upd: n, ctr: 1, typ: "note", tags: ["hot"] }),
+      Status.Success,
+    );
+  }
+  const [bumped, bst] = makeEID({ id: Uint8Array.of(2), ts: new Date(0) });
+  if (bst !== Status.Success || bumped === undefined) throw new Error("eid");
+  assertEquals(
+    db.put({ eid: bumped, crd: 0, upd: 9, ctr: 2, typ: "note", tags: ["hot"] }),
+    Status.Success,
+  );
+  const [byTyp, tst] = db.byType("note", 10);
+  if (tst !== Status.Success || byTyp === undefined) throw new Error("typ");
+  assertEquals(byTyp.map((ent) => ent.updatedAt.getTime()), [9, 3, 1]);
+  const [byTag, gst] = db.byTag("hot", 10);
+  if (gst !== Status.Success || byTag === undefined) throw new Error("tag");
+  assertEquals(byTag.map((ent) => ent.updatedAt.getTime()), [9, 3, 1]);
+  const [one, oneSt] = db.get(bumped);
+  if (oneSt !== Status.Success || one === undefined) throw new Error("get");
+  assertEquals(one.updatedAt.getTime(), 9);
+  assertEquals(db.flush(), Status.Success);
+  db.close();
+
+  const [re, reSt] = Pager.open(io);
+  if (reSt !== Status.Success || re === undefined) throw new Error("re");
+  const [again, againSt] = TreeDB.open(re);
+  if (againSt !== Status.Success || again === undefined) {
+    throw new Error("open");
+  }
+  const [got, gotSt] = again.get(bumped);
+  if (gotSt !== Status.Success || got === undefined) throw new Error("get");
+  assertEquals(got.ctr, 2);
+  again.close();
 });
 
 // metaOf reads the root page id stored in the pager meta.

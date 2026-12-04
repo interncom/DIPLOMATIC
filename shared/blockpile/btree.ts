@@ -8,8 +8,8 @@ import { pageBytes, Pager } from "./pager.ts";
 const kindLeaf = 1;
 const kindBranch = 2;
 
-// headBytes is the node header. Slots of u16 cell offsets follow it.
-const headBytes = 12;
+// headBytes is the node header: counts, the next leaf, and the previous leaf.
+const headBytes = 16;
 
 // maxKey is the longest key, in bytes.
 const maxKey = 1024;
@@ -53,13 +53,18 @@ export class Btree {
     return this.#get(this.#root, key);
   }
 
-  // put inserts key or replaces its value. A key or value that cannot fit is VarLimitExceeded.
-  put(key: Uint8Array, val: Uint8Array): Status {
+  // remove drops key and leaves its leaf in place, so a later insert can reuse the hole.
+  remove(key: Uint8Array): Status {
+    return this.#del(this.#root, key);
+  }
+
+  // put inserts key or replaces its value. edge splits a full leaf at key.
+  put(key: Uint8Array, val: Uint8Array, edge = false): Status {
     if (key.byteLength > maxKey) return Status.VarLimitExceeded;
     if (4 + key.byteLength + val.byteLength + 2 > pageBytes - headBytes) {
       return Status.VarLimitExceeded;
     }
-    const [up, st] = this.#ins(this.#root, key, val);
+    const [up, st] = this.#ins(this.#root, key, val, edge);
     if (st !== Status.Success) return st;
     if (up === undefined) return Status.Success;
 
@@ -104,6 +109,47 @@ export class Btree {
     return Status.Success;
   }
 
+  // rscan visits keys with prefix backward, from the last key before end.
+  rscan(
+    prefix: Uint8Array,
+    end: Uint8Array,
+    fn: (key: Uint8Array, val: Uint8Array) => boolean,
+  ): Status {
+    const [found, st] = this.#seek(this.#root, end);
+    if (st !== Status.Success) return st;
+    if (found === undefined) return Status.DatabaseError;
+    let id = found[0];
+    const [first, fst] = this.#pager.page(id);
+    if (fst !== Status.Success || first === undefined) return fst;
+    let page = first;
+    let i = found[1];
+
+    // The slot is the first key >= end. Start on the key before it.
+    if (i === 0) {
+      id = prevOf(page);
+      if (id === 0) return Status.Success;
+      const [prev, pst] = this.#pager.page(id);
+      if (pst !== Status.Success || prev === undefined) return pst;
+      page = prev;
+      i = nOf(page);
+    }
+    while (id !== 0) {
+      while (i > 0) {
+        i--;
+        const key = keyAt(page, i);
+        if (!hasPrefix(key, prefix)) return Status.Success;
+        if (!fn(key, valAt(page, i))) return Status.Success;
+      }
+      id = prevOf(page);
+      if (id === 0) return Status.Success;
+      const [prev, pst] = this.#pager.page(id);
+      if (pst !== Status.Success || prev === undefined) return pst;
+      page = prev;
+      i = nOf(page);
+    }
+    return Status.Success;
+  }
+
   // get walks to the leaf that would hold key.
   #get(id: number, key: Uint8Array): ValStat<Uint8Array | undefined> {
     const [page, st] = this.#pager.page(id);
@@ -121,22 +167,45 @@ export class Btree {
     return this.#get(child, key);
   }
 
+  // del drops key under id. A missing key is success.
+  #del(id: number, key: Uint8Array): Status {
+    const [page, st] = this.#pager.page(id);
+    if (st !== Status.Success) return st;
+    if (page === undefined) return Status.DatabaseError;
+    if ((page[0] ?? 0) === kindLeaf) {
+      const i = lower(page, key);
+      if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
+        dropSlot(page, i);
+        compact(page);
+        this.#pager.dirty(id);
+      }
+      return Status.Success;
+    }
+    if ((page[0] ?? 0) !== kindBranch) return Status.DatabaseError;
+    const child = childAt(page, descend(page, key));
+    if (child < 0) return Status.DatabaseError;
+    return this.#del(child, key);
+  }
+
   // ins inserts key under id. A split returns the separator for the parent.
   #ins(
     id: number,
     key: Uint8Array,
     val: Uint8Array,
+    edge: boolean,
   ): ValStat<Split | undefined> {
     const [page, st] = this.#pager.page(id);
     if (st !== Status.Success || page === undefined) return err(st);
-    if ((page[0] ?? 0) === kindLeaf) return this.#insLeaf(id, page, key, val);
+    if ((page[0] ?? 0) === kindLeaf) {
+      return this.#insLeaf(id, page, key, val, edge);
+    }
     if ((page[0] ?? 0) !== kindBranch) return err(Status.DatabaseError);
 
     // Descend into the child that covers key. A key equal to a separator sits on the right.
     const i = descend(page, key);
     const child = childAt(page, i);
     if (child < 0) return err(Status.DatabaseError);
-    const [up, ust] = this.#ins(child, key, val);
+    const [up, ust] = this.#ins(child, key, val, edge);
     if (ust !== Status.Success) return err(ust);
     if (up === undefined) return ok(undefined);
 
@@ -164,6 +233,7 @@ export class Btree {
     page: Uint8Array,
     key: Uint8Array,
     val: Uint8Array,
+    edge: boolean,
   ): ValStat<Split | undefined> {
     const i = lower(page, key);
     if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
@@ -178,7 +248,8 @@ export class Btree {
       this.#pager.dirty(id);
       return ok(undefined);
     }
-    const [split, st] = this.#split(id, page, kindLeaf);
+    // An ordered insert lands at an edge. Keep that full page and open a sibling.
+    const [split, st] = this.#splitLeaf(id, page, key, edge);
     if (st !== Status.Success || split === undefined) return err(st);
     const dest = cmp(key, split.sep) < 0 ? id : split.right;
     const [into, dst] = this.#pager.page(dest);
@@ -204,6 +275,106 @@ export class Btree {
     return this.#seek(child, probe);
   }
 
+  // splitLeaf splits a full leaf. edge cuts at key so the next prefix stays apart.
+  #splitLeaf(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+    edge: boolean,
+  ): ValStat<Split> {
+    const n = nOf(page);
+    if (n < 1) return err(Status.DatabaseError);
+    if (cmp(key, keyAt(page, 0)) < 0) return this.#shiftRight(id, page);
+    if (cmp(key, keyAt(page, n - 1)) > 0) {
+      return this.#spillRight(id, page, key);
+    }
+    const at = lower(page, key);
+    if (edge && at > 0 && at < n) return this.#splitAt(id, page, at);
+    return this.#split(id, page, kindLeaf);
+  }
+
+  // splitAt moves keys from slot at onto a new right page. The new key stays here.
+  #splitAt(id: number, page: Uint8Array, at: number): ValStat<Split> {
+    const n = nOf(page);
+    if (at <= 0 || at >= n) return err(Status.DatabaseError);
+    const sep = keyAt(page, at).slice();
+    const rightId = this.#pager.alloc();
+    const [right, st] = this.#pager.page(rightId);
+    if (st !== Status.Success || right === undefined) return err(st);
+    init(right, kindLeaf, 0);
+    for (let i = at; i < n; i++) {
+      const k = keyAt(page, i).slice();
+      const v = valAt(page, i).slice();
+      if (!place(right, i - at, k, v)) return err(Status.DatabaseError);
+    }
+    setN(page, at);
+    const tst = this.#tie(id, page, rightId, right);
+    if (tst !== Status.Success) return err(tst);
+    compact(page);
+    this.#pager.dirty(id);
+    this.#pager.dirty(rightId);
+    return ok({ sep, right: rightId });
+  }
+
+  // shiftRight moves every cell onto a new right sibling. The smaller key lands here.
+  #shiftRight(id: number, page: Uint8Array): ValStat<Split> {
+    const n = nOf(page);
+    const rightId = this.#pager.alloc();
+    const [right, st] = this.#pager.page(rightId);
+    if (st !== Status.Success || right === undefined) return err(st);
+    init(right, kindLeaf, 0);
+    for (let i = 0; i < n; i++) {
+      const k = keyAt(page, i).slice();
+      const v = valAt(page, i).slice();
+      if (!place(right, i, k, v)) return err(Status.DatabaseError);
+    }
+    const sep = keyAt(right, 0).slice();
+    setN(page, 0);
+    const tst = this.#tie(id, page, rightId, right);
+    if (tst !== Status.Success) return err(tst);
+    compact(page);
+    this.#pager.dirty(id);
+    this.#pager.dirty(rightId);
+    return ok({ sep, right: rightId });
+  }
+
+  // spillRight opens an empty right sibling for a key past the last one.
+  #spillRight(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+  ): ValStat<Split> {
+    const rightId = this.#pager.alloc();
+    const [right, st] = this.#pager.page(rightId);
+    if (st !== Status.Success || right === undefined) return err(st);
+    const sep = key.slice();
+    init(right, kindLeaf, 0);
+    const tst = this.#tie(id, page, rightId, right);
+    if (tst !== Status.Success) return err(tst);
+    this.#pager.dirty(id);
+    this.#pager.dirty(rightId);
+    return ok({ sep, right: rightId });
+  }
+
+  // tie links right after left and points the old next leaf back at right.
+  #tie(
+    leftId: number,
+    left: Uint8Array,
+    rightId: number,
+    right: Uint8Array,
+  ): Status {
+    const oldNext = sideOf(left);
+    putU32(left, 8, rightId);
+    putU32(right, 8, oldNext);
+    putU32(right, 12, leftId);
+    if (oldNext === 0) return Status.Success;
+    const [nxt, st] = this.#pager.page(oldNext);
+    if (st !== Status.Success || nxt === undefined) return st;
+    putU32(nxt, 12, rightId);
+    this.#pager.dirty(oldNext);
+    return Status.Success;
+  }
+
   // split moves the upper half of id into a new page and returns the separator.
   #split(id: number, page: Uint8Array, kind: number): ValStat<Split> {
     const n = nOf(page);
@@ -224,8 +395,11 @@ export class Btree {
       const val = valAt(page, i).slice();
       if (!place(right, i - from, key, val)) return err(Status.DatabaseError);
     }
-    setN(page, kind === kindLeaf ? mid : mid);
-    if (kind === kindLeaf) putU32(page, 8, rightId);
+    setN(page, mid);
+    if (kind === kindLeaf) {
+      const tst = this.#tie(id, page, rightId, right);
+      if (tst !== Status.Success) return err(tst);
+    }
     compact(page);
     this.#pager.dirty(id);
     this.#pager.dirty(rightId);
@@ -234,11 +408,12 @@ export class Btree {
 }
 
 // init writes an empty node. side is the leaf's next page, or the branch's first child.
-function init(page: Uint8Array, kind: number, side: number): void {
+function init(page: Uint8Array, kind: number, side: number, prev = 0): void {
   page.fill(0);
   page[0] = kind;
   putU16(page, 4, pageBytes);
   putU32(page, 8, side);
+  putU32(page, 12, prev);
 }
 
 // nOf returns how many keys the node holds.
@@ -259,6 +434,11 @@ function cellLo(page: Uint8Array): number {
 // sideOf returns the leaf sibling or the branch's first child.
 function sideOf(page: Uint8Array): number {
   return readU32(page, 8);
+}
+
+// prevOf returns the previous leaf. 0 means this is the first leaf.
+function prevOf(page: Uint8Array): number {
+  return readU32(page, 12);
 }
 
 // slotAt returns the page offset of cell i.
@@ -418,10 +598,12 @@ function compact(page: Uint8Array): void {
   }
   const kind = page[0] ?? 0;
   const side = sideOf(page);
+  const prev = prevOf(page);
   page.fill(0);
   page[0] = kind;
   setN(page, n);
   putU32(page, 8, side);
+  putU32(page, 12, prev);
   let lo = pageBytes;
   for (let i = n - 1; i >= 0; i--) {
     const cell = cells[i];

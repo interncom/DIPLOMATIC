@@ -1,4 +1,4 @@
-// TreeDB stores ents in one pager: an eid tree plus type and tag order trees.
+// TreeDB stores ents in one pager, ordered by row id, with eid, type, and tag indexes.
 
 import { Decoder } from "../codec.ts";
 import { encodeEntRow, entRowCodec, IEntRecord } from "../codecs/ent.ts";
@@ -12,44 +12,59 @@ import { Ent } from "./piledb.ts";
 // maxKey is the longest order key, in bytes. btree rejects a longer key.
 const maxKey = 1024;
 
-// emptyVal is the order-tree value. The eid tree holds the ent.
+// emptyVal is the order-tree value. The row tree holds the ent.
 const emptyVal = new Uint8Array(0);
 
 const utf8 = new TextEncoder();
 const keyBuf = new Uint8Array(maxKey);
+const rowKey = new Uint8Array(4);
 
-// TreeDB is the eid tree and the two order indexes, in one pager.
+// TreeDB is the row tree plus eid, type, and tag indexes, in one pager.
 export class TreeDB {
   #pager: Pager;
+  #row: Btree;
   #eid: Btree;
   #typ: Btree;
   #tag: Btree;
+  // next is the next autoint row id. The first row is 1.
+  #next: number;
   // pres means the order-key prefix of a type or tag already indexed.
   #pres = new Map<string, Uint8Array>();
 
-  // constructor opens the three trees. create and open are the public entries.
-  private constructor(pager: Pager, eid: Btree, typ: Btree, tag: Btree) {
+  // constructor opens the four trees. create and open are the public entries.
+  private constructor(
+    pager: Pager,
+    row: Btree,
+    eid: Btree,
+    typ: Btree,
+    tag: Btree,
+    next: number,
+  ) {
     this.#pager = pager;
+    this.#row = row;
     this.#eid = eid;
     this.#typ = typ;
     this.#tag = tag;
+    this.#next = next;
   }
 
-  // create allocates an empty eid tree and empty type and tag trees.
+  // create allocates an empty row tree and empty eid, type, and tag indexes.
   static create(pager: Pager): ValStat<TreeDB> {
+    const [row, rs] = Btree.create(pager);
+    if (rs !== Status.Success || row === undefined) return err(rs);
     const [eid, es] = Btree.create(pager);
     if (es !== Status.Success || eid === undefined) return err(es);
     const [typ, ts] = Btree.create(pager);
     if (ts !== Status.Success || typ === undefined) return err(ts);
     const [tag, gs] = Btree.create(pager);
     if (gs !== Status.Success || tag === undefined) return err(gs);
-    return ok(new TreeDB(pager, eid, typ, tag));
+    return ok(new TreeDB(pager, row, eid, typ, tag, 1));
   }
 
   // open returns the trees whose roots were stored by flush.
   static open(pager: Pager): ValStat<TreeDB> {
     const meta = pager.meta();
-    if (meta === undefined || meta.byteLength < 12) {
+    if (meta === undefined || meta.byteLength < 20) {
       return err(Status.InvalidMessage);
     }
     return ok(
@@ -58,40 +73,56 @@ export class TreeDB {
         Btree.open(pager, readU32(meta, 0)),
         Btree.open(pager, readU32(meta, 4)),
         Btree.open(pager, readU32(meta, 8)),
+        Btree.open(pager, readU32(meta, 12)),
+        readU32(meta, 16),
       ),
     );
   }
 
-  // put stores row under its eid. A non-empty type and each tag are indexed by updated time.
+  // put stores row under the next row id, or the row id already indexed for its eid.
   put(row: IEntRecord): Status {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
     if (raw === undefined) return Status.DatabaseError;
-    const pst = this.#eid.put(row.eid, raw);
-    if (pst !== Status.Success) return pst;
+    const [idRaw, ist] = this.#eid.get(row.eid);
+    if (ist !== Status.Success) return ist;
 
-    // An empty type is not indexed. A tombstone uses that.
-    if (row.typ.length > 0) {
-      const tst = this.#index(this.#typ, row.typ, row.upd, row.eid);
-      if (tst !== Status.Success) return tst;
+    // A new eid appends. A known eid keeps its row id and drops the old time keys.
+    let rowId: number;
+    if (idRaw === undefined) {
+      rowId = this.#next;
+      if (rowId > 0xffffffff) return Status.DatabaseError;
+      this.#next = rowId + 1;
+      putBE(rowKey, 0, rowId);
+      const rst = this.#row.put(rowKey, raw, true);
+      if (rst !== Status.Success) return rst;
+      const est = this.#eid.put(row.eid, rowKey);
+      if (est !== Status.Success) return est;
+      return this.#indexRow(row, rowId);
     }
-    if (row.tags === undefined) return Status.Success;
-    for (const tag of row.tags) {
-      const gst = this.#index(this.#tag, tag, row.upd, row.eid);
-      if (gst !== Status.Success) return gst;
-    }
-    return Status.Success;
+    if (idRaw.byteLength !== 4) return Status.InvalidMessage;
+    rowId = readBE(idRaw, 0);
+    putBE(rowKey, 0, rowId);
+    const [oldRaw, ost] = this.#row.get(rowKey);
+    if (ost !== Status.Success) return ost;
+    if (oldRaw === undefined) return Status.DatabaseError;
+    const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
+    if (dst !== Status.Success) return dst;
+    if (old === undefined) return Status.DatabaseError;
+    const pst = this.#row.put(rowKey, raw, true);
+    if (pst !== Status.Success) return pst;
+    const ust = this.#unindex(old, rowId);
+    if (ust !== Status.Success) return ust;
+    return this.#indexRow(row, rowId);
   }
 
   // get returns the ent for eid, or undefined when the eid is absent.
   get(eid: Uint8Array): ValStat<Ent | undefined> {
-    const [raw, st] = this.#eid.get(eid);
+    const [idRaw, st] = this.#eid.get(eid);
     if (st !== Status.Success) return err(st);
-    if (raw === undefined) return ok(undefined);
-    const [row, rst] = new Decoder(raw).readStruct(entRowCodec);
-    if (rst !== Status.Success) return err(rst);
-    if (row === undefined) return err(Status.DatabaseError);
-    return ok(entOf(row));
+    if (idRaw === undefined) return ok(undefined);
+    if (idRaw.byteLength !== 4) return err(Status.InvalidMessage);
+    return this.#at(readBE(idRaw, 0));
   }
 
   // byType returns the n newest ents of typ.
@@ -104,13 +135,15 @@ export class TreeDB {
     return this.#top(this.#tag, tag, n);
   }
 
-  // flush stores the three roots and writes dirty pages.
+  // flush stores the four roots, the next row id, and writes dirty pages.
   flush(): Status {
     const meta = this.#pager.meta();
     if (meta === undefined) return Status.DatabaseError;
-    putU32(meta, 0, this.#eid.root);
-    putU32(meta, 4, this.#typ.root);
-    putU32(meta, 8, this.#tag.root);
+    putU32(meta, 0, this.#row.root);
+    putU32(meta, 4, this.#eid.root);
+    putU32(meta, 8, this.#typ.root);
+    putU32(meta, 12, this.#tag.root);
+    putU32(meta, 16, this.#next);
     this.#pager.dirty(0);
     return this.#pager.flush();
   }
@@ -120,13 +153,62 @@ export class TreeDB {
     this.#pager.close();
   }
 
-  // index inserts text, the inverted time, and eid into index.
-  #index(index: Btree, text: string, upd: number, eid: Uint8Array): Status {
+  // at reads the ent stored at rowId.
+  #at(rowId: number): ValStat<Ent | undefined> {
+    putBE(rowKey, 0, rowId);
+    const [raw, st] = this.#row.get(rowKey);
+    if (st !== Status.Success) return err(st);
+    if (raw === undefined) return ok(undefined);
+    const [row, rst] = new Decoder(raw).readStruct(entRowCodec);
+    if (rst !== Status.Success) return err(rst);
+    if (row === undefined) return err(Status.DatabaseError);
+    return ok(entOf(row));
+  }
+
+  // unindex drops the type and tag entries for a row that is being replaced.
+  #unindex(row: IEntRecord, rowId: number): Status {
+    if (row.typ.length > 0) {
+      const st = this.#drop(this.#typ, row.typ, row.upd, rowId);
+      if (st !== Status.Success) return st;
+    }
+    if (row.tags === undefined) return Status.Success;
+    for (const tag of row.tags) {
+      const st = this.#drop(this.#tag, tag, row.upd, rowId);
+      if (st !== Status.Success) return st;
+    }
+    return Status.Success;
+  }
+
+  // indexRow inserts the type and each tag. An empty type is a tombstone and is skipped.
+  #indexRow(row: IEntRecord, rowId: number): Status {
+    if (row.typ.length > 0) {
+      const st = this.#index(this.#typ, row.typ, row.upd, rowId);
+      if (st !== Status.Success) return st;
+    }
+    if (row.tags === undefined) return Status.Success;
+    for (const tag of row.tags) {
+      const st = this.#index(this.#tag, tag, row.upd, rowId);
+      if (st !== Status.Success) return st;
+    }
+    return Status.Success;
+  }
+
+  // drop removes one order key. A missing key is success.
+  #drop(index: Btree, text: string, upd: number, rowId: number): Status {
     const pre = this.#prefix(text);
     if (pre === undefined) return Status.VarLimitExceeded;
-    const key = orderKey(pre, upd, eid);
+    const key = orderKey(pre, upd, rowId);
     if (key === undefined) return Status.VarLimitExceeded;
-    return index.put(key, emptyVal);
+    return index.remove(key);
+  }
+
+  // index inserts text, the time, and the row id. A later time sorts after.
+  #index(index: Btree, text: string, upd: number, rowId: number): Status {
+    const pre = this.#prefix(text);
+    if (pre === undefined) return Status.VarLimitExceeded;
+    const key = orderKey(pre, upd, rowId);
+    if (key === undefined) return Status.VarLimitExceeded;
+    return index.put(key, emptyVal, true);
   }
 
   // prefix returns the leading bytes of text, remembering them for the next put.
@@ -139,15 +221,20 @@ export class TreeDB {
     return pre;
   }
 
-  // top reads the first n ents under text, newest first.
+  // top reads the n newest ents under text.
   #top(index: Btree, text: string, n: number): ValStat<Ent[]> {
     const pre = this.#prefix(text);
     if (pre === undefined) return err(Status.VarLimitExceeded);
+    const end = prefixEnd(pre);
+    if (end === undefined) return err(Status.VarLimitExceeded);
     const out: Ent[] = [];
     let fail = Status.Success;
-    const st = index.scan(pre, (key) => {
-      const id = key.subarray(pre.byteLength + 8);
-      const [ent, est] = this.get(id);
+    const st = index.rscan(pre, end, (key) => {
+      if (key.byteLength < 4) {
+        fail = Status.InvalidMessage;
+        return false;
+      }
+      const [ent, est] = this.#at(readBE(key, key.byteLength - 4));
       if (est !== Status.Success) {
         fail = est;
         return false;
@@ -191,26 +278,56 @@ function textPrefix(text: string): Uint8Array | undefined {
   return out;
 }
 
-// orderKey writes pre, the inverted time, and eid into keyBuf.
+// orderKey writes pre, the time, and the row id into keyBuf.
 // Undefined means the key is longer than maxKey.
 function orderKey(
   pre: Uint8Array,
   upd: number,
-  eid: Uint8Array,
+  rowId: number,
 ): Uint8Array | undefined {
-  const n = pre.byteLength + 8 + eid.byteLength;
+  const n = pre.byteLength + 8 + 4;
   if (n > maxKey) return undefined;
   keyBuf.set(pre, 0);
-  putInv(keyBuf, pre.byteLength, upd);
-  keyBuf.set(eid, pre.byteLength + 8);
+  putTime(keyBuf, pre.byteLength, upd);
+  putBE(keyBuf, pre.byteLength + 8, rowId);
   return keyBuf.subarray(0, n);
 }
 
-// putInv writes ms so a newer time sorts first.
-function putInv(buf: Uint8Array, off: number, ms: number): void {
-  let inv = (1n << 64n) - 1n - BigInt(ms);
+// putBE writes n so a smaller row id sorts first.
+function putBE(buf: Uint8Array, off: number, n: number): void {
+  buf[off] = (n >>> 24) & 0xff;
+  buf[off + 1] = (n >>> 16) & 0xff;
+  buf[off + 2] = (n >>> 8) & 0xff;
+  buf[off + 3] = n & 0xff;
+}
+
+// readBE reads the big-endian u32 written by putBE.
+function readBE(buf: Uint8Array, off: number): number {
+  const b0 = buf[off] ?? 0;
+  const b1 = buf[off + 1] ?? 0;
+  const b2 = buf[off + 2] ?? 0;
+  const b3 = buf[off + 3] ?? 0;
+  return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+}
+
+// prefixEnd is the first byte string after every key that starts with pre.
+function prefixEnd(pre: Uint8Array): Uint8Array | undefined {
+  const end = pre.slice();
+  for (let i = end.byteLength - 1; i >= 0; i--) {
+    const b = end[i] ?? 0;
+    if (b < 255) {
+      end[i] = b + 1;
+      return end.subarray(0, i + 1);
+    }
+  }
+  return undefined;
+}
+
+// putTime writes ms so a later time sorts after an earlier one.
+function putTime(buf: Uint8Array, off: number, ms: number): void {
+  let x = BigInt(ms);
   for (let i = 7; i >= 0; i--) {
-    buf[off + i] = Number(inv & 0xffn);
-    inv >>= 8n;
+    buf[off + i] = Number(x & 0xffn);
+    x >>= 8n;
   }
 }

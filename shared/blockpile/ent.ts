@@ -3,7 +3,7 @@
 import { IEntRecord } from "../codecs/ent.ts";
 import { EntityID } from "../types.ts";
 
-// Ent is a live ent. TreeDB stores no realm.
+// Ent is one stored ent. An empty type is a tombstone.
 export type Ent = {
   eid: EntityID;
   pid?: EntityID;
@@ -13,6 +13,7 @@ export type Ent = {
   updatedAt: Date;
   ctr: number;
   body: Uint8Array;
+  rlm?: string;
 };
 
 // entOf builds an Ent from one stored record. An absent body is empty.
@@ -27,5 +28,6 @@ export function entOf(row: IEntRecord): Ent {
   };
   if (row.pid !== undefined) ent.pid = row.pid;
   if (row.tags !== undefined) ent.tags = row.tags;
+  if (row.rlm !== undefined && row.rlm.length > 0) ent.rlm = row.rlm;
   return ent;
 }

@@ -2,6 +2,7 @@
 
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
+import { putU16, putU32, readU16, readU32 } from "./bytes.ts";
 import { pageBytes, Pager } from "./pager.ts";
 
 // kindLeaf is a page of keys and values. kindBranch is a page of separators.
@@ -610,34 +611,4 @@ function compact(page: Uint8Array): void {
     putU16(page, headBytes + 2 * i, lo);
   }
   putU16(page, 4, lo);
-}
-
-// putU16 writes n at off as a little-endian u16.
-function putU16(buf: Uint8Array, off: number, n: number): void {
-  buf[off] = n & 0xff;
-  buf[off + 1] = (n >>> 8) & 0xff;
-}
-
-// readU16 reads a little-endian u16 at off.
-function readU16(buf: Uint8Array, off: number): number {
-  const b0 = buf[off] ?? 0;
-  const b1 = buf[off + 1] ?? 0;
-  return b0 | (b1 << 8);
-}
-
-// putU32 writes n at off as a little-endian u32.
-function putU32(buf: Uint8Array, off: number, n: number): void {
-  buf[off] = n & 0xff;
-  buf[off + 1] = (n >>> 8) & 0xff;
-  buf[off + 2] = (n >>> 16) & 0xff;
-  buf[off + 3] = (n >>> 24) & 0xff;
-}
-
-// readU32 reads a little-endian u32 at off.
-function readU32(buf: Uint8Array, off: number): number {
-  const b0 = buf[off] ?? 0;
-  const b1 = buf[off + 1] ?? 0;
-  const b2 = buf[off + 2] ?? 0;
-  const b3 = buf[off + 3] ?? 0;
-  return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
 }

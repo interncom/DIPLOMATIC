@@ -77,6 +77,19 @@ export function readVarU32(buf: Uint8Array, off: number): number {
   return -1;
 }
 
+// putU16 writes n at off as a little-endian u16.
+export function putU16(buf: Uint8Array, off: number, n: number) {
+  buf[off] = n & 0xff;
+  buf[off + 1] = (n >>> 8) & 0xff;
+}
+
+// readU16 reads a little-endian u16 at off.
+export function readU16(buf: Uint8Array, off: number): number {
+  const b0 = buf[off] ?? 0;
+  const b1 = buf[off + 1] ?? 0;
+  return b0 | (b1 << 8);
+}
+
 // putU32 writes n at off as a little-endian u32.
 export function putU32(buf: Uint8Array, off: number, n: number) {
   buf[off] = n & 0xff;

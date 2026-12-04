@@ -495,13 +495,6 @@ describe("TreeEntDB list and checksum", () => {
     expect(bst).toBe(Status.InvalidParam);
     expect(bad).toBeUndefined();
 
-    const [byPid, pst] = await db.getEntities({ type: "goal", pid: task });
-    expect(pst).toBe(Status.NotImplemented);
-    expect(byPid).toBeUndefined();
-    const [byTag, tst] = await db.getEntities({ type: "goal", tag: "a" });
-    expect(tst).toBe(Status.NotImplemented);
-    expect(byTag).toBeUndefined();
-
     expect((await db.apply([{ eid: b, off: 300, ctr: 2 }])).stats).toEqual([
       Status.Success,
     ]);
@@ -515,6 +508,108 @@ describe("TreeEntDB list and checksum", () => {
     const [kept] = await again.getEntities<Uint8Array>({ type: "goal" });
     expect(nums(kept)).toEqual([1, 3]);
     again.close();
+  });
+
+  test("filters a type scan by pid and tag", async () => {
+    const { trees } = treeWith([]);
+    const db = new TreeEntDB(trees);
+    const parent = eidOf(5);
+    const w01 = "time-week-2026W01";
+    const w02 = "time-week-2026W02";
+    const w12 = "time-week-2026W12";
+    expect(
+      (await db.apply([
+        op(parent, 0, "project", 7),
+        { ...op(a, 0, "goal", 1), pid: parent, tags: [w01, w01, ""] },
+        { ...op(b, 100, "goal", 2), pid: parent, tags: [w02] },
+        { ...op(c, 200, "goal", 3), tags: [w01, w02] },
+        { ...op(task, 100, "task", 9), tags: [w01, w12] },
+      ])).stats,
+    ).toEqual([
+      Status.Success,
+      Status.Success,
+      Status.Success,
+      Status.Success,
+      Status.Success,
+    ]);
+
+    const [kids, kst] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      pid: parent,
+    });
+    expect(kst).toBe(Status.Success);
+    expect(nums(kids)).toEqual([1, 2]);
+    const [none] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      pid: task,
+    });
+    expect(nums(none)).toEqual([]);
+
+    const [byW01] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: w01,
+    });
+    expect(nums(byW01)).toEqual([1, 3]);
+    const [emptyTag] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: "",
+    });
+    expect(nums(emptyTag)).toEqual([]);
+    const [missing] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: "impl:nope",
+    });
+    expect(nums(missing)).toEqual([]);
+
+    const [span, sst] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: { range: { start: w01, end: w12 } },
+    });
+    expect(sst).toBe(Status.Success);
+    expect(nums(span)).toEqual([1, 2, 3]);
+    const [exStart] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: { range: { start: w01, end: w12, excludeStart: true } },
+    });
+    expect(nums(exStart)).toEqual([2, 3]);
+    const [pref] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: { prefix: "time-week-" },
+    });
+    expect(nums(pref)).toEqual([1, 2, 3]);
+    const [emptyPref] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: { prefix: "" },
+    });
+    expect(nums(emptyPref)).toEqual([]);
+    const [bad, bst] = await db.getEntities({
+      type: "goal",
+      tag: { range: { start: w12, end: w01 } },
+    });
+    expect(bst).toBe(Status.InvalidParam);
+    expect(bad).toBeUndefined();
+
+    expect(
+      (await db.apply([{
+        ...op(a, 300, "goal", 1),
+        ctr: 2,
+        tags: [w02],
+      }])).stats,
+    ).toEqual([Status.Success]);
+    const [dropped] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: w01,
+    });
+    expect(nums(dropped)).toEqual([3]);
+    expect(
+      (await db.apply([{ eid: c, off: 400, ctr: 2 }])).stats,
+    ).toEqual([Status.Success]);
+    const [left] = await db.getEntities<Uint8Array>({
+      type: "goal",
+      tag: w01,
+    });
+    expect(nums(left)).toEqual([]);
+    db.close();
   });
 
   test("checksum covers live ents and tombstones", async () => {

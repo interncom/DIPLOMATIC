@@ -1,5 +1,6 @@
 // TreeEntDB is IEntDB over a TreeDB. IndexedDB holds the pager pages.
 
+import { bytesEqual } from "../shared/binary";
 import { type Ent } from "../shared/blockpile/ent.ts";
 import { pageBytes, type PageIO, Pager } from "../shared/blockpile/pager.ts";
 import { TreeDB } from "../shared/blockpile/treedb.ts";
@@ -17,11 +18,19 @@ import {
   IEntRev,
   IEntRow,
   IOp,
+  TagSpec,
 } from "../shared/types";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";
 import { realmLabel } from "../stores/realm";
-import { applyOp, dateSpecMayMatch, isLiveEnt, typesChanged } from "./entdb";
+import {
+  applyOp,
+  dateSpecMayMatch,
+  isLiveEnt,
+  tagMatches,
+  tagSpecMayMatch,
+  typesChanged,
+} from "./entdb";
 
 const pageStore = "pages";
 const treeIdbVersion = 1;
@@ -67,15 +76,12 @@ export class TreeEntDB implements IEntDB {
     return ok(row);
   }
 
-  // getEntities lists live ents of one type. pid and tag are not implemented yet.
+  // getEntities lists live ents of one type, oldest update first.
+  // pid and tag filter that scan. They do not have their own index.
   async getEntities<T>(
     query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    if ("pid" in query || "tag" in query) return err(Status.NotImplemented);
-    const [win, bst] = bounds(query);
-    if (bst !== Status.Success) return err(bst);
-    if (win === undefined) return ok([]);
-    const [ents, st] = this.trees.ofType(query.type, win.lo, win.hi);
+    const [ents, st] = this.#ofQuery(query);
     if (st !== Status.Success) return err(st);
     const out: IEntity<T>[] = [];
     for (const ent of ents ?? []) {
@@ -175,6 +181,31 @@ export class TreeEntDB implements IEntDB {
     return Status.Success;
   }
 
+  // ofQuery selects ents of query.type. pid and tag filter that scan.
+  #ofQuery(query: EntitiesQuery): ValStat<Ent[]> {
+    // updatedAt is a bound on the type index.
+    if ("updatedAt" in query) {
+      const [win, bst] = bounds(query);
+      if (bst !== Status.Success) return err(bst);
+      if (win === undefined) return ok([]);
+      return this.trees.ofType(query.type, win.lo, win.hi);
+    }
+
+    // A tag spec that cannot match skips the scan.
+    if ("tag" in query) {
+      const [may, tst] = tagSpecMayMatch(query.tag);
+      if (tst !== Status.Success) return err(tst);
+      if (!may) return ok([]);
+    }
+
+    const [ents, st] = this.trees.ofType(query.type);
+    if (st !== Status.Success) return err(st);
+    const rows = ents ?? [];
+    if ("pid" in query) return ok(withPid(rows, query.pid));
+    if ("tag" in query) return ok(withTag(rows, query.tag));
+    return ok(rows);
+  }
+
   // row reads eid once. An empty type is a tombstone, so getEnt can drop it.
   #row<T>(eid: EntityID): ValStat<IEntRow<T> | undefined> {
     const [ent, st] = this.trees.get(eid);
@@ -209,6 +240,29 @@ export class TreeEntDB implements IEntDB {
     this.trees = opened.trees;
     this.io = opened.io;
   }
+}
+
+// withPid keeps ents whose parent is pid.
+function withPid(ents: Ent[], pid: EntityID): Ent[] {
+  const out: Ent[] = [];
+  for (const ent of ents) {
+    if (ent.pid !== undefined && bytesEqual(ent.pid, pid)) out.push(ent);
+  }
+  return out;
+}
+
+// withTag keeps ents that have one tag matching spec. An ent is listed once.
+function withTag(ents: Ent[], spec: TagSpec): Ent[] {
+  const out: Ent[] = [];
+  for (const ent of ents) {
+    if (ent.tags === undefined) continue;
+    for (const tag of ent.tags) {
+      if (!tagMatches(tag, spec)) continue;
+      out.push(ent);
+      break;
+    }
+  }
+  return out;
 }
 
 // bounds is the inclusive update window. Undefined matches nothing.

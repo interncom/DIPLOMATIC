@@ -6,10 +6,9 @@ import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { putBE, putU32, readBE, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
-import { entOf } from "./ent.ts";
+import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
 import { Pager } from "./pager.ts";
-import { Ent } from "./piledb.ts";
 
 const rowKey = new Uint8Array(4);
 

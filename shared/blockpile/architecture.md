@@ -176,3 +176,64 @@ into mem. One eid leaves `warmed` set. A `wiped` message runs `peerClear`:
 worker writes the empty image and posts `wiped`. Main installs those pages and
 does not write. A failed worker commit leaves the page rows as they were and
 reopens that image. The commit itself writes the dirty pages.
+
+## Protocol tables
+
+Each protocol table is its own pager, separate from the ent file and from the
+others. Wiping one file leaves the rest. The message indexes share a pager
+because they name rows of that one table. Hosts, cursors, uploads, downloads,
+and realms are one tree each. A small file's meta is the root, then the commit
+count. The message file is:
+
+```
+u32 row root
+u32 hash root
+u32 eid root
+u32 apld root
+u32 next          the next message row id. The first id is 1
+u32 gen           the commit count. The first flush stores 1
+```
+
+`create` allocates the trees in that file. `open` rejects a root of 0, a next
+below 1, or a root past the page count. The catalog is another pager, so it can
+be wiped without these.
+
+The message key is a 4-byte row id. A new message takes the next id and appends.
+The value starts with the 32-byte hash, then the archive row: eid, off, ctr,
+type, body, the apld letter, and the realm label. `f` is pending, `t` is
+applied, and `e` is an error. A value that fits in the leaf stays there. A
+longer body is a chain of overflow pages. Those pages are not reused. A hash
+already stored is left as it is. A delete drops that row id and does not reuse
+it.
+
+The hash index maps the hash to that row id, so a point read is one index
+descent and one row read. `has` stops at the index. The eid index key is the
+eid, the counter, the offset, then the row id, so the newest message for an eid
+is the last key of that prefix. The apld index key is the letter and the row id.
+`count` and a filtered `list` walk that prefix. Marking a message keeps its row
+id and moves the apld key.
+
+| Tree     | Key                                        | Value                   | `edge` |
+| -------- | ------------------------------------------ | ----------------------- | ------ |
+| msg      | 4-byte row id                              | hash, then archive row  | yes    |
+| hash     | 32-byte hash                               | 4-byte row id           | no     |
+| msg eid  | eid, 8-byte ctr, 8-byte off, 4-byte id     | empty                   | yes    |
+| msg apld | apld letter, 4-byte row id                 | empty                   | yes    |
+| host     | length byte, label                         | handle, idx, clock, sub | no     |
+| seq      | host label, realm label, 4-byte index      | 8-byte lastSeq          | no     |
+| up       | host label, 32-byte hash                   | empty                   | no     |
+| dn       | host label, realm label, index, 8-byte seq | the queued download     | no     |
+| realm    | length byte, label                         | index and older indexes | no     |
+
+Labels are one length byte and at most 255 bytes of UTF-8. Removing a host does
+not touch the cursor, upload, or download files. The caller drops that host's
+keys in each of those pagers. Wiping one of these files leaves the ent pager and
+the other tables.
+
+## Accounts
+
+The catalog is its own pager, not a tree in the ent file. You need it before an
+account file exists. The meta region is two little-endian u32s: the root, then
+the commit count. The key is the account label. The value is the account id, the
+data and ent names, the key-tag nonce and fingerprint, and the keyring. A root
+of 0 does not open.

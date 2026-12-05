@@ -1,0 +1,268 @@
+// Protocol pager round-trips through an in-memory IndexedDB page file.
+
+import { describe, expect, test } from "vitest";
+import { PageIDB } from "../src/entdb/pages";
+import { bytesEqual } from "../src/shared/binary";
+import { pageBytes, type PageIO, Pager } from "../src/shared/blockpile/pager";
+import { Msgs } from "../src/shared/blockpile/msgs";
+import { apldPending, type MsgRow } from "../src/shared/blockpile/msgrow";
+import { hashBytes, Status } from "../src/shared/consts";
+import { err, ok, type ValStat } from "../src/shared/valstat";
+
+const KiB = 1024;
+const MiB = 1024 * 1024;
+
+class MemIO implements PageIO {
+  buf = new Uint8Array(0);
+
+  read(off: number, len: number): ValStat<Uint8Array> {
+    if (this.buf.byteLength === 0 && off === 0) return err(Status.NotFound);
+    if (off < 0 || len < 0 || off + len > this.buf.byteLength) {
+      return err(Status.StorageError);
+    }
+    return ok(this.buf.slice(off, off + len));
+  }
+
+  write(off: number, bytes: Uint8Array): Status {
+    const end = off + bytes.byteLength;
+    if (end > this.buf.byteLength) {
+      const next = new Uint8Array(end);
+      next.set(this.buf);
+      this.buf = next;
+    }
+    this.buf.set(bytes, off);
+    return Status.Success;
+  }
+
+  sync(): Status {
+    return Status.Success;
+  }
+
+  close(): void {}
+}
+
+// fakePageDb is an IndexedDB stand-in that keeps one page per key.
+function fakePageDb(): IDBDatabase {
+  const stored = new Map<number, Uint8Array>();
+  const db = {
+    close() {},
+    transaction() {
+      const ops: Array<() => void> = [];
+      const tx = {
+        oncomplete: null as (() => void) | null,
+        onerror: null as (() => void) | null,
+        objectStore() {
+          return {
+            put(val: Uint8Array, key: number) {
+              ops.push(() => {
+                const copy = new Uint8Array(val.byteLength);
+                copy.set(val);
+                stored.set(key, copy);
+              });
+              return { onerror: null as (() => void) | null };
+            },
+            delete(key: number) {
+              ops.push(() => {
+                stored.delete(key);
+              });
+              return { onerror: null as (() => void) | null };
+            },
+            get(key: number) {
+              const req: {
+                result: unknown;
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = { result: undefined, onsuccess: null, onerror: null };
+              ops.push(() => {
+                req.result = stored.get(key);
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            openCursor() {
+              const keys = [...stored.keys()].sort((a, b) => a - b);
+              let i = 0;
+              const req = {
+                result: null as {
+                  key: number;
+                  value: Uint8Array;
+                  continue: () => void;
+                } | null,
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              const step = () => {
+                if (i >= keys.length) {
+                  req.result = null;
+                  req.onsuccess?.();
+                  return;
+                }
+                const key = keys[i];
+                i += 1;
+                const value = key === undefined ? undefined : stored.get(key);
+                if (key === undefined || value === undefined) {
+                  req.onerror?.();
+                  return;
+                }
+                req.result = {
+                  key,
+                  value,
+                  continue() {
+                    queueMicrotask(step);
+                  },
+                };
+                req.onsuccess?.();
+              };
+              queueMicrotask(step);
+              return req;
+            },
+          };
+        },
+      };
+      queueMicrotask(() => {
+        for (const op of ops) op();
+        tx.oncomplete?.();
+      });
+      return tx;
+    },
+  };
+  return db as IDBDatabase;
+}
+
+// hash is a 32-byte head hash whose first bytes are n.
+function hash(n: number): Uint8Array {
+  const out = new Uint8Array(hashBytes);
+  out[0] = n & 0xff;
+  out[1] = (n >>> 8) & 0xff;
+  out[2] = (n >>> 16) & 0xff;
+  out[3] = (n >>> 24) & 0xff;
+  return out;
+}
+
+// body fills n bytes and marks the ends and the middle.
+function body(n: number, mark: number): Uint8Array {
+  const out = new Uint8Array(n);
+  out[0] = mark;
+  out[n >>> 1] = mark ^ 0xff;
+  out[n - 1] = mark;
+  return out;
+}
+
+// msg is one archive row whose body is bytes.
+function msg(n: number, bytes: Uint8Array): MsgRow {
+  return {
+    eid: Uint8Array.of(n & 0xff, (n >>> 8) & 0xff),
+    off: 0,
+    ctr: 1,
+    typ: "blob",
+    body: bytes,
+    apld: apldPending,
+  };
+}
+
+// create opens an empty protocol pager on io.
+function create(io: MemIO): Msgs {
+  const [pager, pst] = Pager.open(io);
+  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
+  const [msgs, st] = Msgs.create(pager);
+  if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
+  return msgs;
+}
+
+// save writes every page of io into the IndexedDB file.
+function save(idb: PageIDB, io: MemIO): Promise<Status> {
+  const count = io.buf.byteLength / pageBytes;
+  if (!Number.isInteger(count) || count < 1) {
+    return Promise.resolve(Status.DatabaseError);
+  }
+  const pages: Array<readonly [number, Uint8Array]> = [];
+  for (let id = 0; id < count; id++) {
+    pages.push([id, io.buf.slice(id * pageBytes, (id + 1) * pageBytes)]);
+  }
+  return idb.write(count, pages);
+}
+
+// load reads the IndexedDB file back into a protocol pager.
+async function load(idb: PageIDB): Promise<Msgs> {
+  const [buf, st] = await idb.read();
+  if (st !== Status.Success || buf === undefined) throw new Error("read");
+  const io = new MemIO();
+  io.buf = buf;
+  const [pager, pst] = Pager.open(io);
+  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
+  const [msgs, tst] = Msgs.open(pager);
+  if (tst !== Status.Success || msgs === undefined) throw new Error("open");
+  return msgs;
+}
+
+describe("protocol pager in IndexedDB", () => {
+  test("reopens a 1KiB message", async () => {
+    const io = new MemIO();
+    const msgs = create(io);
+    const bytes = body(KiB, 3);
+    expect(msgs.put(hash(1), msg(1, bytes))).toBe(Status.Success);
+    expect(msgs.flush()).toBe(Status.Success);
+    const idb = new PageIDB(fakePageDb());
+    expect(await save(idb, io)).toBe(Status.Success);
+    const again = await load(idb);
+    const [got, st] = again.get(hash(1));
+    expect(st).toBe(Status.Success);
+    if (got === undefined || got.body === undefined) throw new Error("get");
+    expect(bytesEqual(got.body, bytes)).toBe(true);
+    const [has, hst] = again.has(hash(1));
+    expect(hst).toBe(Status.Success);
+    expect(has).toBe(true);
+    const [last, lst] = again.last(Uint8Array.of(1, 0));
+    expect(lst).toBe(Status.Success);
+    expect(last?.row.ctr).toBe(1);
+    again.close();
+    idb.close();
+    msgs.close();
+  });
+
+  test("stores 5MiB and 10MiB bodies beside a 1KiB message", async () => {
+    const io = new MemIO();
+    const msgs = create(io);
+    const small = body(KiB, 1);
+    const mid = body(5 * MiB, 5);
+    const big = body(10 * MiB, 9);
+    expect(msgs.put(hash(1), msg(1, small))).toBe(Status.Success);
+    expect(msgs.put(hash(2), msg(2, mid))).toBe(Status.Success);
+    expect(msgs.put(hash(3), msg(3, big))).toBe(Status.Success);
+    expect(msgs.flush()).toBe(Status.Success);
+    expect(io.buf.byteLength).toBeGreaterThan(10 * MiB);
+    const idb = new PageIDB(fakePageDb());
+    expect(await save(idb, io)).toBe(Status.Success);
+    const again = await load(idb);
+    const [a, ast] = again.get(hash(1));
+    const [b, bst] = again.get(hash(2));
+    const [c, cst] = again.get(hash(3));
+    expect(ast).toBe(Status.Success);
+    expect(bst).toBe(Status.Success);
+    expect(cst).toBe(Status.Success);
+    if (
+      a?.body === undefined || b?.body === undefined || c?.body === undefined
+    ) {
+      throw new Error("body");
+    }
+    expect(bytesEqual(a.body, small)).toBe(true);
+    expect(bytesEqual(b.body, mid)).toBe(true);
+    expect(bytesEqual(c.body, big)).toBe(true);
+    expect(again.del([hash(3)])).toBe(Status.Success);
+    expect(again.flush()).toBe(Status.Success);
+    const [gone, gst] = again.has(hash(3));
+    expect(gst).toBe(Status.Success);
+    expect(gone).toBe(false);
+    const [kept, kst] = again.get(hash(1));
+    expect(kst).toBe(Status.Success);
+    if (kept?.body === undefined) throw new Error("kept");
+    expect(bytesEqual(kept.body, small)).toBe(true);
+    const [still, sst] = again.get(hash(2));
+    expect(sst).toBe(Status.Success);
+    if (still?.body === undefined) throw new Error("still");
+    expect(bytesEqual(still.body, mid)).toBe(true);
+    again.close();
+    idb.close();
+    msgs.close();
+  }, 60_000);
+});

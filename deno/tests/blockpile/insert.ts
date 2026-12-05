@@ -6,7 +6,7 @@ import { IEntRecord } from "../../../shared/codecs/ent.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { ValStat } from "../../../shared/valstat.ts";
-import { Pager } from "../../../shared/blockpile/pager.ts";
+import { PageSeal } from "../../../shared/blockpile/pageseal.ts";
 import { TreeDB } from "../../../shared/blockpile/treedb.ts";
 import { openPageFile } from "../../src/storage/pagefile.ts";
 
@@ -191,15 +191,13 @@ function buildSql(): void {
 // createTree creates an empty TreeDB.
 function createTree(): TreeDB {
   const io = take(openPageFile(treePath), "tree");
-  const pager = take(Pager.open(io), "pager");
-  return take(TreeDB.create(pager), "tree");
+  return take(TreeDB.create(io, new PageSeal()), "tree");
 }
 
 // openTree opens the TreeDB written by buildTree.
 function openTree(): TreeDB {
   const io = take(openPageFile(treePath), "tree");
-  const pager = take(Pager.open(io), "pager");
-  return take(TreeDB.open(pager), "tree");
+  return take(TreeDB.open(io, new PageSeal()), "tree");
 }
 
 // buildTree writes the fixture, including the tombstone at index 2.

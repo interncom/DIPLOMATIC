@@ -4,7 +4,8 @@ import { hashBytes, Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { BtreeFile, countAll, dropPre } from "./btreefile.ts";
 import { emptyVal } from "./indexes.ts";
-import { Pager } from "./pager.ts";
+import { openDb, type PageIO } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 import { labelKey, upKey } from "./tabkey.ts";
 
 // Ups queues message hashes per host. The value is empty.
@@ -13,17 +14,21 @@ export class Ups {
   private constructor(private file: BtreeFile) {}
 
   // create allocates an empty upload tree.
-  static create(pager: Pager): ValStat<Ups> {
-    const [file, st] = BtreeFile.create(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Ups(file));
+  static create(io: PageIO, seal: PageSeal): ValStat<Ups> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.create(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Ups(file));
+    });
   }
 
   // open returns the tree flush stored.
-  static open(pager: Pager): ValStat<Ups> {
-    const [file, st] = BtreeFile.open(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Ups(file));
+  static open(io: PageIO, seal: PageSeal): ValStat<Ups> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.open(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Ups(file));
+    });
   }
 
   // gen is the commit count flush last wrote.

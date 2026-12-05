@@ -67,6 +67,7 @@ import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
 import { treeEntsName } from "../stores/idb/names";
 import { EntDBMemory } from "./memory";
+import { PageSeal } from "../shared/blockpile/pageseal";
 import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
 
@@ -91,6 +92,8 @@ function afterPaint(fn: () => void) {
 export type EntChangeListener = (types: Set<string>) => void;
 
 export type OpenEntDBOptions = {
+  /** At-rest page seal. Pass `new PageSeal()` to leave pages unchanged. */
+  seal: PageSeal;
   /**
    * In-memory cache over IndexedDB (default true).
    * Set false for durable-only (e.g. sync worker).
@@ -141,14 +144,12 @@ export type CachedEntDBOptions = {
  * Pass `{ optimistic: false }` to notify only after the apply promise.
  * Pass `{ verbose: true }` for `[dip]` timings (apply, list, persist).
  */
-export async function openEntDB(
-  opts?: OpenEntDBOptions,
-): Promise<IEntDB> {
+export async function openEntDB(opts: OpenEntDBOptions): Promise<IEntDB> {
   if (opts?.verbose !== undefined) {
     setVerbose(opts.verbose);
   }
   const name = opts?.name ?? await entsNameFor(opts?.label ?? "");
-  const [durable, st] = await openTreeEntDB(treeEntsName(name));
+  const [durable, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
   if (st !== Status.Success) {
     throw new Error(`[DIPLOMATIC] TreeDB open failed (${st})`);
   }

@@ -5,7 +5,8 @@ import { EntDBMemory } from "../src/entdb/memory";
 import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 import { bytesEqual } from "../src/shared/binary";
-import { pageBytes, type PageIO, Pager } from "../src/shared/blockpile/pager";
+import { pageBytes, type PageIO } from "../src/shared/blockpile/pager";
+import { PageSeal } from "../src/shared/blockpile/pageseal";
 import { TreeDB } from "../src/shared/blockpile/treedb";
 import { checksumEntRevs } from "../src/shared/checksum";
 import { type IEntRecord } from "../src/shared/codecs/ent";
@@ -13,6 +14,8 @@ import { makeEID } from "../src/shared/codecs/eid";
 import { Status } from "../src/shared/consts";
 import type { EntityID, IEntRev, IOp } from "../src/shared/types";
 import { err, ok, type ValStat } from "../src/shared/valstat";
+
+const plain = new PageSeal();
 
 class MemIO implements PageIO {
   buf = new Uint8Array(0);
@@ -51,9 +54,7 @@ function eidOf(n: number): EntityID {
 
 function treeWith(rows: IEntRecord[]): { trees: TreeDB; pages: Uint8Array[] } {
   const io = new MemIO();
-  const [pager, pst] = Pager.open(io);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [trees, tst] = TreeDB.create(pager);
+  const [trees, tst] = TreeDB.create(io, plain);
   if (tst !== Status.Success || trees === undefined) throw new Error("tree");
   for (const row of rows) {
     if (trees.put(row) !== Status.Success) throw new Error("put");
@@ -221,7 +222,7 @@ describe("TreeEntDB get", () => {
       row,
       { eid: tomb, crd: 1000, upd: 3000, ctr: 4, typ: "" },
     ]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const [ent, est] = await db.getEnt<Uint8Array>(eid);
     const [got, gst] = await db.getRow<Uint8Array>(eid);
     expect(est).toBe(Status.Success);
@@ -257,7 +258,10 @@ describe("TreeEntDB get", () => {
   test("open reads the same ent back from IndexedDB pages", async () => {
     const { trees, pages } = treeWith([row]);
     trees.close();
-    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb(pages)));
+    const [db, st] = await TreeEntDB.open(
+      new PageIDB(fakePageDb(pages)),
+      plain,
+    );
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     const [ent, est] = await db.getEnt<Uint8Array>(eid);
@@ -271,7 +275,7 @@ describe("TreeEntDB get", () => {
   });
 
   test("an empty store opens and misses", async () => {
-    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb([])));
+    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb([])), plain);
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     const [ent, est] = await db.getRow(eid);
@@ -283,13 +287,17 @@ describe("TreeEntDB get", () => {
   test("a short page is an invalid file", async () => {
     const [db, st] = await TreeEntDB.open(
       new PageIDB(fakePageDb([new Uint8Array(3)])),
+      plain,
     );
     expect(st).toBe(Status.InvalidMessage);
     expect(db).toBeUndefined();
   });
 
   test("a cursor error is DatabaseError", async () => {
-    const [db, st] = await TreeEntDB.open(new PageIDB(fakePageDb([], true)));
+    const [db, st] = await TreeEntDB.open(
+      new PageIDB(fakePageDb([], true)),
+      plain,
+    );
     expect(st).toBe(Status.DatabaseError);
     expect(db).toBeUndefined();
   });
@@ -297,7 +305,7 @@ describe("TreeEntDB get", () => {
   test("openTreeEntDB fails when IndexedDB is missing", async () => {
     const prev = globalThis.indexedDB;
     globalThis.indexedDB = undefined;
-    const [db, st] = await openTreeEntDB("tree-ent");
+    const [db, st] = await openTreeEntDB("tree-ent", plain);
     globalThis.indexedDB = prev;
     expect(st).toBe(Status.DatabaseClosed);
     expect(db).toBeUndefined();
@@ -324,7 +332,7 @@ describe("TreeEntDB apply", () => {
 
   test("apply works when held unbound", async () => {
     const { trees } = treeWith([]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const apply = db.apply;
     const wrote = await apply([ins()]);
     expect(wrote.stats).toEqual([Status.Success]);
@@ -333,7 +341,7 @@ describe("TreeEntDB apply", () => {
 
   test("apply, count, and clear", async () => {
     const { trees } = treeWith([]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const wrote = await db.apply([
       ins(),
       { eid, off: 0, ctr: 2, type: "note", body },
@@ -400,13 +408,13 @@ describe("TreeEntDB apply", () => {
 
   test("apply and clear persist pages", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
     db.close();
 
-    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [ent, est] = await again.getEnt<Uint8Array>(eid);
@@ -418,7 +426,7 @@ describe("TreeEntDB apply", () => {
     expect(await again.clear()).toBe(Status.Success);
     again.close();
 
-    const [blank, bst] = await TreeEntDB.open(new PageIDB(idb));
+    const [blank, bst] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(bst).toBe(Status.Success);
     if (blank === undefined) return;
     const [row, rst] = await blank.getRow(eid);
@@ -432,7 +440,7 @@ describe("TreeEntDB apply", () => {
 
   test("a failed page write rolls the apply back", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
@@ -456,7 +464,7 @@ describe("TreeEntDB apply", () => {
     db.close();
 
     idb.failWrite = false;
-    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [kept, kst] = await again.getEnt<Uint8Array>(eid);
@@ -482,7 +490,7 @@ describe("TreeEntDB list and checksum", () => {
 
   test("lists a type and an updatedAt window", async () => {
     const idb = fakePageDb([]);
-    const [db, st] = await TreeEntDB.open(new PageIDB(idb));
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
     if (db === undefined) return;
     expect(
@@ -566,7 +574,7 @@ describe("TreeEntDB list and checksum", () => {
     expect(nums(left)).toEqual([1, 3]);
     db.close();
 
-    const [again, ast] = await TreeEntDB.open(new PageIDB(idb));
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(ast).toBe(Status.Success);
     if (again === undefined) return;
     const [kept] = await again.getEntities<Uint8Array>({ type: "goal" });
@@ -576,7 +584,7 @@ describe("TreeEntDB list and checksum", () => {
 
   test("filters a type scan by pid and tag", async () => {
     const { trees } = treeWith([]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const parent = eidOf(5);
     const w01 = "time-week-2026W01";
     const w02 = "time-week-2026W02";
@@ -678,7 +686,7 @@ describe("TreeEntDB list and checksum", () => {
 
   test("checksum covers live ents and tombstones", async () => {
     const { trees } = treeWith([]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const [empty, emptySt] = await db.checksum(libsodiumCrypto);
     expect(emptySt).toBe(Status.Success);
     const blank = await libsodiumCrypto.blake3(new Uint8Array(0));
@@ -725,7 +733,7 @@ describe("TreeEntDB list and checksum", () => {
 
   test("a body-less update advances the existing row", async () => {
     const { trees } = treeWith([]);
-    const db = new TreeEntDB(trees);
+    const db = new TreeEntDB(trees, plain);
     const mem = new EntDBMemory();
     const first: IOp = {
       eid: a,
@@ -765,8 +773,8 @@ describe("TreeEntDB list and checksum", () => {
 describe("TreeEntDB peer image", () => {
   test("pull installs a peer's dirty pages and does not write", async () => {
     const idb = fakePageDb([]);
-    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
-    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(wst).toBe(Status.Success);
     expect(rst).toBe(Status.Success);
     if (writer === undefined || reader === undefined) return;
@@ -797,20 +805,24 @@ describe("TreeEntDB peer image", () => {
 
   test("pull loads the whole file when page 0 is a newer commit", async () => {
     const idb = fakePageDb([]);
-    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
-    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(wst).toBe(Status.Success);
     expect(rst).toBe(Status.Success);
     if (writer === undefined || reader === undefined) return;
     const first = eidOf(7);
     const second = eidOf(8);
-    expect((await writer.apply([
-      { eid: first, off: 0, ctr: 1, type: "note", body: Uint8Array.of(1) },
-    ])).stats).toEqual([Status.Success]);
+    expect(
+      (await writer.apply([
+        { eid: first, off: 0, ctr: 1, type: "note", body: Uint8Array.of(1) },
+      ])).stats,
+    ).toEqual([Status.Success]);
     const gen = writer.gen();
-    expect((await writer.apply([
-      { eid: second, off: 0, ctr: 1, type: "note", body: Uint8Array.of(2) },
-    ])).stats).toEqual([Status.Success]);
+    expect(
+      (await writer.apply([
+        { eid: second, off: 0, ctr: 1, type: "note", body: Uint8Array.of(2) },
+      ])).stats,
+    ).toEqual([Status.Success]);
     idb.scans = 0;
     expect(await reader.pull([0], gen)).toBe(Status.Success);
     expect(idb.scans).toBe(1);
@@ -822,8 +834,8 @@ describe("TreeEntDB peer image", () => {
 
   test("a warm cache counts a peer rebuild without clearing pages", async () => {
     const idb = fakePageDb([]);
-    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
-    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(wst).toBe(Status.Success);
     expect(rst).toBe(Status.Success);
     if (writer === undefined || reader === undefined) return;

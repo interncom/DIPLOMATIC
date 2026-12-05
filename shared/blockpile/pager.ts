@@ -2,6 +2,7 @@
 
 import { Status } from "../consts.ts";
 import { putU32, readU32 } from "./bytes.ts";
+import { PageSeal } from "./pageseal.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 
 // pageBytes is the size of one pager page.
@@ -28,37 +29,48 @@ export interface PageIO {
   close(): void;
 }
 
-// Pager is a cache of fixed-size pages. Page 0 holds the header and caller meta.
+// Pager is a cache of plaintext pages. Page 0 holds the header and caller meta.
+// Bytes in PageIO have passed through PageSeal. The cache has not.
 export class Pager {
   #io: PageIO;
+  #seal: PageSeal;
   #pages: (Uint8Array | undefined)[] = [];
   #dirty = new Set<number>();
   #count = 0;
 
-  // constructor takes a loaded page 0. open is the public entry.
-  private constructor(io: PageIO, count: number, head: Uint8Array) {
+  // constructor takes a plaintext page 0. open is the public entry.
+  private constructor(
+    io: PageIO,
+    seal: PageSeal,
+    count: number,
+    head: Uint8Array,
+  ) {
     this.#io = io;
+    this.#seal = seal;
     this.#count = count;
     this.#pages[0] = head;
   }
 
   // open reads a pager file, or starts an empty one when the file is missing.
-  static open(io: PageIO): ValStat<Pager> {
+  // seal is the at-rest boundary. The caller chooses it.
+  static open(io: PageIO, seal: PageSeal): ValStat<Pager> {
     const [buf, st] = io.read(0, pageBytes);
     if (st === Status.NotFound) {
       const head = new Uint8Array(pageBytes);
       putU32(head, 0, pageMagic);
       putU32(head, 4, 1);
-      const pager = new Pager(io, 1, head);
+      const pager = new Pager(io, seal, 1, head);
       pager.#dirty.add(0);
       return ok(pager);
     }
     if (st !== Status.Success || buf === undefined) return err(st);
-    if (buf.byteLength !== pageBytes) return err(Status.InvalidMessage);
-    if (readU32(buf, 0) !== pageMagic) return err(Status.InvalidMessage);
-    const count = readU32(buf, 4);
+    const [head, ost] = seal.open(0, buf);
+    if (ost !== Status.Success || head === undefined) return err(ost);
+    if (head.byteLength !== pageBytes) return err(Status.InvalidMessage);
+    if (readU32(head, 0) !== pageMagic) return err(Status.InvalidMessage);
+    const count = readU32(head, 4);
     if (count < 1) return err(Status.InvalidMessage);
-    return ok(new Pager(io, count, buf));
+    return ok(new Pager(io, seal, count, head));
   }
 
   // count is how many pages the file holds, including page 0.
@@ -82,11 +94,17 @@ export class Pager {
     if (hit !== undefined) return ok(hit);
     const [buf, st] = this.#io.read(id * pageBytes, pageBytes);
     if (st !== Status.Success) return err(st);
-    if (buf === undefined || buf.byteLength !== pageBytes) {
-      return err(Status.InvalidMessage);
-    }
-    this.#pages[id] = buf;
-    return ok(buf);
+    if (buf === undefined) return err(Status.InvalidMessage);
+    const [plain, ost] = this.#seal.open(id, buf);
+    if (ost !== Status.Success || plain === undefined) return err(ost);
+    if (plain.byteLength !== pageBytes) return err(Status.InvalidMessage);
+    this.#pages[id] = plain;
+    return ok(plain);
+  }
+
+  // plain unseals an at-rest page. The cache is not changed.
+  plain(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+    return this.#seal.open(id, stored);
   }
 
   // alloc appends a zero page and returns its id.
@@ -110,14 +128,12 @@ export class Pager {
     this.#dirty.add(id);
   }
 
-  // place installs a peer page. It does not mark the page dirty.
+  // place installs an at-rest peer page. It does not mark the page dirty.
   // Page 0 updates the page count and drops cached pages past that count.
   place(id: number, page: Uint8Array): Status {
-    if (!Number.isInteger(id) || id < 0 || page.byteLength !== pageBytes) {
-      return Status.InvalidMessage;
-    }
-    const copy = new Uint8Array(pageBytes);
-    copy.set(page);
+    if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
+    const [copy, st] = this.#seal.open(id, page);
+    if (st !== Status.Success || copy === undefined) return st;
     if (id === 0) {
       if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
       const n = readU32(copy, 4);
@@ -139,7 +155,9 @@ export class Pager {
     for (const id of ids) {
       const buf = this.#pages[id];
       if (buf === undefined) return Status.DatabaseError;
-      const st = this.#io.write(id * pageBytes, buf);
+      const [sealed, sst] = this.#seal.seal(id, buf);
+      if (sst !== Status.Success || sealed === undefined) return sst;
+      const st = this.#io.write(id * pageBytes, sealed);
       if (st !== Status.Success) return st;
     }
     const st = this.#io.sync();
@@ -152,4 +170,24 @@ export class Pager {
   close(): void {
     this.#io.close();
   }
+}
+
+// openDb opens io with seal and builds a database. A failed build closes the pager.
+export function openDb<T>(
+  io: PageIO,
+  seal: PageSeal,
+  build: (pager: Pager) => ValStat<T>,
+): ValStat<T> {
+  const [pager, pst] = Pager.open(io, seal);
+  if (pst !== Status.Success || pager === undefined) return err(pst);
+  const [db, st] = build(pager);
+  if (st !== Status.Success) {
+    pager.close();
+    return err(st);
+  }
+  if (db === undefined) {
+    pager.close();
+    return err(Status.DatabaseError);
+  }
+  return ok(db);
 }

@@ -4,7 +4,8 @@ import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { putTime, readTime } from "./bytes.ts";
 import { BtreeFile, dropPre } from "./btreefile.ts";
-import { Pager } from "./pager.ts";
+import { openDb, type PageIO } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 import { labelKey, readSeq, safe, seqKey, type SeqRow } from "./tabkey.ts";
 
 // Seqs maps a host, realm label, and realm index to lastSeq.
@@ -13,17 +14,21 @@ export class Seqs {
   private constructor(private file: BtreeFile) {}
 
   // create allocates an empty cursor tree.
-  static create(pager: Pager): ValStat<Seqs> {
-    const [file, st] = BtreeFile.create(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Seqs(file));
+  static create(io: PageIO, seal: PageSeal): ValStat<Seqs> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.create(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Seqs(file));
+    });
   }
 
   // open returns the tree flush stored.
-  static open(pager: Pager): ValStat<Seqs> {
-    const [file, st] = BtreeFile.open(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Seqs(file));
+  static open(io: PageIO, seal: PageSeal): ValStat<Seqs> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.open(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Seqs(file));
+    });
   }
 
   // gen is the commit count flush last wrote.

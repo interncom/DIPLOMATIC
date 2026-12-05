@@ -4,6 +4,7 @@
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
+import { PageSeal } from "../shared/blockpile/pageseal";
 import { TreeEntDB } from "../entdb/tree";
 import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";
@@ -70,7 +71,11 @@ export class WorkerRuntime {
     if (this.client !== undefined) return;
     try {
       const store = await openBoundStore(crypto, cmd.data);
-      const entDB = await openEntDB({ cache: false, name: cmd.ents });
+      const entDB = await openEntDB({
+        cache: false,
+        name: cmd.ents,
+        seal: new PageSeal(),
+      });
       const state = new StateManager(
         entDB.apply,
         () => entDB.clear(),

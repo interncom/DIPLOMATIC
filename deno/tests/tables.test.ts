@@ -2,7 +2,8 @@
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Accounts, type AcctRow } from "../../shared/blockpile/accounts.ts";
-import { type PageIO, Pager } from "../../shared/blockpile/pager.ts";
+import { type PageIO } from "../../shared/blockpile/pager.ts";
+import { PageSeal } from "../../shared/blockpile/pageseal.ts";
 import { Dns } from "../../shared/blockpile/dns.ts";
 import { type DnRow } from "../../shared/blockpile/dnrow.ts";
 import { Hosts } from "../../shared/blockpile/hosts.ts";
@@ -20,6 +21,9 @@ import { Ups } from "../../shared/blockpile/ups.ts";
 import { TreeDB } from "../../shared/blockpile/treedb.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
+
+// plain leaves pages unchanged.
+const plain = new PageSeal();
 
 // MemIO keeps the pager file in a buffer.
 class MemIO implements PageIO {
@@ -83,29 +87,23 @@ function msg(n: number, ctr: number, off = 0): MsgRow {
 // openMsgs creates a message pager.
 function openMsgs(io: PageIO = new MemIO()): { io: MemIO; msgs: Msgs } {
   const mem = io instanceof MemIO ? io : new MemIO();
-  const [pager, pst] = Pager.open(mem);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [msgs, st] = Msgs.create(pager);
+  const [msgs, st] = Msgs.create(mem, plain);
   if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
   return { io: mem, msgs };
 }
 
 // reopenMsgs opens io as a message pager.
 function reopenMsgs(io: MemIO): Msgs {
-  const [pager, pst] = Pager.open(io);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [msgs, st] = Msgs.open(pager);
+  const [msgs, st] = Msgs.open(io, plain);
   if (st !== Status.Success || msgs === undefined) throw new Error("open");
   return msgs;
 }
 
 // openOne creates pager and runs create.
 function openOne<T>(
-  create: (pager: Pager) => ValStat<T>,
+  create: (io: PageIO, seal: PageSeal) => ValStat<T>,
 ): T {
-  const [pager, pst] = Pager.open(new MemIO());
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [db, st] = create(pager);
+  const [db, st] = create(new MemIO(), plain);
   if (st !== Status.Success || db === undefined) throw new Error("create");
   return db;
 }
@@ -310,9 +308,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
 
 Deno.test("wiping messages leaves realms and the ent file", () => {
   const ents = new MemIO();
-  const [pager, pst] = Pager.open(ents);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [tree, tst] = TreeDB.create(pager);
+  const [tree, tst] = TreeDB.create(ents, plain);
   if (tst !== Status.Success || tree === undefined) throw new Error("tree");
   assertEquals(tree.flush(), Status.Success);
   const before = ents.buf.slice();
@@ -339,11 +335,8 @@ Deno.test("wiping messages leaves realms and the ent file", () => {
 });
 
 Deno.test("an unflushed message pager does not open", () => {
-  const [pager, pst] = Pager.open(new MemIO());
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [, st] = Msgs.open(pager);
+  const [, st] = Msgs.open(new MemIO(), plain);
   assertEquals(st, Status.InvalidMessage);
-  pager.close();
 });
 
 Deno.test("a long label is rejected", () => {
@@ -358,9 +351,7 @@ Deno.test("a long label is rejected", () => {
 
 Deno.test("accounts round-trip through their own pager", () => {
   const io = new MemIO();
-  const [pager, pst] = Pager.open(io);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [accts, ast] = Accounts.create(pager);
+  const [accts, ast] = Accounts.create(io, plain);
   if (ast !== Status.Success || accts === undefined) throw new Error("accts");
   const row: AcctRow = {
     label: "",
@@ -389,9 +380,7 @@ Deno.test("accounts round-trip through their own pager", () => {
   assertEquals(accts.flush(), Status.Success);
   assertEquals(accts.gen(), 1);
   accts.close();
-  const [pager2, p2] = Pager.open(io);
-  if (p2 !== Status.Success || pager2 === undefined) throw new Error("pager");
-  const [again, gst] = Accounts.open(pager2);
+  const [again, gst] = Accounts.open(io, plain);
   if (gst !== Status.Success || again === undefined) throw new Error("open");
   const [got, st] = again.get("");
   if (st !== Status.Success || got === undefined) throw new Error("get");

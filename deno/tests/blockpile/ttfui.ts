@@ -3,7 +3,7 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { Decoder } from "../../../shared/codec.ts";
 import { Ent } from "../../../shared/blockpile/ent.ts";
-import { Pager } from "../../../shared/blockpile/pager.ts";
+import { PageSeal } from "../../../shared/blockpile/pageseal.ts";
 import { TreeDB } from "../../../shared/blockpile/treedb.ts";
 import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
@@ -367,15 +367,13 @@ function buildTree(): void {
 // createTree creates an empty TreeDB on treePath.
 function createTree(): TreeDB {
   const io = take(openPageFile(treePath), "tree");
-  const pager = take(Pager.open(io), "pager");
-  return take(TreeDB.create(pager), "tree");
+  return take(TreeDB.create(io, new PageSeal()), "tree");
 }
 
 // openTree opens the TreeDB written by buildTree.
 function openTree(): TreeDB {
   const io = take(openPageFile(treePath), "tree");
-  const pager = take(Pager.open(io), "pager");
-  return take(TreeDB.open(pager), "tree");
+  return take(TreeDB.open(io, new PageSeal()), "tree");
 }
 
 await Deno.remove(root, { recursive: true }).catch(() => undefined);

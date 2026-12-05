@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { openEntDB } from "../entdb/cached";
+import { PageSeal } from "../shared/blockpile/pageseal";
 import { entStateManager } from "../entdb/entdb";
 import { openDiplomaticClient } from "../openClient";
 import { Clock, IClock } from "../shared/clock";
@@ -172,6 +173,7 @@ export function useClient(opts: UseClientOptions = {}) {
 
     (async () => {
       const entDB = await openEntDB({
+        seal: new PageSeal(),
         optimistic,
         verbose,
         persist: !useWorker,

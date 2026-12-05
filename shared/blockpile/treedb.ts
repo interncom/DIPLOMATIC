@@ -9,7 +9,8 @@ import { putBE, putU32, readBE, readTime, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
-import { pageBytes, Pager } from "./pager.ts";
+import { openDb, pageBytes, type PageIO, Pager } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 
 const rowKey = new Uint8Array(4);
 
@@ -65,35 +66,39 @@ export class TreeDB {
   ) {}
 
   // create allocates an empty row tree and empty eid, type, and tag indexes.
-  static create(pager: Pager): ValStat<TreeDB> {
-    const [row, rs] = Btree.create(pager);
-    if (rs !== Status.Success) return err(rs);
-    const [eid, es] = Btree.create(pager);
-    if (es !== Status.Success) return err(es);
-    const [typ, ts] = Btree.create(pager);
-    if (ts !== Status.Success) return err(ts);
-    const [tag, gs] = Btree.create(pager);
-    if (gs !== Status.Success) return err(gs);
-    return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
+  static create(io: PageIO, seal: PageSeal): ValStat<TreeDB> {
+    return openDb(io, seal, (pager) => {
+      const [row, rs] = Btree.create(pager);
+      if (rs !== Status.Success || row === undefined) return err(rs);
+      const [eid, es] = Btree.create(pager);
+      if (es !== Status.Success || eid === undefined) return err(es);
+      const [typ, ts] = Btree.create(pager);
+      if (ts !== Status.Success || typ === undefined) return err(ts);
+      const [tag, gs] = Btree.create(pager);
+      if (gs !== Status.Success || tag === undefined) return err(gs);
+      return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
+    });
   }
 
   // open returns the trees whose roots were stored by flush.
-  static open(pager: Pager): ValStat<TreeDB> {
-    const meta = pager.meta();
-    if (meta === undefined) return err(Status.InvalidMessage);
-    const [roots, st] = rootsOf(pager, meta);
-    if (st !== Status.Success || roots === undefined) return err(st);
-    return ok(
-      new TreeDB(
-        pager,
-        Btree.open(pager, roots.row),
-        Btree.open(pager, roots.eid),
-        Btree.open(pager, roots.typ),
-        Btree.open(pager, roots.tag),
-        roots.next,
-        roots.gen,
-      ),
-    );
+  static open(io: PageIO, seal: PageSeal): ValStat<TreeDB> {
+    return openDb(io, seal, (pager) => {
+      const meta = pager.meta();
+      if (meta === undefined) return err(Status.InvalidMessage);
+      const [roots, st] = rootsOf(pager, meta);
+      if (st !== Status.Success || roots === undefined) return err(st);
+      return ok(
+        new TreeDB(
+          pager,
+          Btree.open(pager, roots.row),
+          Btree.open(pager, roots.eid),
+          Btree.open(pager, roots.typ),
+          Btree.open(pager, roots.tag),
+          roots.next,
+          roots.gen,
+        ),
+      );
+    });
   }
 
   // gen is the commit count flush last wrote. The first flush stores 1.
@@ -197,7 +202,12 @@ export class TreeDB {
     return fail;
   }
 
-  // place installs peer pages, then re-reads the roots from page 0.
+  // pagePlain returns the plaintext of an at-rest page. The cache is not changed.
+  pagePlain(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+    return this.pager.plain(id, stored);
+  }
+
+  // place installs at-rest peer pages, then re-reads the roots from page 0.
   place(pages: ReadonlyArray<readonly [number, Uint8Array]>): Status {
     const ordered = pages.slice().sort((a, b) => a[0] - b[0]);
     for (const [id, page] of ordered) {

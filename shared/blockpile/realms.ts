@@ -3,7 +3,8 @@
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { BtreeFile, getCell, putCell } from "./btreefile.ts";
-import { Pager } from "./pager.ts";
+import { openDb, type PageIO, Pager } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 import { decodeRealm, encodeRealm, type RealmRow } from "./realmrow.ts";
 import { spillTake } from "./spill.ts";
 import { labelKey, readLabel } from "./tabkey.ts";
@@ -14,17 +15,21 @@ export class Realms {
   private constructor(private file: BtreeFile, private pager: Pager) {}
 
   // create allocates an empty realm tree.
-  static create(pager: Pager): ValStat<Realms> {
-    const [file, st] = BtreeFile.create(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Realms(file, pager));
+  static create(io: PageIO, seal: PageSeal): ValStat<Realms> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.create(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Realms(file, pager));
+    });
   }
 
   // open returns the tree flush stored.
-  static open(pager: Pager): ValStat<Realms> {
-    const [file, st] = BtreeFile.open(pager);
-    if (st !== Status.Success || file === undefined) return err(st);
-    return ok(new Realms(file, pager));
+  static open(io: PageIO, seal: PageSeal): ValStat<Realms> {
+    return openDb(io, seal, (pager) => {
+      const [file, st] = BtreeFile.open(pager);
+      if (st !== Status.Success || file === undefined) return err(st);
+      return ok(new Realms(file, pager));
+    });
   }
 
   // gen is the commit count flush last wrote.

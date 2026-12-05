@@ -7,7 +7,8 @@ import { err, ok, ValStat } from "../valstat.ts";
 import { putU32, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
 import { textPrefix } from "./indexes.ts";
-import { Pager } from "./pager.ts";
+import { openDb, type PageIO, Pager } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 import { spillPut, spillTake } from "./spill.ts";
 
 // acctRootOff is the accounts tree root. acctGenOff is the commit count.
@@ -104,22 +105,26 @@ export class Accounts {
   ) {}
 
   // create allocates an empty accounts tree.
-  static create(pager: Pager): ValStat<Accounts> {
-    const [tree, st] = Btree.create(pager);
-    if (st !== Status.Success || tree === undefined) return err(st);
-    return ok(new Accounts(pager, tree, 0));
+  static create(io: PageIO, seal: PageSeal): ValStat<Accounts> {
+    return openDb(io, seal, (pager) => {
+      const [tree, st] = Btree.create(pager);
+      if (st !== Status.Success || tree === undefined) return err(st);
+      return ok(new Accounts(pager, tree, 0));
+    });
   }
 
   // open returns the tree flush stored. A root of 0 is InvalidMessage.
-  static open(pager: Pager): ValStat<Accounts> {
-    const meta = pager.meta();
-    if (meta === undefined || meta.byteLength < acctGenOff + 4) {
-      return err(Status.InvalidMessage);
-    }
-    const root = readU32(meta, acctRootOff);
-    const gen = readU32(meta, acctGenOff);
-    if (root === 0 || root >= pager.count) return err(Status.InvalidMessage);
-    return ok(new Accounts(pager, Btree.open(pager, root), gen));
+  static open(io: PageIO, seal: PageSeal): ValStat<Accounts> {
+    return openDb(io, seal, (pager) => {
+      const meta = pager.meta();
+      if (meta === undefined || meta.byteLength < acctGenOff + 4) {
+        return err(Status.InvalidMessage);
+      }
+      const root = readU32(meta, acctRootOff);
+      const gen = readU32(meta, acctGenOff);
+      if (root === 0 || root >= pager.count) return err(Status.InvalidMessage);
+      return ok(new Accounts(pager, Btree.open(pager, root), gen));
+    });
   }
 
   // gen is the commit count flush last wrote. The first flush stores 1.

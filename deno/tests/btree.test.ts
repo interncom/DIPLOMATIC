@@ -16,9 +16,13 @@ import {
   valAt,
 } from "../../shared/blockpile/btreenode.ts";
 import { pageBytes, PageIO, Pager } from "../../shared/blockpile/pager.ts";
+import { PageSeal } from "../../shared/blockpile/pageseal.ts";
 import { metaGenOff, TreeDB } from "../../shared/blockpile/treedb.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
+
+// plain leaves pages unchanged. Tests pass it so the seal is a choice.
+const plain = new PageSeal();
 
 // kindLeaf is the header byte of a leaf. kindBranch is a branch.
 const kindLeaf = 1;
@@ -75,7 +79,7 @@ function val(n: number): Uint8Array {
 
 // openTree creates a tree on io and returns the pager that owns its pages.
 function openTree(io: PageIO): { pager: Pager; tree: Btree } {
-  const [pager, st] = Pager.open(io);
+  const [pager, st] = Pager.open(io, plain);
   if (st !== Status.Success || pager === undefined) throw new Error("pager");
   const [tree, tst] = Btree.create(pager);
   if (tst !== Status.Success || tree === undefined) throw new Error("tree");
@@ -173,7 +177,7 @@ Deno.test("btree reopens from the pager file", () => {
   assertEquals(pager.flush(), Status.Success);
   pager.close();
 
-  const [re, st] = Pager.open(io);
+  const [re, st] = Pager.open(io, plain);
   assertEquals(st, Status.Success);
   if (st !== Status.Success || re === undefined) return;
   const root = metaOf(re);
@@ -230,9 +234,7 @@ Deno.test("btree remove leaves neighbors and a bump appends", () => {
 
 Deno.test("treedb bump moves the ent to the end of its type", () => {
   const io = new MemIO();
-  const [pager, pst] = Pager.open(io);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [db, dst] = TreeDB.create(pager);
+  const [db, dst] = TreeDB.create(io, plain);
   if (dst !== Status.Success || db === undefined) throw new Error("tree");
   for (const n of [1, 2, 3]) {
     const [eid, est] = makeEID({ id: Uint8Array.of(n), ts: new Date(0) });
@@ -260,9 +262,7 @@ Deno.test("treedb bump moves the ent to the end of its type", () => {
   assertEquals(db.flush(), Status.Success);
   db.close();
 
-  const [re, reSt] = Pager.open(io);
-  if (reSt !== Status.Success || re === undefined) throw new Error("re");
-  const [again, againSt] = TreeDB.open(re);
+  const [again, againSt] = TreeDB.open(io, plain);
   if (againSt !== Status.Success || again === undefined) {
     throw new Error("open");
   }
@@ -369,7 +369,7 @@ Deno.test("pager flush retries a page after sync fails", () => {
       io.close();
     },
   };
-  const [pager, st] = Pager.open(wrapped);
+  const [pager, st] = Pager.open(wrapped, plain);
   if (st !== Status.Success || pager === undefined) throw new Error("pager");
   const id = pager.alloc();
   const [page, pst] = pager.page(id);
@@ -381,7 +381,7 @@ Deno.test("pager flush retries a page after sync fails", () => {
   fail = false;
   assertEquals(pager.flush(), Status.Success);
   pager.close();
-  const [re, rst] = Pager.open(io);
+  const [re, rst] = Pager.open(io, plain);
   if (rst !== Status.Success || re === undefined) throw new Error("reopen");
   const [again, ast] = re.page(id);
   assertEquals(ast, Status.Success);
@@ -390,19 +390,14 @@ Deno.test("pager flush retries a page after sync fails", () => {
 });
 
 Deno.test("treedb open rejects a header that was never flushed", () => {
-  const [pager, st] = Pager.open(new MemIO());
-  if (st !== Status.Success || pager === undefined) throw new Error("pager");
-  const [db, dst] = TreeDB.open(pager);
+  const [db, dst] = TreeDB.open(new MemIO(), plain);
   assertEquals(dst, Status.InvalidMessage);
   assertEquals(db, undefined);
-  pager.close();
 });
 
 Deno.test("treedb rejects an order key before it writes the row", () => {
   const io = new MemIO();
-  const [pager, pst] = Pager.open(io);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [db, dst] = TreeDB.create(pager);
+  const [db, dst] = TreeDB.create(io, plain);
   if (dst !== Status.Success || db === undefined) throw new Error("tree");
   const [eid, est] = makeEID({ id: Uint8Array.of(1), ts: new Date(0) });
   if (est !== Status.Success || eid === undefined) throw new Error("eid");
@@ -437,10 +432,13 @@ Deno.test("treedb rejects an order key before it writes the row", () => {
     Status.Success,
   );
   assertEquals(db.flush(), Status.Success);
+  const [pager, pst] = Pager.open(io, plain);
+  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
   const meta = pager.meta();
   if (meta === undefined) throw new Error("meta");
   assertEquals(readU32(meta, 16), 3);
   assertEquals(readU32(meta, metaGenOff), 1);
+  pager.close();
   db.close();
 });
 

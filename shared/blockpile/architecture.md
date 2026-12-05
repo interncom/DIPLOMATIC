@@ -8,12 +8,17 @@ and the order indexes store no ent bytes.
 
 ## Pager
 
-`Pager` caches fixed 4096-byte pages and keeps every page it has read. Page 0 is
-the file header: little-endian magic `0x72676170` (`pagr`), a u32 page count,
-then 4088 bytes of caller meta. `alloc` appends a zero page and stores the new
-count in that header. `flush` writes each dirty page and syncs. Those ids stay
-dirty until the sync succeeds. A page id is its index. Page 0 is the header, so
-it is never a tree node.
+`Pager` caches fixed 4096-byte pages and keeps every page it has read. The cache
+is plaintext. Bytes in `PageIO` are the at-rest image. `PageSeal` is the only
+conversion between them: `flush` seals each dirty page before `write`, and
+`open`, `page`, and `place` unseal on the way into the cache. Every database
+`create` and `open` takes a `PageSeal` and passes it to the pager. The caller
+chooses it. This class copies each page unchanged. Page 0 is the file header:
+little-endian magic `0x72676170` (`pagr`), a u32 page count, then 4088 bytes of
+caller meta. `alloc` appends a zero page and stores the new count in that
+header. `flush` writes each dirty page and syncs. Those ids stay dirty until the
+sync succeeds. A page id is its index. Page 0 is the header, so it is never a
+tree node.
 
 `TreeDB.flush` writes six little-endian u32s at the start of the meta region,
 then flushes:

@@ -1,6 +1,7 @@
 // Benchmarks archive put and get for 512-byte and 1KiB messages, and for 5MiB and 10MiB bodies.
 
-import { type PageIO, Pager } from "../../shared/blockpile/pager.ts";
+import { type PageIO } from "../../shared/blockpile/pager.ts";
+import { PageSeal } from "../../shared/blockpile/pageseal.ts";
 import { Msgs } from "../../shared/blockpile/msgs.ts";
 import { apldPending, type MsgRow } from "../../shared/blockpile/msgrow.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
@@ -70,9 +71,7 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 
 // fresh opens an empty protocol pager.
 function fresh(): Msgs {
-  const [pager, pst] = Pager.open(new MemIO());
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
-  const [msgs, st] = Msgs.create(pager);
+  const [msgs, st] = Msgs.create(new MemIO(), new PageSeal());
   if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
   return msgs;
 }

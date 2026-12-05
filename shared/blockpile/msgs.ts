@@ -19,7 +19,8 @@ import {
   type MsgRow,
   stripBody,
 } from "./msgrow.ts";
-import { Pager } from "./pager.ts";
+import { openDb, type PageIO, Pager } from "./pager.ts";
+import { PageSeal } from "./pageseal.ts";
 import { spillPut, spillTake } from "./spill.ts";
 import { eidMaxLen } from "./tabkey.ts";
 
@@ -50,53 +51,57 @@ export class Msgs {
   ) {}
 
   // create allocates the four trees. The first row id is 1.
-  static create(pager: Pager): ValStat<Msgs> {
-    const [row, rs] = Btree.create(pager);
-    if (rs !== Status.Success || row === undefined) return err(rs);
-    const [hash, hs] = Btree.create(pager);
-    if (hs !== Status.Success || hash === undefined) return err(hs);
-    const [eid, es] = Btree.create(pager);
-    if (es !== Status.Success || eid === undefined) return err(es);
-    const [apld, as] = Btree.create(pager);
-    if (as !== Status.Success || apld === undefined) return err(as);
-    return ok(new Msgs(pager, row, hash, eid, apld, 0, 1));
+  static create(io: PageIO, seal: PageSeal): ValStat<Msgs> {
+    return openDb(io, seal, (pager) => {
+      const [row, rs] = Btree.create(pager);
+      if (rs !== Status.Success || row === undefined) return err(rs);
+      const [hash, hs] = Btree.create(pager);
+      if (hs !== Status.Success || hash === undefined) return err(hs);
+      const [eid, es] = Btree.create(pager);
+      if (es !== Status.Success || eid === undefined) return err(es);
+      const [apld, als] = Btree.create(pager);
+      if (als !== Status.Success || apld === undefined) return err(als);
+      return ok(new Msgs(pager, row, hash, eid, apld, 0, 1));
+    });
   }
 
   // open returns the trees flush stored. A root of 0, or a next below 1, is InvalidMessage.
-  static open(pager: Pager): ValStat<Msgs> {
-    const meta = pager.meta();
-    if (meta === undefined || meta.byteLength < genOff + 4) {
-      return err(Status.InvalidMessage);
-    }
-    const next = readU32(meta, nextOff);
-    if (next < 1) return err(Status.InvalidMessage);
-    const ids: number[] = [];
-    for (let i = 0; i < nTrees; i++) {
-      const id = readU32(meta, i * 4);
-      if (id === 0 || id >= pager.count) return err(Status.InvalidMessage);
-      ids.push(id);
-    }
-    const row = ids[0];
-    const hash = ids[1];
-    const eid = ids[2];
-    const apld = ids[3];
-    if (
-      row === undefined || hash === undefined || eid === undefined ||
-      apld === undefined
-    ) {
-      return err(Status.InvalidMessage);
-    }
-    return ok(
-      new Msgs(
-        pager,
-        Btree.open(pager, row),
-        Btree.open(pager, hash),
-        Btree.open(pager, eid),
-        Btree.open(pager, apld),
-        readU32(meta, genOff),
-        next,
-      ),
-    );
+  static open(io: PageIO, seal: PageSeal): ValStat<Msgs> {
+    return openDb(io, seal, (pager) => {
+      const meta = pager.meta();
+      if (meta === undefined || meta.byteLength < genOff + 4) {
+        return err(Status.InvalidMessage);
+      }
+      const next = readU32(meta, nextOff);
+      if (next < 1) return err(Status.InvalidMessage);
+      const ids: number[] = [];
+      for (let i = 0; i < nTrees; i++) {
+        const id = readU32(meta, i * 4);
+        if (id === 0 || id >= pager.count) return err(Status.InvalidMessage);
+        ids.push(id);
+      }
+      const row = ids[0];
+      const hash = ids[1];
+      const eid = ids[2];
+      const apld = ids[3];
+      if (
+        row === undefined || hash === undefined || eid === undefined ||
+        apld === undefined
+      ) {
+        return err(Status.InvalidMessage);
+      }
+      return ok(
+        new Msgs(
+          pager,
+          Btree.open(pager, row),
+          Btree.open(pager, hash),
+          Btree.open(pager, eid),
+          Btree.open(pager, apld),
+          readU32(meta, genOff),
+          next,
+        ),
+      );
+    });
   }
 
   // gen is the commit count flush last wrote. The first flush stores 1.

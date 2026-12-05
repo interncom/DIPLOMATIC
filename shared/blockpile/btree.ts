@@ -33,8 +33,25 @@ const kindBranch = 2;
 // maxKey is the longest key, in bytes.
 const maxKey = 1024;
 
+// usable is the bytes a node's cells may occupy.
+const usable = pageBytes - headBytes;
+
 // Split is a separator pushed to the parent, and the new right page.
 type Split = { sep: Uint8Array; right: number };
+
+// cellGap is the bytes one cell takes, including its slot.
+function cellGap(key: Uint8Array, val: Uint8Array): number {
+  return 6 + key.byteLength + val.byteLength;
+}
+
+// usedGap sums cells from, inclusive, through to, exclusive.
+function usedGap(page: Uint8Array, from: number, to: number): number {
+  let n = 0;
+  for (let i = from; i < to; i++) {
+    n += cellGap(keyAt(page, i), valAt(page, i));
+  }
+  return n;
+}
 
 // Btree maps a byte key to a byte value. Keys are ordered lexicographically.
 export class Btree {
@@ -80,24 +97,10 @@ export class Btree {
   // put inserts key or replaces its value. edge splits a full leaf at key.
   put(key: Uint8Array, val: Uint8Array, edge = false): Status {
     if (key.byteLength > maxKey) return Status.VarLimitExceeded;
-    if (4 + key.byteLength + val.byteLength + 2 > pageBytes - headBytes) {
-      return Status.VarLimitExceeded;
-    }
-    const [up, st] = this.#ins(this.#root, key, val, edge);
+    if (cellGap(key, val) > usable) return Status.VarLimitExceeded;
+    const [ups, st] = this.#ins(this.#root, key, val, edge);
     if (st !== Status.Success) return st;
-    if (up === undefined) return Status.Success;
-
-    // The root split. The new root has one separator and two children.
-    const id = this.#pager.alloc();
-    const [page, pst] = this.#pager.page(id);
-    if (pst !== Status.Success) return pst;
-    init(page, kindBranch, this.#root);
-    if (!place(page, 0, up.sep, idBytes(up.right))) {
-      return Status.DatabaseError;
-    }
-    this.#pager.dirty(id);
-    this.#root = id;
-    return Status.Success;
+    return this.#lift(ups);
   }
 
   // scan visits keys from the first key >= prefix, while the key has that prefix.
@@ -203,13 +206,30 @@ export class Btree {
     return this.#del(child, key);
   }
 
-  // ins inserts key under id. A split returns the separator for the parent.
+  // lift makes a new root for each separator the old root could not hold.
+  #lift(ups: Split[]): Status {
+    let pending = ups;
+    while (pending.length > 0) {
+      const id = this.#pager.alloc();
+      const [page, pst] = this.#pager.page(id);
+      if (pst !== Status.Success) return pst;
+      init(page, kindBranch, this.#root);
+      this.#pager.dirty(id);
+      this.#root = id;
+      const [rest, st] = this.#absorb(id, page, pending);
+      if (st !== Status.Success) return st;
+      pending = rest;
+    }
+    return Status.Success;
+  }
+
+  // ins inserts key under id. Splits are the separators the parent must store.
   #ins(
     id: number,
     key: Uint8Array,
     val: Uint8Array,
     edge: boolean,
-  ): ValStat<Split | undefined> {
+  ): ValStat<Split[]> {
     const [page, st] = this.#pager.page(id);
     if (st !== Status.Success) return err(st);
     if ((page[0] ?? 0) === kindLeaf) {
@@ -217,30 +237,99 @@ export class Btree {
     }
     if ((page[0] ?? 0) !== kindBranch) return err(Status.DatabaseError);
 
-    // Descend into the child that covers key. A key equal to a separator sits on the right.
-    const i = descend(page, key);
-    const child = childAt(page, i);
+    // Descend to the child for key. An equal key sits on the right.
+    const child = childAt(page, descend(page, key));
     if (child < 0) return err(Status.DatabaseError);
-    const [up, ust] = this.#ins(child, key, val, edge);
+    const [ups, ust] = this.#ins(child, key, val, edge);
     if (ust !== Status.Success) return err(ust);
-    if (up === undefined) return ok(undefined);
+    return this.#absorb(id, page, ups);
+  }
 
-    // The child split. Insert its separator at this slot.
-    if (insertCell(page, i, up.sep, idBytes(up.right))) {
+  // absorb inserts separators into this branch, smallest first.
+  // A later separator follows the right page of a split it sorts after.
+  #absorb(
+    id: number,
+    page: Uint8Array,
+    ups: Split[],
+  ): ValStat<Split[]> {
+    if (ups.length === 0) return ok([]);
+    const ordered = ups.slice().sort((a, b) => cmp(a.sep, b.sep));
+    const out: Split[] = [];
+    for (const up of ordered) {
+      let curId = id;
+      let cur = page;
+      for (let s = out.length - 1; s >= 0; s--) {
+        const prev = out[s];
+        if (prev === undefined || cmp(up.sep, prev.sep) < 0) continue;
+        curId = prev.right;
+        const [next, nst] = this.#pager.page(curId);
+        if (nst !== Status.Success) return err(nst);
+        cur = next;
+        break;
+      }
+      const [raised, rst] = this.#addSep(curId, cur, up);
+      if (rst !== Status.Success) return err(rst);
+      for (const split of raised) out.push(split);
+    }
+    return ok(out);
+  }
+
+  // addSep stores one separator. A branch that cannot hold it pushes one up.
+  #addSep(id: number, page: Uint8Array, up: Split): ValStat<Split[]> {
+    const child = idBytes(up.right);
+    if (insertCell(page, lower(page, up.sep), up.sep, child)) {
       this.#pager.dirty(id);
-      return ok(undefined);
+      return ok([]);
     }
-    const [split, sst] = this.#split(id, page, kindBranch);
-    if (sst !== Status.Success) return err(sst);
-    const dest = cmp(up.sep, split.sep) < 0 ? id : split.right;
-    const [into, dst] = this.#pager.page(dest);
-    if (dst !== Status.Success) return err(dst);
-    const j = lower(into, up.sep);
-    if (!insertCell(into, j, up.sep, idBytes(up.right))) {
-      return err(Status.DatabaseError);
+    if (this.#halfFits(page, up.sep)) {
+      const [split, st] = this.#split(id, page, kindBranch);
+      if (st !== Status.Success) return err(st);
+      const dest = cmp(up.sep, split.sep) < 0 ? id : split.right;
+      const [into, dst] = this.#pager.page(dest);
+      if (dst !== Status.Success) return err(dst);
+      if (!insertCell(into, lower(into, up.sep), up.sep, child)) {
+        return err(Status.DatabaseError);
+      }
+      this.#pager.dirty(dest);
+      return ok([split]);
     }
-    this.#pager.dirty(dest);
-    return ok(split);
+    const [split, st] = this.#pushSep(id, page, up);
+    if (st !== Status.Success) return err(st);
+    return ok([split]);
+  }
+
+  // halfFits reports whether a count split leaves room for sep on its side.
+  #halfFits(page: Uint8Array, sep: Uint8Array): boolean {
+    const n = nOf(page);
+    if (n < 2) return false;
+    const mid = n >>> 1;
+    const need = 10 + sep.byteLength;
+    const left = usedGap(page, 0, mid);
+    const right = usedGap(page, mid + 1, n);
+    if (cmp(sep, keyAt(page, mid)) < 0) {
+      return left + need <= usable && right <= usable;
+    }
+    return left <= usable && right + need <= usable;
+  }
+
+  // pushSep splits this branch at up. The new separator is the one pushed up.
+  #pushSep(id: number, page: Uint8Array, up: Split): ValStat<Split> {
+    const i = lower(page, up.sep);
+    const n = nOf(page);
+    const rightId = this.#pager.alloc();
+    const [right, st] = this.#pager.page(rightId);
+    if (st !== Status.Success) return err(st);
+    init(right, kindBranch, up.right);
+    for (let s = i; s < n; s++) {
+      const key = keyAt(page, s).slice();
+      const val = valAt(page, s).slice();
+      if (!place(right, s - i, key, val)) return err(Status.DatabaseError);
+    }
+    setN(page, i);
+    compact(page);
+    this.#pager.dirty(id);
+    this.#pager.dirty(rightId);
+    return ok({ sep: up.sep.slice(), right: rightId });
   }
 
   // insLeaf inserts key into a leaf, splitting when the page is full.
@@ -250,31 +339,96 @@ export class Btree {
     key: Uint8Array,
     val: Uint8Array,
     edge: boolean,
-  ): ValStat<Split | undefined> {
+  ): ValStat<Split[]> {
     const i = lower(page, key);
-    if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
-      if (replace(page, i, key, val)) {
-        this.#pager.dirty(id);
-        return ok(undefined);
-      }
+    const exists = i < nOf(page) && cmp(keyAt(page, i), key) === 0;
+    if (exists && replace(page, i, key, val)) {
+      this.#pager.dirty(id);
+      return ok([]);
+    }
+    if (!exists && insertCell(page, i, key, val)) {
+      this.#pager.dirty(id);
+      return ok([]);
+    }
+
+    // The old cell is too small. Drop it, then use the gap it leaves.
+    if (exists) {
       dropSlot(page, i);
       compact(page);
     }
     if (insertCell(page, lower(page, key), key, val)) {
       this.#pager.dirty(id);
-      return ok(undefined);
+      return ok([]);
     }
-    // An ordered insert lands at an edge. Keep that full page and open a sibling.
-    const [split, st] = this.#splitLeaf(id, page, key, edge);
-    if (st !== Status.Success) return err(st);
-    const dest = cmp(key, split.sep) < 0 ? id : split.right;
-    const [into, dst] = this.#pager.page(dest);
-    if (dst !== Status.Success) return err(dst);
-    if (!insertCell(into, lower(into, key), key, val)) {
-      return err(Status.DatabaseError);
+    return this.#fitLeaf(id, page, key, val, edge);
+  }
+
+  // fitLeaf splits a full leaf so the new cell fits on one page.
+  #fitLeaf(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+    val: Uint8Array,
+    edge: boolean,
+  ): ValStat<Split[]> {
+    const need = cellGap(key, val);
+    const pref = this.#leafAt(page, key, edge);
+    if (this.#leafRoom(page, pref, key, need)) {
+      const [split, st] = this.#cutLeaf(id, page, key, val, pref);
+      if (st !== Status.Success) return err(st);
+      return ok([split]);
     }
-    this.#pager.dirty(dest);
-    return ok(split);
+    const slot = lower(page, key);
+    if (pref !== slot && this.#leafRoom(page, slot, key, need)) {
+      const [split, st] = this.#cutLeaf(id, page, key, val, slot);
+      if (st !== Status.Success) return err(st);
+      return ok([split]);
+    }
+
+    // The new key starts the right leaf. An oversized neighbor stays left.
+    if (this.#rightRoom(page, slot, need)) {
+      const [split, st] = this.#cutLeafRight(id, page, key, val, slot);
+      if (st !== Status.Success) return err(st);
+      return ok([split]);
+    }
+    return this.#cutLeafMid(id, page, key, val, slot);
+  }
+
+  // leafAt is the split slot the usual rule would choose.
+  #leafAt(page: Uint8Array, key: Uint8Array, edge: boolean): number {
+    const n = nOf(page);
+    if (n < 1) return 0;
+    if (cmp(key, keyAt(page, 0)) < 0) return 0;
+    if (cmp(key, keyAt(page, n - 1)) > 0) return n;
+    const at = lower(page, key);
+    if (edge && at > 0 && at < n) return at;
+    return n >>> 1;
+  }
+
+  // leafRoom reports whether key fits on the side of a cut at at.
+  #leafRoom(
+    page: Uint8Array,
+    at: number,
+    key: Uint8Array,
+    need: number,
+  ): boolean {
+    const n = nOf(page);
+    if (at < 0 || at > n) return false;
+    const left = usedGap(page, 0, at);
+    const right = usedGap(page, at, n);
+    if (at === n) return need <= usable && left <= usable;
+    if (cmp(key, keyAt(page, at)) < 0) {
+      return left + need <= usable && right <= usable;
+    }
+    return left <= usable && right + need <= usable;
+  }
+
+  // rightRoom reports whether key and the keys from slot fit on the right.
+  #rightRoom(page: Uint8Array, slot: number, need: number): boolean {
+    const n = nOf(page);
+    if (slot < 0 || slot > n) return false;
+    return usedGap(page, 0, slot) <= usable &&
+      usedGap(page, slot, n) + need <= usable;
   }
 
   // seek finds the leaf and slot of the first key >= probe.
@@ -291,27 +445,19 @@ export class Btree {
     return this.#seek(child, probe);
   }
 
-  // splitLeaf splits a full leaf. edge cuts at key so the next prefix stays apart.
-  #splitLeaf(
+  // cutLeaf moves keys from at to a new right leaf, then stores key there.
+  #cutLeaf(
     id: number,
     page: Uint8Array,
     key: Uint8Array,
-    edge: boolean,
+    val: Uint8Array,
+    at: number,
   ): ValStat<Split> {
     const n = nOf(page);
-    if (n < 1) return err(Status.DatabaseError);
-    if (cmp(key, keyAt(page, 0)) < 0) return this.#shiftRight(id, page);
-    if (cmp(key, keyAt(page, n - 1)) > 0) {
-      return this.#spillRight(id, page, key);
+    if (at === n) return this.#spillAndPut(id, page, key, val);
+    if (at === 0 && n > 0 && cmp(key, keyAt(page, 0)) < 0) {
+      return this.#shiftAndPut(id, page, key, val);
     }
-    const at = lower(page, key);
-    if (edge && at > 0 && at < n) return this.#splitAt(id, page, at);
-    return this.#split(id, page, kindLeaf);
-  }
-
-  // splitAt moves keys from slot at onto a new right page. The new key stays here.
-  #splitAt(id: number, page: Uint8Array, at: number): ValStat<Split> {
-    const n = nOf(page);
     if (at <= 0 || at >= n) return err(Status.DatabaseError);
     const sep = keyAt(page, at).slice();
     const rightId = this.#pager.alloc();
@@ -324,16 +470,94 @@ export class Btree {
       if (!place(right, i - at, k, v)) return err(Status.DatabaseError);
     }
     setN(page, at);
+    compact(page);
+    const destLeft = cmp(key, sep) < 0;
+    const into = destLeft ? page : right;
+    if (!insertCell(into, lower(into, key), key, val)) {
+      return err(Status.DatabaseError);
+    }
     const tst = this.#tie(id, page, rightId, right);
     if (tst !== Status.Success) return err(tst);
-    compact(page);
     this.#pager.dirty(id);
     this.#pager.dirty(rightId);
     return ok({ sep, right: rightId });
   }
 
-  // shiftRight moves every cell onto a new right sibling. The smaller key lands here.
-  #shiftRight(id: number, page: Uint8Array): ValStat<Split> {
+  // cutLeafRight opens a right leaf that starts with key. Earlier keys stay.
+  #cutLeafRight(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+    val: Uint8Array,
+    slot: number,
+  ): ValStat<Split> {
+    const n = nOf(page);
+    const rightId = this.#pager.alloc();
+    const [right, st] = this.#pager.page(rightId);
+    if (st !== Status.Success) return err(st);
+    init(right, kindLeaf, 0);
+    if (!place(right, 0, key, val)) return err(Status.DatabaseError);
+    for (let i = slot; i < n; i++) {
+      const k = keyAt(page, i).slice();
+      const v = valAt(page, i).slice();
+      if (!place(right, i - slot + 1, k, v)) return err(Status.DatabaseError);
+    }
+    setN(page, slot);
+    compact(page);
+    const tst = this.#tie(id, page, rightId, right);
+    if (tst !== Status.Success) return err(tst);
+    this.#pager.dirty(id);
+    this.#pager.dirty(rightId);
+    return ok({ sep: key.slice(), right: rightId });
+  }
+
+  // cutLeafMid puts key on its own leaf, between the keys before and after.
+  #cutLeafMid(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+    val: Uint8Array,
+    slot: number,
+  ): ValStat<Split[]> {
+    const n = nOf(page);
+    if (slot <= 0 || slot >= n) return err(Status.DatabaseError);
+    const sepRight = keyAt(page, slot).slice();
+    const midId = this.#pager.alloc();
+    const [mid, mst] = this.#pager.page(midId);
+    if (mst !== Status.Success) return err(mst);
+    const rightId = this.#pager.alloc();
+    const [right, rst] = this.#pager.page(rightId);
+    if (rst !== Status.Success) return err(rst);
+    init(mid, kindLeaf, 0);
+    if (!place(mid, 0, key, val)) return err(Status.DatabaseError);
+    init(right, kindLeaf, 0);
+    for (let i = slot; i < n; i++) {
+      const k = keyAt(page, i).slice();
+      const v = valAt(page, i).slice();
+      if (!place(right, i - slot, k, v)) return err(Status.DatabaseError);
+    }
+    setN(page, slot);
+    compact(page);
+    const leftTie = this.#tie(id, page, midId, mid);
+    if (leftTie !== Status.Success) return err(leftTie);
+    const rightTie = this.#tie(midId, mid, rightId, right);
+    if (rightTie !== Status.Success) return err(rightTie);
+    this.#pager.dirty(id);
+    this.#pager.dirty(midId);
+    this.#pager.dirty(rightId);
+    return ok([
+      { sep: key.slice(), right: midId },
+      { sep: sepRight, right: rightId },
+    ]);
+  }
+
+  // shiftAndPut moves every cell onto a new right sibling. key stays here.
+  #shiftAndPut(
+    id: number,
+    page: Uint8Array,
+    key: Uint8Array,
+    val: Uint8Array,
+  ): ValStat<Split> {
     const n = nOf(page);
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
@@ -346,30 +570,32 @@ export class Btree {
     }
     const sep = keyAt(right, 0).slice();
     setN(page, 0);
+    compact(page);
+    if (!insertCell(page, 0, key, val)) return err(Status.DatabaseError);
     const tst = this.#tie(id, page, rightId, right);
     if (tst !== Status.Success) return err(tst);
-    compact(page);
     this.#pager.dirty(id);
     this.#pager.dirty(rightId);
     return ok({ sep, right: rightId });
   }
 
-  // spillRight opens an empty right sibling for a key past the last one.
-  #spillRight(
+  // spillAndPut opens an empty right sibling and stores key there.
+  #spillAndPut(
     id: number,
     page: Uint8Array,
     key: Uint8Array,
+    val: Uint8Array,
   ): ValStat<Split> {
     const rightId = this.#pager.alloc();
     const [right, st] = this.#pager.page(rightId);
     if (st !== Status.Success) return err(st);
-    const sep = key.slice();
     init(right, kindLeaf, 0);
+    if (!insertCell(right, 0, key, val)) return err(Status.DatabaseError);
     const tst = this.#tie(id, page, rightId, right);
     if (tst !== Status.Success) return err(tst);
     this.#pager.dirty(id);
     this.#pager.dirty(rightId);
-    return ok({ sep, right: rightId });
+    return ok({ sep: key.slice(), right: rightId });
   }
 
   // tie links right after left and points the old next leaf back at right.

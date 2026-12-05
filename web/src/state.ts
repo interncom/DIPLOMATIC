@@ -48,6 +48,7 @@ export function msgToOp(msg: IMessage): ValStat<IOp> {
 type PeerIngestFn = (
   eids: Iterable<EntityID>,
   pages?: readonly number[],
+  gen?: number,
 ) => Promise<void>;
 
 // StateManager emits events named by the op type which has just been updated.
@@ -161,9 +162,13 @@ export class StateManager implements IStateManager {
    * Peer (e.g. sync worker) updated durable EntDB for these eids.
    * Cache pulls those rows; apps still hear type-level events via subscribe.
    */
-  refresh = async (eids: Iterable<EntityID>, pages?: readonly number[]) => {
+  refresh = async (
+    eids: Iterable<EntityID>,
+    pages?: readonly number[],
+    gen?: number,
+  ) => {
     if (this.peerIngest) {
-      await this.peerIngest(eids, pages);
+      await this.peerIngest(eids, pages, gen);
       return;
     }
     // No cache: cannot map eid→type cheaply; callers without cache should

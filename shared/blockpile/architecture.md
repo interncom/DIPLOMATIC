@@ -11,10 +11,11 @@ and the order indexes store no ent bytes.
 `Pager` caches fixed 4096-byte pages and keeps every page it has read. Page 0 is
 the file header: little-endian magic `0x72676170` (`pagr`), a u32 page count,
 then 4088 bytes of caller meta. `alloc` appends a zero page and stores the new
-count in that header. `flush` writes each dirty page and syncs. A page id is its
-index. Page 0 is the header, so it is never a tree node.
+count in that header. `flush` writes each dirty page and syncs. Those ids stay
+dirty until the sync succeeds. A page id is its index. Page 0 is the header, so
+it is never a tree node.
 
-`TreeDB.flush` writes five little-endian u32s at the start of the meta region,
+`TreeDB.flush` writes six little-endian u32s at the start of the meta region,
 then flushes:
 
 ```
@@ -23,9 +24,11 @@ u32 eid root
 u32 type root
 u32 tag root
 u32 next row id
+u32 gen           the commit count. The first flush stores 1
 ```
 
-The first row id is 1. `open` requires those 20 bytes.
+The first row id is 1. `open` reads those fields. A root of 0 or past the page
+count, or a next row id below 1, is `InvalidMessage`.
 
 ## Node
 
@@ -73,7 +76,13 @@ A full leaf splits four ways:
   it is. The separator is the new key.
 - `edge` is set and the key falls strictly inside the leaf: keys from that slot
   move to the right, and the new key stays on the left.
-- Any other full leaf splits in half. A branch always splits in half.
+- Any other full leaf splits in half. A branch splits in half when the new
+  separator fits that half. A separator that fits neither half is pushed up, and
+  the keys on either side stay where they are.
+
+If the leaf cut cannot hold the new cell, the new key goes on the side that has
+room. When neither side has room, it lands on its own leaf between them. A
+failed put leaves every previous key reachable by `get`.
 
 A leaf split keeps the separator key as the first key of the right leaf and
 links that leaf between this one and the old next leaf. A branch split pushes
@@ -141,18 +150,21 @@ Main's `CachedEntDB` is opened with `persist` false. `apply` patches mem and
 returns. `clear` drops mem. A client with no worker passes `persist: true` and
 is the only writer of its file.
 
-`TreeDB.flush` dirties page 0 on every call, so the page count and the roots
-travel with the commit, plus any tree page the B+ trees rewrote. `taken` returns
-those page ids once. The worker posts them. `dirty` carries the eids and those
-ids. A `NoChange` eid is included so main reloads the row the tree kept. `wiped`
+`TreeDB.flush` dirties page 0 on every call, so the page count, the roots, and
+`gen` travel with the commit, plus any tree page the B+ trees rewrote. `taken`
+returns those page ids once. The worker posts them with `gen`. `dirty` carries
+the eids, those ids, and `gen`. Main unions commits that arrive before the read.
+A `NoChange` eid is included so main reloads the row the tree kept. `wiped`
 carries the ids `clear` wrote.
 
-`TreeEntDB.pull` loads those ids with one `get` each and installs them.
-`BufIO.place` copies them into the existing image and resizes the buffer to
-`count * pageBytes`. `Pager.place` replaces the cache slot and leaves it clean.
-Page 0 is placed first: it sets the count and drops cached pages past that
-count. `TreeDB.place` then reopens the four roots from the meta. Each `Btree`
-holds its root id, so new page bytes alone miss a root split.
+`TreeEntDB.pull` loads those ids with one `get` each and installs them. When
+page 0's `gen` is newer than the message, the id list is an older commit and
+`pull` loads the whole file instead. `BufIO.place` copies them into the existing
+image and resizes the buffer to `count * pageBytes`. `Pager.place` replaces the
+cache slot and leaves it clean. Page 0 is placed first: it sets the count and
+drops cached pages past that count. `TreeDB.place` then reopens the four roots
+from the meta. Each `Btree` holds its root id, so new page bytes alone miss a
+root split.
 
 `checksum` walks that in-memory tree, live ents and tombstones. It matches the
 file after the dirty pages are installed. A warmed type's count and list come

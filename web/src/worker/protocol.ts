@@ -79,9 +79,10 @@ export type WorkerEvent =
   | { kind: "xferState"; state: IDiplomaticClientXferState }
   /**
    * Application state changed for these eids.
-   * pages are the pager ids that commit wrote. Main loads only those pages.
+   * pages are the pager ids that commit wrote. gen is that commit's count.
+   * Main loads those pages, or the whole file when page 0 is a newer commit.
    */
-  | { kind: "dirty"; eids: Uint8Array[]; pages: number[] }
+  | { kind: "dirty"; eids: Uint8Array[]; pages: number[]; gen: number }
   | { kind: "wiped"; pages: number[] }
   | WorkerReply;
 

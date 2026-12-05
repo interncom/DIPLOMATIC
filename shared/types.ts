@@ -433,6 +433,7 @@ export interface IStateManager {
   refresh: (
     eids: Iterable<EntityID>,
     pages?: readonly number[],
+    gen?: number,
   ) => Promise<void>;
   on: (type: string, listener: () => void) => void;
   off: (type: string, listener: () => void) => void;

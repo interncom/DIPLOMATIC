@@ -132,16 +132,20 @@ export class Pager {
     return Status.Success;
   }
 
-  // flush writes dirty pages and syncs the file.
+  // flush writes dirty pages and syncs. Ids stay dirty until sync succeeds.
   flush(): Status {
-    for (const id of this.#dirty) {
+    const ids: number[] = [];
+    for (const id of this.#dirty) ids.push(id);
+    for (const id of ids) {
       const buf = this.#pages[id];
       if (buf === undefined) return Status.DatabaseError;
       const st = this.#io.write(id * pageBytes, buf);
       if (st !== Status.Success) return st;
     }
-    this.#dirty.clear();
-    return this.#io.sync();
+    const st = this.#io.sync();
+    if (st !== Status.Success) return st;
+    for (const id of ids) this.#dirty.delete(id);
+    return Status.Success;
   }
 
   // close releases the file. flush first to keep dirty pages.

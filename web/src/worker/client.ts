@@ -121,6 +121,13 @@ export class WorkerClient implements IClient<URL> {
   readBlob: IClient<URL>["readBlob"];
   private nextId = 1;
   private pending = new Map<number, Pending>();
+  // pendingDirty unions commits until the in-flight refresh finishes.
+  private pendingDirty: {
+    eids: EntityID[];
+    pages: number[];
+    gen: number;
+  } | undefined;
+  private drainingDirty = false;
   /** Max wait for setSeed worker handshake. */
   private readyTimeoutMs: number;
   /** Debounced local write → worker upload/sync. */
@@ -401,11 +408,9 @@ export class WorkerClient implements IClient<URL> {
         dipLog("worker dirty", {
           eids: msg.eids.length,
           pages: msg.pages.length,
+          gen: msg.gen,
         });
-        void this.state.refresh(
-          msg.eids.map(entityIDFromBytes),
-          msg.pages,
-        );
+        this.queueDirty(msg.eids, msg.pages, msg.gen);
         return;
       }
       case "wiped": {
@@ -430,6 +435,41 @@ export class WorkerClient implements IClient<URL> {
         return;
       }
     }
+  }
+
+  // queueDirty unions commits that arrive before refresh reads the page file.
+  private queueDirty(eids: Uint8Array[], pages: number[], gen: number): void {
+    const ids = eids.map(entityIDFromBytes);
+    const cur = this.pendingDirty;
+    if (cur === undefined) {
+      this.pendingDirty = { eids: ids, pages: pages.slice(), gen };
+    } else {
+      for (const id of ids) cur.eids.push(id);
+      const have = new Set(cur.pages);
+      for (const id of pages) {
+        if (have.has(id)) continue;
+        have.add(id);
+        cur.pages.push(id);
+      }
+      if (gen > cur.gen) cur.gen = gen;
+    }
+    this.drainDirty();
+  }
+
+  // drainDirty runs one refresh at a time. A newer commit waits until it ends.
+  private drainDirty(): void {
+    if (this.drainingDirty) return;
+    const batch = this.pendingDirty;
+    if (batch === undefined) return;
+    this.pendingDirty = undefined;
+    this.drainingDirty = true;
+    void this.state.refresh(batch.eids, batch.pages, batch.gen).then(() => {
+      this.drainingDirty = false;
+      this.drainDirty();
+    }, () => {
+      this.drainingDirty = false;
+      this.drainDirty();
+    });
   }
 
   private allocId(): number {

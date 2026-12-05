@@ -26,6 +26,12 @@ function committedPages(db: IEntDB): number[] {
   return db.taken();
 }
 
+// commitGen is the commit count of the last TreeEntDB flush.
+function commitGen(db: IEntDB): number {
+  if (!(db instanceof TreeEntDB)) return 0;
+  return db.gen();
+}
+
 export class WorkerRuntime {
   private client: SyncClient<URL> | undefined;
   private store: IDBStore | undefined;
@@ -74,6 +80,7 @@ export class WorkerRuntime {
             kind: "dirty",
             eids: eids.map((e) => e.slice()),
             pages: committedPages(entDB),
+            gen: commitGen(entDB),
           });
         },
       );

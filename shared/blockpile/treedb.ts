@@ -4,13 +4,48 @@ import { Decoder } from "../codec.ts";
 import { encodeEntRow, entRowCodec, IEntRecord } from "../codecs/ent.ts";
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
+import { headBytes } from "./btreenode.ts";
 import { putBE, putU32, readBE, readTime, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
-import { Pager } from "./pager.ts";
+import { pageBytes, Pager } from "./pager.ts";
 
 const rowKey = new Uint8Array(4);
+
+// metaGenOff is the commit count, after the roots and the next row id.
+export const metaGenOff = 20;
+
+// rowMax is the longest ent record a leaf can hold. The row key is four bytes.
+const rowMax = pageBytes - headBytes - 10;
+
+// Roots is four tree roots, the next row id, and the commit count.
+type Roots = {
+  row: number;
+  eid: number;
+  typ: number;
+  tag: number;
+  next: number;
+  gen: number;
+};
+
+// rootsOf reads the header. A bad root or a next below 1 is InvalidMessage.
+function rootsOf(pager: Pager, meta: Uint8Array): ValStat<Roots> {
+  if (meta.byteLength < 20) return err(Status.InvalidMessage);
+  const row = readU32(meta, 0);
+  const eid = readU32(meta, 4);
+  const typ = readU32(meta, 8);
+  const tag = readU32(meta, 12);
+  const next = readU32(meta, 16);
+  const gen = meta.byteLength < metaGenOff + 4 ? 0 : readU32(meta, metaGenOff);
+  const n = pager.count;
+  if (row === 0 || row >= n) return err(Status.InvalidMessage);
+  if (eid === 0 || eid >= n) return err(Status.InvalidMessage);
+  if (typ === 0 || typ >= n) return err(Status.InvalidMessage);
+  if (tag === 0 || tag >= n) return err(Status.InvalidMessage);
+  if (next < 1) return err(Status.InvalidMessage);
+  return ok({ row, eid, typ, tag, next, gen });
+}
 
 // TreeDB is the row tree plus eid, type, and tag indexes, in one pager.
 export class TreeDB {
@@ -18,6 +53,7 @@ export class TreeDB {
   #pres = new Map<string, Uint8Array>();
 
   // constructor opens the four trees. next is the next row id, and the first row is 1.
+  // commit is the commit count. The first flush stores 1.
   private constructor(
     private pager: Pager,
     private row: Btree,
@@ -25,6 +61,7 @@ export class TreeDB {
     private typ: Btree,
     private tag: Btree,
     private next: number,
+    private commit: number,
   ) {}
 
   // create allocates an empty row tree and empty eid, type, and tag indexes.
@@ -37,60 +74,47 @@ export class TreeDB {
     if (ts !== Status.Success) return err(ts);
     const [tag, gs] = Btree.create(pager);
     if (gs !== Status.Success) return err(gs);
-    return ok(new TreeDB(pager, row, eid, typ, tag, 1));
+    return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
   }
 
   // open returns the trees whose roots were stored by flush.
   static open(pager: Pager): ValStat<TreeDB> {
     const meta = pager.meta();
-    if (meta === undefined || meta.byteLength < 20) {
-      return err(Status.InvalidMessage);
-    }
+    if (meta === undefined) return err(Status.InvalidMessage);
+    const [roots, st] = rootsOf(pager, meta);
+    if (st !== Status.Success || roots === undefined) return err(st);
     return ok(
       new TreeDB(
         pager,
-        Btree.open(pager, readU32(meta, 0)),
-        Btree.open(pager, readU32(meta, 4)),
-        Btree.open(pager, readU32(meta, 8)),
-        Btree.open(pager, readU32(meta, 12)),
-        readU32(meta, 16),
+        Btree.open(pager, roots.row),
+        Btree.open(pager, roots.eid),
+        Btree.open(pager, roots.typ),
+        Btree.open(pager, roots.tag),
+        roots.next,
+        roots.gen,
       ),
     );
+  }
+
+  // gen is the commit count flush last wrote. The first flush stores 1.
+  gen(): number {
+    return this.commit;
   }
 
   // put stores row under the next row id, or the row id already indexed for its eid.
   put(row: IEntRecord): Status {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
+    if (raw.byteLength > rowMax) return Status.VarLimitExceeded;
+    const fst = this.#fits(row);
+    if (fst !== Status.Success) return fst;
     const [idRaw, ist] = this.eid.get(row.eid);
     if (ist !== Status.Success) return ist;
 
     // A new eid appends. A known eid keeps its row id and drops the old time keys.
-    let rowId: number;
-    if (idRaw === undefined) {
-      rowId = this.next;
-      if (rowId > 0xffffffff) return Status.DatabaseError;
-      this.next = rowId + 1;
-      putBE(rowKey, 0, rowId);
-      const rst = this.row.put(rowKey, raw, true);
-      if (rst !== Status.Success) return rst;
-      const est = this.eid.put(row.eid, rowKey);
-      if (est !== Status.Success) return est;
-      return this.#indexRow(row, rowId);
-    }
+    if (idRaw === undefined) return this.#append(row, raw);
     if (idRaw.byteLength !== 4) return Status.InvalidMessage;
-    rowId = readBE(idRaw, 0);
-    putBE(rowKey, 0, rowId);
-    const [oldRaw, ost] = this.row.get(rowKey);
-    if (ost !== Status.Success) return ost;
-    if (oldRaw === undefined) return Status.DatabaseError;
-    const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
-    if (dst !== Status.Success) return dst;
-    const pst = this.row.put(rowKey, raw, true);
-    if (pst !== Status.Success) return pst;
-    const ust = this.#unindex(old, rowId);
-    if (ust !== Status.Success) return ust;
-    return this.#indexRow(row, rowId);
+    return this.#replace(row, raw, readBE(idRaw, 0));
   }
 
   // get returns the ent for eid, or undefined when the eid is absent.
@@ -181,33 +205,106 @@ export class TreeDB {
       if (st !== Status.Success) return st;
     }
     const meta = this.pager.meta();
-    if (meta === undefined || meta.byteLength < 20) {
-      return Status.InvalidMessage;
-    }
-    this.row = Btree.open(this.pager, readU32(meta, 0));
-    this.eid = Btree.open(this.pager, readU32(meta, 4));
-    this.typ = Btree.open(this.pager, readU32(meta, 8));
-    this.tag = Btree.open(this.pager, readU32(meta, 12));
-    this.next = readU32(meta, 16);
+    if (meta === undefined) return Status.InvalidMessage;
+    const [roots, st] = rootsOf(this.pager, meta);
+    if (st !== Status.Success || roots === undefined) return st;
+    this.row = Btree.open(this.pager, roots.row);
+    this.eid = Btree.open(this.pager, roots.eid);
+    this.typ = Btree.open(this.pager, roots.typ);
+    this.tag = Btree.open(this.pager, roots.tag);
+    this.next = roots.next;
+    this.commit = roots.gen;
     return Status.Success;
   }
 
-  // flush stores the four roots and the next row id, then writes dirty pages.
+  // flush writes the roots, the next row id, and the commit count, then syncs.
   flush(): Status {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
+    const gen = this.commit + 1;
+    if (gen > 0xffffffff) return Status.DatabaseError;
     putU32(meta, 0, this.row.root);
     putU32(meta, 4, this.eid.root);
     putU32(meta, 8, this.typ.root);
     putU32(meta, 12, this.tag.root);
     putU32(meta, 16, this.next);
+    putU32(meta, metaGenOff, gen);
     this.pager.dirty(0);
-    return this.pager.flush();
+    const st = this.pager.flush();
+    if (st !== Status.Success) return st;
+    this.commit = gen;
+    return Status.Success;
   }
 
   // close releases the pager file. flush first to keep dirty pages.
   close(): void {
     this.pager.close();
+  }
+
+  // append stores a new eid. The row id advances only after the indexes match.
+  #append(row: IEntRecord, raw: Uint8Array): Status {
+    const rowId = this.next;
+    if (rowId > 0xffffffff) return Status.DatabaseError;
+    putBE(rowKey, 0, rowId);
+    const rst = this.row.put(rowKey, raw, true);
+    if (rst !== Status.Success) return rst;
+    const est = this.eid.put(row.eid, rowKey);
+    if (est !== Status.Success) {
+      this.row.remove(rowKey);
+      return est;
+    }
+    const ist = this.#indexRow(row, rowId);
+    if (ist !== Status.Success) {
+      this.#unindex(row, rowId);
+      this.eid.remove(row.eid);
+      this.row.remove(rowKey);
+      return ist;
+    }
+    this.next = rowId + 1;
+    return Status.Success;
+  }
+
+  // replace keeps rowId. A failed index write puts the previous row back.
+  #replace(row: IEntRecord, raw: Uint8Array, rowId: number): Status {
+    putBE(rowKey, 0, rowId);
+    const [oldRaw, ost] = this.row.get(rowKey);
+    if (ost !== Status.Success) return ost;
+    if (oldRaw === undefined) return Status.DatabaseError;
+    const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
+    if (dst !== Status.Success) return dst;
+    const pst = this.row.put(rowKey, raw);
+    if (pst !== Status.Success) return pst;
+    const ust = this.#unindex(old, rowId);
+    if (ust !== Status.Success) {
+      this.#restore(old, oldRaw, rowId);
+      return ust;
+    }
+    const ist = this.#indexRow(row, rowId);
+    if (ist !== Status.Success) {
+      this.#unindex(row, rowId);
+      this.#restore(old, oldRaw, rowId);
+      return ist;
+    }
+    return Status.Success;
+  }
+
+  // restore puts the previous row and its order keys back.
+  #restore(old: IEntRecord, oldRaw: Uint8Array, rowId: number): void {
+    putBE(rowKey, 0, rowId);
+    this.row.put(rowKey, oldRaw);
+    this.#indexRow(old, rowId);
+  }
+
+  // fits rejects a type or tag the order key cannot hold.
+  #fits(row: IEntRecord): Status {
+    if (row.typ.length > 0 && this.#prefix(row.typ) === undefined) {
+      return Status.VarLimitExceeded;
+    }
+    if (row.tags === undefined) return Status.Success;
+    for (const tag of row.tags) {
+      if (this.#prefix(tag) === undefined) return Status.VarLimitExceeded;
+    }
+    return Status.Success;
   }
 
   // at reads the ent stored at rowId.

@@ -783,7 +783,7 @@ describe("TreeEntDB peer image", () => {
     const writes = idb.writes;
     idb.scans = 0;
     idb.gets = 0;
-    expect(await reader.pull(pages)).toBe(Status.Success);
+    expect(await reader.pull(pages, writer.gen())).toBe(Status.Success);
     expect(idb.writes).toBe(writes);
     expect(idb.scans).toBe(0);
     expect(idb.gets).toBe(pages.length);
@@ -791,6 +791,31 @@ describe("TreeEntDB peer image", () => {
     expect(n).toBe(1);
     const [row] = await reader.getRow<Uint8Array>(eid);
     expect(row?.ctr).toBe(1);
+    writer.close();
+    reader.close();
+  });
+
+  test("pull loads the whole file when page 0 is a newer commit", async () => {
+    const idb = fakePageDb([]);
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    expect(wst).toBe(Status.Success);
+    expect(rst).toBe(Status.Success);
+    if (writer === undefined || reader === undefined) return;
+    const first = eidOf(7);
+    const second = eidOf(8);
+    expect((await writer.apply([
+      { eid: first, off: 0, ctr: 1, type: "note", body: Uint8Array.of(1) },
+    ])).stats).toEqual([Status.Success]);
+    const gen = writer.gen();
+    expect((await writer.apply([
+      { eid: second, off: 0, ctr: 1, type: "note", body: Uint8Array.of(2) },
+    ])).stats).toEqual([Status.Success]);
+    idb.scans = 0;
+    expect(await reader.pull([0], gen)).toBe(Status.Success);
+    expect(idb.scans).toBe(1);
+    const [n] = await reader.countEntities({ type: "note" });
+    expect(n).toBe(2);
     writer.close();
     reader.close();
   });

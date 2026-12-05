@@ -344,13 +344,17 @@ export class CachedEntDB implements IEntDB {
    * Backing store changed outside this.apply (worker wrote shared IDB).
    * Pull only those eids from durable; notify coalesced types if mem changed.
    */
-  ingestFromDurable(eids: Iterable<EntityID>, pages: readonly number[] = []) {
+  ingestFromDurable(
+    eids: Iterable<EntityID>,
+    pages: readonly number[] = [],
+    gen?: number,
+  ) {
     const n = [...eids].length;
     dipLog("ingest queued", { eids: n });
     return this.run(async () => {
       const t0 = performance.now();
       dipLog("ingest start", { eids: n });
-      const sst = await peerPull(this.durable, pages);
+      const sst = await peerPull(this.durable, pages, gen);
       if (sst !== Status.Success) return sst;
       const { changed, status } = await this.pullEids(eids);
       dipLog("ingest done", {
@@ -556,17 +560,23 @@ export class CachedEntDB implements IEntDB {
 }
 
 // peerPull installs a peer commit's pages. Other durables read through.
-function peerPull(db: IEntDB, pages: readonly number[]): Promise<Status> {
+function peerPull(
+  db: IEntDB,
+  pages: readonly number[],
+  gen?: number,
+): Promise<Status> {
   if (pages.length === 0 || !hasPull(db)) {
     return Promise.resolve(Status.Success);
   }
-  return db.pull(pages);
+  return db.pull(pages, gen);
 }
 
 // hasPull is true when durable can install committed pages by id.
 function hasPull(
   db: IEntDB,
-): db is IEntDB & { pull: (ids: readonly number[]) => Promise<Status> } {
+): db is IEntDB & {
+  pull: (ids: readonly number[], gen?: number) => Promise<Status>;
+} {
   return "pull" in db;
 }
 

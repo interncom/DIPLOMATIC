@@ -3,8 +3,13 @@
 import { bytesEqual } from "../shared/binary";
 import { readU32 } from "../shared/blockpile/bytes.ts";
 import { type Ent } from "../shared/blockpile/ent.ts";
-import { pageBytes, type PageIO, Pager } from "../shared/blockpile/pager.ts";
-import { TreeDB } from "../shared/blockpile/treedb.ts";
+import {
+  pageBytes,
+  pageHead,
+  type PageIO,
+  Pager,
+} from "../shared/blockpile/pager.ts";
+import { metaGenOff, TreeDB } from "../shared/blockpile/treedb.ts";
 import { type IEntRecord } from "../shared/codecs/ent.ts";
 import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";
@@ -114,8 +119,14 @@ export class TreeEntDB implements IEntDB {
     return checksumEntRevs(revs, crypto);
   }
 
+  // gen is the commit count the last flush wrote.
+  gen(): number {
+    return this.trees.gen();
+  }
+
   // pull installs the named pages. An empty list is a no-op.
-  async pull(ids: readonly number[]): Promise<Status> {
+  // gen is the commit those ids belong to. A newer page 0 loads the whole file.
+  async pull(ids: readonly number[], gen?: number): Promise<Status> {
     const store = this.store;
     const io = this.io;
     if (ids.length === 0 || store === undefined || io === undefined) {
@@ -123,13 +134,8 @@ export class TreeEntDB implements IEntDB {
     }
     const [pages, st] = await store.readSome(ids);
     if (st !== Status.Success || pages === undefined) return st;
-    let count = io.buf.byteLength / pageBytes;
-    for (const [id, page] of pages) {
-      if (id === 0) count = readU32(page, 4);
-    }
-    const pst = io.place(count, pages);
-    if (pst !== Status.Success) return pst;
-    return this.trees.place(pages);
+    if (gen !== undefined && headerGen(pages) !== gen) return this.#loadAll();
+    return this.#install(io, pages);
   }
 
   // taken returns the page ids of the last commit and clears that list.
@@ -304,6 +310,35 @@ export class TreeEntDB implements IEntDB {
     return st;
   }
 
+  // install copies pages into the open image and reopens the roots.
+  #install(
+    io: BufIO,
+    pages: ReadonlyArray<readonly [number, Uint8Array]>,
+  ): Status {
+    let count = io.buf.byteLength / pageBytes;
+    for (const [id, page] of pages) {
+      if (id === 0) count = readU32(page, 4);
+    }
+    const pst = io.place(count, pages);
+    if (pst !== Status.Success) return pst;
+    return this.trees.place(pages);
+  }
+
+  // loadAll replaces the image with every page in the store.
+  async #loadAll(): Promise<Status> {
+    const store = this.store;
+    if (store === undefined) return Status.DatabaseError;
+    const [buf, st] = await store.read();
+    if (st !== Status.Success) return st;
+    const [opened, ost] = openImage(buf);
+    if (ost !== Status.Success) return ost;
+    if (opened === undefined) return Status.DatabaseError;
+    this.trees.close();
+    this.trees = opened.trees;
+    this.io = opened.io;
+    return Status.Success;
+  }
+
   // restore reopens a flushed image after a failed persist.
   #restore(buf: Uint8Array | undefined): void {
     if (buf === undefined) return;
@@ -366,6 +401,17 @@ function bounds(
   if (spec.range.excludeEnd === true) hi -= 1;
   if (lo > hi) return ok(undefined);
   return ok({ lo, hi });
+}
+
+// headerGen reads page 0's commit count. Absent means that page is missing.
+function headerGen(
+  pages: ReadonlyArray<readonly [number, Uint8Array]>,
+): number | undefined {
+  for (const [id, page] of pages) {
+    if (id !== 0) continue;
+    return readU32(page, pageHead + metaGenOff);
+  }
+  return undefined;
 }
 
 // openImage opens buf, or creates a tree when buf is missing or empty.

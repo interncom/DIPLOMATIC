@@ -242,6 +242,11 @@ export class IDBAccountStore implements IAccountStore {
     this.#io.close();
   }
 
+  // importRows writes catalog rows read from another database.
+  async importRows(rows: readonly Account[]): Promise<void> {
+    for (const row of rows) await this.#io.put(row);
+  }
+
   // Closes the open protocol database before a seed wipe deletes it.
   setCloser(close: () => void) {
     this.#closeData = close;

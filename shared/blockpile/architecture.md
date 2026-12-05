@@ -190,10 +190,11 @@ IndexedDB. `treeDataName` is `${data}-tree`: one database, one object store per
 table (`msgs`, `hosts`, `seqs`, `ups`, `dns`, `realms`). `treeMetaName` is
 `meta-tree`, the catalog pager. A commit reads page 0, reloads the file when its
 commit count moved, mutates, and writes the dirty pages in that same
-transaction, so the main thread and the worker do not tear a pager. The message
-indexes share a pager because they name rows of that one table. Hosts, cursors,
-uploads, downloads, and realms are one tree each. A small file's meta is the
-root, then the commit count. The message file is:
+transaction, so the main thread and the worker do not tear a pager. The first
+open copies rows out of `data-<acct>` and `meta` when the tree file is still
+empty. The message indexes share a pager because they name rows of that one
+table. Hosts, cursors, uploads, downloads, and realms are one tree each. A small
+file's meta is the root, then the commit count. The message file is:
 
 ```
 u32 row root

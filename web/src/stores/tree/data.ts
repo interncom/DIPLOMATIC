@@ -163,6 +163,22 @@ export class DataTree {
     return st;
   }
 
+  // empty reports whether name has no pages yet.
+  empty(name: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      let tx: IDBTransaction;
+      try {
+        tx = this.db.transaction(name, "readonly");
+      } catch {
+        resolve(false);
+        return;
+      }
+      const req = tx.objectStore(name).count();
+      req.onsuccess = () => resolve(req.result === 0);
+      req.onerror = () => resolve(false);
+    });
+  }
+
   // noteVersion calls fn when another connection upgrades this database.
   noteVersion(fn: () => void): void {
     this.db.onversionchange = () => fn();

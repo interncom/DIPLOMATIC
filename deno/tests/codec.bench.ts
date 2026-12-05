@@ -33,7 +33,7 @@ function pack(values: number[]): Uint8Array[] {
     const v = values[i];
     if (v === undefined) throw new Error("v");
     const [bytes, st] = encodeVarInt(v);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     out[i] = bytes;
   }
   return out;
@@ -42,14 +42,14 @@ function pack(values: number[]): Uint8Array[] {
 const smallBytes = pack(small);
 const timeBytes = pack(times);
 const [bigBytes, bigSt] = encodeVarInt(big);
-if (bigSt !== Status.Success || bigBytes === undefined) throw new Error("big");
+if (bigSt !== Status.Success) throw new Error("big");
 
 Deno.bench("encodeVarInt 1 byte", heavy, () => {
   for (let i = 0; i < n; i++) {
     const v = small[i];
     if (v === undefined) throw new Error("v");
     const [bytes, st] = encodeVarInt(v);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     keep(bytes[0] ?? 0);
   }
 });
@@ -59,7 +59,7 @@ Deno.bench("encodeVarInt timestamp", heavy, () => {
     const v = times[i];
     if (v === undefined) throw new Error("v");
     const [bytes, st] = encodeVarInt(v);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     keep(bytes[0] ?? 0);
   }
 });
@@ -67,7 +67,7 @@ Deno.bench("encodeVarInt timestamp", heavy, () => {
 Deno.bench("encodeVarInt 8 byte", heavy, () => {
   for (let i = 0; i < n; i++) {
     const [bytes, st] = encodeVarInt(big);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     keep(bytes[0] ?? 0);
   }
 });
@@ -79,7 +79,7 @@ Deno.bench("encodeVarIntInBuf 1 byte", heavy, () => {
     const v = small[i];
     if (v === undefined) throw new Error("v");
     const [bytes, st] = encodeVarIntInBuf(buf, off, v);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     off += bytes.length;
     keep(bytes[0] ?? 0);
   }
@@ -93,7 +93,7 @@ Deno.bench("encodeVarIntInBuf timestamp", heavy, () => {
     const v = times[i];
     if (v === undefined) throw new Error("v");
     const [bytes, st] = encodeVarIntInBuf(buf, off, v);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     off += bytes.length;
     keep(bytes[0] ?? 0);
   }
@@ -104,7 +104,7 @@ Deno.bench("encodeVarIntInBuf 8 byte", heavy, () => {
   let off = 0;
   for (let i = 0; i < n; i++) {
     const [bytes, st] = encodeVarIntInBuf(buf, off, big);
-    if (st !== Status.Success || bytes === undefined) throw new Error("enc");
+    if (st !== Status.Success) throw new Error("enc");
     off += bytes.length;
     keep(bytes[0] ?? 0);
   }
@@ -115,7 +115,7 @@ Deno.bench("decodeVarInt 1 byte", heavy, () => {
     const raw = smallBytes[i];
     if (raw === undefined) throw new Error("raw");
     const [res, st] = decodeVarInt(raw);
-    if (st !== Status.Success || res === undefined) throw new Error("dec");
+    if (st !== Status.Success) throw new Error("dec");
     keep(res.bytesRead);
   }
 });
@@ -125,7 +125,7 @@ Deno.bench("decodeVarInt timestamp", heavy, () => {
     const raw = timeBytes[i];
     if (raw === undefined) throw new Error("raw");
     const [res, st] = decodeVarInt(raw);
-    if (st !== Status.Success || res === undefined) throw new Error("dec");
+    if (st !== Status.Success) throw new Error("dec");
     keep(res.bytesRead);
   }
 });
@@ -133,7 +133,7 @@ Deno.bench("decodeVarInt timestamp", heavy, () => {
 Deno.bench("decodeVarInt 8 byte", heavy, () => {
   for (let i = 0; i < n; i++) {
     const [res, st] = decodeVarInt(bigBytes);
-    if (st !== Status.Success || res === undefined) throw new Error("dec");
+    if (st !== Status.Success) throw new Error("dec");
     keep(res.bytesRead);
   }
 });

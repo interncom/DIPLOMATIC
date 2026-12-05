@@ -55,7 +55,7 @@ export class TreeEntDB implements IEntDB {
     const [buf, bst] = await store.read();
     if (bst !== Status.Success) return err(bst);
     const [opened, st] = openImage(buf, seal);
-    if (st !== Status.Success || opened === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     return ok(new TreeEntDB(opened.trees, seal, opened.io, store));
   }
 
@@ -133,7 +133,7 @@ export class TreeEntDB implements IEntDB {
       return Status.Success;
     }
     const [pages, st] = await store.readSome(ids);
-    if (st !== Status.Success || pages === undefined) return st;
+    if (st !== Status.Success) return st;
     const [have, hst] = headerGen(this.trees, pages);
     if (hst !== Status.Success) return hst;
     if (gen !== undefined && have !== gen) return this.#loadAll();
@@ -159,7 +159,7 @@ export class TreeEntDB implements IEntDB {
       return this.#clearMemory();
     }
     const [opened, st] = openImage(undefined, this.seal);
-    if (st !== Status.Success || opened === undefined) return st;
+    if (st !== Status.Success) return st;
     const fst = opened.trees.flush();
     if (fst !== Status.Success) {
       opened.trees.close();
@@ -200,7 +200,7 @@ export class TreeEntDB implements IEntDB {
   // clearMemory swaps in an empty image. A page store uses clear.
   async #clearMemory(): Promise<Status> {
     const [opened, st] = openImage(undefined, this.seal);
-    if (st !== Status.Success || opened === undefined) return st;
+    if (st !== Status.Success) return st;
     const fst = opened.trees.flush();
     if (fst !== Status.Success) {
       opened.trees.close();
@@ -322,7 +322,6 @@ export class TreeEntDB implements IEntDB {
       if (id !== 0) continue;
       const [plain, st] = this.trees.pagePlain(0, page);
       if (st !== Status.Success) return st;
-      if (plain === undefined) return Status.InvalidMessage;
       count = readU32(plain, 4);
     }
     const pst = io.place(count, pages);
@@ -338,7 +337,6 @@ export class TreeEntDB implements IEntDB {
     if (st !== Status.Success) return st;
     const [opened, ost] = openImage(buf, this.seal);
     if (ost !== Status.Success) return ost;
-    if (opened === undefined) return Status.DatabaseError;
     this.trees.close();
     this.trees = opened.trees;
     this.io = opened.io;
@@ -349,7 +347,7 @@ export class TreeEntDB implements IEntDB {
   #restore(buf: Uint8Array | undefined): void {
     if (buf === undefined) return;
     const [opened, st] = openImage(buf, this.seal);
-    if (st !== Status.Success || opened === undefined) return;
+    if (st !== Status.Success) return;
     this.trees.close();
     this.trees = opened.trees;
     this.io = opened.io;
@@ -418,7 +416,6 @@ function headerGen(
     if (id !== 0) continue;
     const [plain, st] = trees.pagePlain(0, page);
     if (st !== Status.Success) return err(st);
-    if (plain === undefined) return err(Status.InvalidMessage);
     return ok(readU32(plain, pageHead + metaGenOff));
   }
   return ok(undefined);
@@ -433,7 +430,6 @@ function openImage(
   const io = new BufIO(empty ? undefined : buf);
   const [trees, tst] = empty ? TreeDB.create(io, seal) : TreeDB.open(io, seal);
   if (tst !== Status.Success) return err(tst);
-  if (trees === undefined) return err(Status.DatabaseError);
   return ok({ trees, io });
 }
 
@@ -480,7 +476,7 @@ export async function openTreeEntDB(
   seal: PageSeal,
 ): Promise<ValStat<TreeEntDB>> {
   const [store, st] = await PageIDB.open(name);
-  if (st !== Status.Success || store === undefined) return err(st);
+  if (st !== Status.Success) return err(st);
   const opened = await TreeEntDB.open(store, seal);
   if (opened[1] !== Status.Success) store.close();
   return opened;

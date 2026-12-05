@@ -37,16 +37,16 @@ export function encodeRealm(row: RealmRow): ValStat<Uint8Array> {
 export function decodeRealm(label: string, raw: Uint8Array): ValStat<RealmRow> {
   const dec = new Decoder(raw);
   const [index, ist] = dec.readVarInt(numMaxLen);
-  if (ist !== Status.Success || index === undefined || !u32ok(index)) {
+  if (ist !== Status.Success || !u32ok(index)) {
     return err(ist === Status.Success ? Status.InvalidMessage : ist);
   }
   const [n, nst] = dec.readVarInt(2);
-  if (nst !== Status.Success || n === undefined) return err(nst);
+  if (nst !== Status.Success) return err(nst);
   if (n < 0 || n > priorMaxNum) return err(Status.VarLimitExceeded);
   const prior: number[] = [];
   for (let i = 0; i < n; i++) {
     const [p, st] = dec.readVarInt(numMaxLen);
-    if (st !== Status.Success || p === undefined || !u32ok(p)) {
+    if (st !== Status.Success || !u32ok(p)) {
       return err(st === Status.Success ? Status.InvalidMessage : st);
     }
     prior.push(p);

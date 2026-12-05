@@ -85,39 +85,39 @@ export function encodeHost(row: HostRow): ValStat<Uint8Array> {
 export function decodeHost(label: string, raw: Uint8Array): ValStat<HostRow> {
   const dec = new Decoder(raw);
   const [handle, hst] = dec.readVarString(handleMaxLen);
-  if (hst !== Status.Success || handle === undefined || handle.length < 1) {
+  if (hst !== Status.Success || handle.length < 1) {
     return err(hst === Status.Success ? Status.InvalidMessage : hst);
   }
   const [flagB, fst] = dec.readBytes(1);
-  if (fst !== Status.Success || flagB === undefined) return err(fst);
+  if (fst !== Status.Success) return err(fst);
   const flags = flagB[0] ?? 0;
   if ((flags & ~7) !== 0) return err(Status.InvalidMessage);
   const row: HostRow = { label, handle };
   if ((flags & flagIdx) !== 0) {
     const [idx, st] = dec.readVarInt(numMaxLen);
-    if (st !== Status.Success || idx === undefined || !u32ok(idx)) {
+    if (st !== Status.Success || !u32ok(idx)) {
       return err(st === Status.Success ? Status.InvalidMessage : st);
     }
     row.idx = idx;
   }
   if ((flags & flagClock) !== 0) {
     const [z, st] = dec.readVarInt(numMaxLen);
-    if (st !== Status.Success || z === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     const clock = zag(z);
     if (clock === undefined) return err(Status.InvalidMessage);
     row.clockOffset = clock;
   }
   if ((flags & flagSub) !== 0) {
     const [stat, sst] = dec.readStruct(usageQuotaCodec);
-    if (sst !== Status.Success || stat === undefined) return err(sst);
+    if (sst !== Status.Success) return err(sst);
     const [dyn, dst] = dec.readStruct(usageQuotaCodec);
-    if (dst !== Status.Success || dyn === undefined) return err(dst);
+    if (dst !== Status.Success) return err(dst);
     const [term, tst] = dec.readVarInt(numMaxLen);
-    if (tst !== Status.Success || term === undefined || !safe(term)) {
+    if (tst !== Status.Success || !safe(term)) {
       return err(tst === Status.Success ? Status.InvalidMessage : tst);
     }
     const [elapsed, est] = dec.readVarInt(numMaxLen);
-    if (est !== Status.Success || elapsed === undefined || !safe(elapsed)) {
+    if (est !== Status.Success || !safe(elapsed)) {
       return err(est === Status.Success ? Status.InvalidMessage : est);
     }
     row.sub = { stat, dyn, term, elapsed };

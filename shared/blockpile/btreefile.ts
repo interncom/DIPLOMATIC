@@ -22,7 +22,7 @@ export class BtreeFile {
   // create allocates an empty tree.
   static create(pager: Pager): ValStat<BtreeFile> {
     const [tree, st] = Btree.create(pager);
-    if (st !== Status.Success || tree === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     return ok(new BtreeFile(pager, tree, 0));
   }
 
@@ -72,7 +72,7 @@ export class BtreeFile {
   // wipe replaces the tree with an empty one. Old pages stay allocated.
   wipe(): Status {
     const [tree, st] = Btree.create(this.pager);
-    if (st !== Status.Success || tree === undefined) return st;
+    if (st !== Status.Success) return st;
     this.tree = tree;
     return Status.Success;
   }
@@ -86,7 +86,7 @@ export function putCell(
   raw: Uint8Array,
 ): Status {
   const [cell, st] = spillPut(pager, raw, key.byteLength);
-  if (st !== Status.Success || cell === undefined) return st;
+  if (st !== Status.Success) return st;
   return tree.put(key, cell);
 }
 

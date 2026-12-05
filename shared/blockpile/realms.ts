@@ -18,7 +18,7 @@ export class Realms {
   static create(io: PageIO, seal: PageSeal): ValStat<Realms> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.create(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Realms(file, pager));
     });
   }
@@ -27,7 +27,7 @@ export class Realms {
   static open(io: PageIO, seal: PageSeal): ValStat<Realms> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.open(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Realms(file, pager));
     });
   }
@@ -50,16 +50,16 @@ export class Realms {
   // put stores the counter for label.
   put(row: RealmRow): Status {
     const [key, kst] = labelKey(row.label);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeRealm(row);
-    if (rst !== Status.Success || raw === undefined) return rst;
+    if (rst !== Status.Success) return rst;
     return putCell(this.pager, this.file.btree(), key, raw);
   }
 
   // get returns the realm, or undefined when the label is absent.
   get(label: string): ValStat<RealmRow | undefined> {
     const [key, kst] = labelKey(label);
-    if (kst !== Status.Success || key === undefined) return err(kst);
+    if (kst !== Status.Success) return err(kst);
     const [raw, st] = getCell(this.pager, this.file.btree(), key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
@@ -77,12 +77,12 @@ export class Realms {
         return false;
       }
       const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success || raw === undefined) {
+      if (rst !== Status.Success) {
         fail = rst;
         return false;
       }
       const [row, dst] = decodeRealm(label, raw);
-      if (dst !== Status.Success || row === undefined) {
+      if (dst !== Status.Success) {
         fail = dst;
         return false;
       }

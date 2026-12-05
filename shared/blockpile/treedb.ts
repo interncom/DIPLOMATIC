@@ -69,13 +69,13 @@ export class TreeDB {
   static create(io: PageIO, seal: PageSeal): ValStat<TreeDB> {
     return openDb(io, seal, (pager) => {
       const [row, rs] = Btree.create(pager);
-      if (rs !== Status.Success || row === undefined) return err(rs);
+      if (rs !== Status.Success) return err(rs);
       const [eid, es] = Btree.create(pager);
-      if (es !== Status.Success || eid === undefined) return err(es);
+      if (es !== Status.Success) return err(es);
       const [typ, ts] = Btree.create(pager);
-      if (ts !== Status.Success || typ === undefined) return err(ts);
+      if (ts !== Status.Success) return err(ts);
       const [tag, gs] = Btree.create(pager);
-      if (gs !== Status.Success || tag === undefined) return err(gs);
+      if (gs !== Status.Success) return err(gs);
       return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
     });
   }
@@ -86,7 +86,7 @@ export class TreeDB {
       const meta = pager.meta();
       if (meta === undefined) return err(Status.InvalidMessage);
       const [roots, st] = rootsOf(pager, meta);
-      if (st !== Status.Success || roots === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(
         new TreeDB(
           pager,
@@ -217,7 +217,7 @@ export class TreeDB {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.InvalidMessage;
     const [roots, st] = rootsOf(this.pager, meta);
-    if (st !== Status.Success || roots === undefined) return st;
+    if (st !== Status.Success) return st;
     this.row = Btree.open(this.pager, roots.row);
     this.eid = Btree.open(this.pager, roots.eid);
     this.typ = Btree.open(this.pager, roots.typ);

@@ -67,10 +67,10 @@ Deno.test("flush stores sealed pages and open restores them", () => {
   const io = new MemIO();
   const seal = new XorSeal();
   const [pager, st] = Pager.open(io, seal);
-  if (st !== Status.Success || pager === undefined) throw new Error("pager");
+  if (st !== Status.Success) throw new Error("pager");
   const id = pager.alloc();
   const [page, pst] = pager.page(id);
-  if (pst !== Status.Success || page === undefined) throw new Error("page");
+  if (pst !== Status.Success) throw new Error("page");
   page[0] = 7;
   pager.dirty(id);
   assertEquals(pager.flush(), Status.Success);
@@ -83,7 +83,7 @@ Deno.test("flush stores sealed pages and open restores them", () => {
   bare?.close();
 
   const [again, ast] = Pager.open(io, seal);
-  if (ast !== Status.Success || again === undefined) throw new Error("open");
+  if (ast !== Status.Success) throw new Error("open");
   const [got, gst] = again.page(id);
   assertEquals(gst, Status.Success);
   assertEquals(got?.[0], 7);
@@ -97,11 +97,11 @@ Deno.test("place unseals an at-rest page into the cache", () => {
   const io = new MemIO();
   const seal = new XorSeal();
   const [pager, st] = Pager.open(io, seal);
-  if (st !== Status.Success || pager === undefined) throw new Error("pager");
+  if (st !== Status.Success) throw new Error("pager");
   assertEquals(pager.flush(), Status.Success);
   const stored = io.buf.slice(0, pageBytes);
   const [peer, pst] = Pager.open(new MemIO(), seal);
-  if (pst !== Status.Success || peer === undefined) throw new Error("peer");
+  if (pst !== Status.Success) throw new Error("peer");
   assertEquals(peer.place(0, stored), Status.Success);
   const [head, hst] = peer.page(0);
   assertEquals(hst, Status.Success);

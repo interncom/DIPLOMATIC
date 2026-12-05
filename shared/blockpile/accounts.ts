@@ -108,7 +108,7 @@ export class Accounts {
   static create(io: PageIO, seal: PageSeal): ValStat<Accounts> {
     return openDb(io, seal, (pager) => {
       const [tree, st] = Btree.create(pager);
-      if (st !== Status.Success || tree === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Accounts(pager, tree, 0));
     });
   }
@@ -135,18 +135,18 @@ export class Accounts {
   // put stores row under its label.
   put(row: AcctRow): Status {
     const [key, kst] = labelKey(row.label);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeAcct(row);
-    if (rst !== Status.Success || raw === undefined) return rst;
+    if (rst !== Status.Success) return rst;
     const [cell, cst] = spillPut(this.pager, raw, key.byteLength);
-    if (cst !== Status.Success || cell === undefined) return cst;
+    if (cst !== Status.Success) return cst;
     return this.tree.put(key, cell);
   }
 
   // get returns the row for label, or undefined when it is absent.
   get(label: string): ValStat<AcctRow | undefined> {
     const [key, kst] = labelKey(label);
-    if (kst !== Status.Success || key === undefined) return err(kst);
+    if (kst !== Status.Success) return err(kst);
     const [raw, st] = this.#load(key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
@@ -161,7 +161,7 @@ export class Accounts {
     let fail = Status.Success;
     const st = this.tree.scan(new Uint8Array(0), (key, cell) => {
       const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success || raw === undefined) {
+      if (rst !== Status.Success) {
         fail = rst;
         return false;
       }
@@ -171,7 +171,7 @@ export class Accounts {
         return false;
       }
       const [row, dst] = decodeAcct(label, raw);
-      if (dst !== Status.Success || row === undefined) {
+      if (dst !== Status.Success) {
         fail = dst;
         return false;
       }
@@ -186,14 +186,14 @@ export class Accounts {
   // del removes label. A missing label is success.
   del(label: string): Status {
     const [key, kst] = labelKey(label);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     return this.tree.remove(key);
   }
 
   // wipe drops every account. Old pages stay allocated.
   wipe(): Status {
     const [tree, st] = Btree.create(this.pager);
-    if (st !== Status.Success || tree === undefined) return st;
+    if (st !== Status.Success) return st;
     this.tree = tree;
     return Status.Success;
   }
@@ -358,36 +358,36 @@ function encodeEntry(enc: Encoder, e: RingEntry): Status {
 function decodeAcct(label: string, raw: Uint8Array): ValStat<AcctRow> {
   const dec = new Decoder(raw);
   const [flagB, fst] = dec.readBytes(1);
-  if (fst !== Status.Success || flagB === undefined) return err(fst);
+  if (fst !== Status.Success) return err(fst);
   const flags = flagB[0] ?? 0;
   if ((flags & ~31) !== 0) return err(Status.InvalidMessage);
   const row: AcctRow = { label };
   if ((flags & flagAcct) !== 0) {
     const [s, st] = dec.readVarString(nameMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.acct = s;
   }
   if ((flags & flagData) !== 0) {
     const [s, st] = dec.readVarString(nameMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.data = s;
   }
   if ((flags & flagEnts) !== 0) {
     const [s, st] = dec.readVarString(nameMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.ents = s;
   }
   if ((flags & flagTag) !== 0) {
     const [nonce, nst] = dec.readVarBytes(nonceMaxLen);
-    if (nst !== Status.Success || nonce === undefined) return err(nst);
+    if (nst !== Status.Success) return err(nst);
     const [fp, pst] = dec.readBytes(hashBytes);
-    if (pst !== Status.Success || fp === undefined) return err(pst);
+    if (pst !== Status.Success) return err(pst);
     row.nonce = nonce;
     row.fingerprint = fp;
   }
   if ((flags & flagRing) !== 0) {
     const [ring, st] = decodeRing(dec);
-    if (st !== Status.Success || ring === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.ring = ring;
   }
   if (!dec.done()) return err(Status.InvalidMessage);
@@ -397,14 +397,14 @@ function decodeAcct(label: string, raw: Uint8Array): ValStat<AcctRow> {
 // decodeRing reads salt and the binding list.
 function decodeRing(dec: Decoder): ValStat<Ring> {
   const [salt, sst] = dec.readVarBytes(saltMaxLen);
-  if (sst !== Status.Success || salt === undefined) return err(sst);
+  if (sst !== Status.Success) return err(sst);
   const [n, nst] = dec.readVarInt(1);
-  if (nst !== Status.Success || n === undefined) return err(nst);
+  if (nst !== Status.Success) return err(nst);
   if (n < 0 || n > ringMaxNum) return err(Status.VarLimitExceeded);
   const entries: RingEntry[] = [];
   for (let i = 0; i < n; i++) {
     const [e, st] = decodeEntry(dec);
-    if (st !== Status.Success || e === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     entries.push(e);
   }
   return ok({ salt, entries });
@@ -413,60 +413,60 @@ function decodeRing(dec: Decoder): ValStat<Ring> {
 // decodeEntry reads one binding.
 function decodeEntry(dec: Decoder): ValStat<RingEntry> {
   const [sealed, sst] = dec.readBytes(SEALED_MASTER_KEY_LEN);
-  if (sst !== Status.Success || sealed === undefined) return err(sst);
+  if (sst !== Status.Success) return err(sst);
   const [credId, cst] = dec.readVarBytes(credMaxLen);
-  if (cst !== Status.Success || credId === undefined) return err(cst);
+  if (cst !== Status.Success) return err(cst);
   const [tag, tst] = dec.readBytes(hashBytes);
-  if (tst !== Status.Success || tag === undefined) return err(tst);
+  if (tst !== Status.Success) return err(tst);
   const [enrolledAt, est] = dec.readVarInt(numMaxLen);
-  if (est !== Status.Success || enrolledAt === undefined) return err(est);
+  if (est !== Status.Success) return err(est);
   if (!safe(enrolledAt)) return err(Status.InvalidMessage);
   const [flagB, fst] = dec.readBytes(1);
-  if (fst !== Status.Success || flagB === undefined) return err(fst);
+  if (fst !== Status.Success) return err(fst);
   const flags = flagB[0] ?? 0;
   if ((flags & ~entryFlags) !== 0) return err(Status.InvalidMessage);
   const e: RingEntry = { sealed, credId, tag, enrolledAt };
   if ((flags & flagUser) !== 0) {
     const [b, st] = dec.readVarBytes(userMaxLen);
-    if (st !== Status.Success || b === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     e.userId = b;
   }
   if ((flags & flagNick) !== 0) {
     const [s, st] = dec.readVarString(nickMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     e.nick = s;
   }
   if ((flags & flagUsed) !== 0) {
     const [n, st] = dec.readVarInt(numMaxLen);
-    if (st !== Status.Success || n === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if (!safe(n)) return err(Status.InvalidMessage);
     e.lastUsedAt = n;
   }
   if ((flags & flagAtt) !== 0) {
     const [s, st] = dec.readVarString(noteMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     e.attachment = s;
   }
   if ((flags & flagTrans) !== 0) {
     const [n, st] = dec.readVarInt(1);
-    if (st !== Status.Success || n === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if (n < 0 || n > transMaxNum) return err(Status.VarLimitExceeded);
     const transports: string[] = [];
     for (let i = 0; i < n; i++) {
       const [s, sst] = dec.readVarString(transMaxLen);
-      if (sst !== Status.Success || s === undefined) return err(sst);
+      if (sst !== Status.Success) return err(sst);
       transports.push(s);
     }
     e.transports = transports;
   }
   if ((flags & flagAaguid) !== 0) {
     const [b, st] = dec.readBytes(16);
-    if (st !== Status.Success || b === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     e.aaguid = b;
   }
   if ((flags & flagOs) !== 0) {
     const [s, st] = dec.readVarString(noteMaxLen);
-    if (st !== Status.Success || s === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     e.enrolledOs = s;
   }
   return ok(e);

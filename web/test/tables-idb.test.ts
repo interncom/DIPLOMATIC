@@ -164,7 +164,7 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 // create opens an empty protocol pager on io.
 function create(io: MemIO): Msgs {
   const [msgs, st] = Msgs.create(io, new PageSeal());
-  if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
+  if (st !== Status.Success) throw new Error("msgs");
   return msgs;
 }
 
@@ -188,7 +188,7 @@ async function load(idb: PageIDB): Promise<Msgs> {
   const io = new MemIO();
   io.buf = buf;
   const [msgs, tst] = Msgs.open(io, new PageSeal());
-  if (tst !== Status.Success || msgs === undefined) throw new Error("open");
+  if (tst !== Status.Success) throw new Error("open");
   return msgs;
 }
 

@@ -88,14 +88,14 @@ function msg(n: number, ctr: number, off = 0): MsgRow {
 function openMsgs(io: PageIO = new MemIO()): { io: MemIO; msgs: Msgs } {
   const mem = io instanceof MemIO ? io : new MemIO();
   const [msgs, st] = Msgs.create(mem, plain);
-  if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
+  if (st !== Status.Success) throw new Error("msgs");
   return { io: mem, msgs };
 }
 
 // reopenMsgs opens io as a message pager.
 function reopenMsgs(io: MemIO): Msgs {
   const [msgs, st] = Msgs.open(io, plain);
-  if (st !== Status.Success || msgs === undefined) throw new Error("open");
+  if (st !== Status.Success) throw new Error("open");
   return msgs;
 }
 
@@ -169,12 +169,12 @@ Deno.test("apld filters list and count, and mark moves the row", () => {
   assertEquals(pst, Status.Success);
   assertEquals(pending, 0);
   const [bad, bst] = msgs.list({ apld: apldError, body: false });
-  if (bst !== Status.Success || bad === undefined) throw new Error("list");
+  if (bst !== Status.Success) throw new Error("list");
   assertEquals(bad.length, 1);
   assertEquals(bad[0]?.row.err, Status.InvalidMessage);
   assertEquals(bad[0]?.row.body, undefined);
   const [keys, kst] = msgs.keys();
-  if (kst !== Status.Success || keys === undefined) throw new Error("keys");
+  if (kst !== Status.Success) throw new Error("keys");
   assertEquals(keys.length, 2);
   assertEquals(msgs.del([hash(2)]), Status.Success);
   const [left, lst] = msgs.count();
@@ -269,14 +269,14 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
   assertEquals(got.sub?.stat.usage, 2);
   assertEquals(got.sub?.dyn.quota, 0);
   const [queued, ust] = ups.list("h");
-  if (ust !== Status.Success || queued === undefined) throw new Error("up");
+  if (ust !== Status.Success) throw new Error("up");
   assertEquals(queued.length, 2);
   assertEquals(ups.deq("h", [hash(1)]), Status.Success);
   const [n, cst] = ups.count();
   assertEquals(cst, Status.Success);
   assertEquals(n, 1);
   const [rows, dst] = dns.list();
-  if (dst !== Status.Success || rows === undefined) throw new Error("dn");
+  if (dst !== Status.Success) throw new Error("dn");
   assertEquals(rows.length, 2);
   const named = rows.find((row) => row.seq === 9);
   assertEquals(named?.label, "home");
@@ -292,7 +292,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
   assertEquals(ups.drop("h"), Status.Success);
   assertEquals(dns.drop("h"), Status.Success);
   const [left, lst] = dns.list();
-  if (lst !== Status.Success || left === undefined) throw new Error("left");
+  if (lst !== Status.Success) throw new Error("left");
   assertEquals(left.length, 0);
   const [still, qst] = seqs.has("h");
   assertEquals(qst, Status.Success);
@@ -309,7 +309,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
 Deno.test("wiping messages leaves realms and the ent file", () => {
   const ents = new MemIO();
   const [tree, tst] = TreeDB.create(ents, plain);
-  if (tst !== Status.Success || tree === undefined) throw new Error("tree");
+  if (tst !== Status.Success) throw new Error("tree");
   assertEquals(tree.flush(), Status.Success);
   const before = ents.buf.slice();
 
@@ -352,7 +352,7 @@ Deno.test("a long label is rejected", () => {
 Deno.test("accounts round-trip through their own pager", () => {
   const io = new MemIO();
   const [accts, ast] = Accounts.create(io, plain);
-  if (ast !== Status.Success || accts === undefined) throw new Error("accts");
+  if (ast !== Status.Success) throw new Error("accts");
   const row: AcctRow = {
     label: "",
     acct: "abcd",
@@ -381,7 +381,7 @@ Deno.test("accounts round-trip through their own pager", () => {
   assertEquals(accts.gen(), 1);
   accts.close();
   const [again, gst] = Accounts.open(io, plain);
-  if (gst !== Status.Success || again === undefined) throw new Error("open");
+  if (gst !== Status.Success) throw new Error("open");
   const [got, st] = again.get("");
   if (st !== Status.Success || got === undefined) throw new Error("get");
   assertEquals(got.acct, "abcd");
@@ -393,12 +393,12 @@ Deno.test("accounts round-trip through their own pager", () => {
   assertEquals(got.ring?.entries[0]?.sealed, row.ring?.entries[0]?.sealed);
   assertEquals(got.ring?.entries[0]?.aaguid, row.ring?.entries[0]?.aaguid);
   const [list, lst] = again.list();
-  if (lst !== Status.Success || list === undefined) throw new Error("list");
+  if (lst !== Status.Success) throw new Error("list");
   assertEquals(list.length, 1);
   assertEquals(again.del("missing"), Status.Success);
   assertEquals(again.wipe(), Status.Success);
   const [empty, est] = again.list();
-  if (est !== Status.Success || empty === undefined) throw new Error("empty");
+  if (est !== Status.Success) throw new Error("empty");
   assertEquals(empty.length, 0);
   again.close();
 });

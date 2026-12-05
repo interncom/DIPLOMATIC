@@ -54,13 +54,13 @@ export class Msgs {
   static create(io: PageIO, seal: PageSeal): ValStat<Msgs> {
     return openDb(io, seal, (pager) => {
       const [row, rs] = Btree.create(pager);
-      if (rs !== Status.Success || row === undefined) return err(rs);
+      if (rs !== Status.Success) return err(rs);
       const [hash, hs] = Btree.create(pager);
-      if (hs !== Status.Success || hash === undefined) return err(hs);
+      if (hs !== Status.Success) return err(hs);
       const [eid, es] = Btree.create(pager);
-      if (es !== Status.Success || eid === undefined) return err(es);
+      if (es !== Status.Success) return err(es);
       const [apld, als] = Btree.create(pager);
-      if (als !== Status.Success || apld === undefined) return err(als);
+      if (als !== Status.Success) return err(als);
       return ok(new Msgs(pager, row, hash, eid, apld, 0, 1));
     });
   }
@@ -297,13 +297,13 @@ export class Msgs {
   // wipe drops every message. The next row id returns to 1.
   wipe(): Status {
     const [row, rs] = Btree.create(this.pager);
-    if (rs !== Status.Success || row === undefined) return rs;
+    if (rs !== Status.Success) return rs;
     const [hash, hs] = Btree.create(this.pager);
-    if (hs !== Status.Success || hash === undefined) return hs;
+    if (hs !== Status.Success) return hs;
     const [eid, es] = Btree.create(this.pager);
-    if (es !== Status.Success || eid === undefined) return es;
+    if (es !== Status.Success) return es;
     const [apld, as] = Btree.create(this.pager);
-    if (as !== Status.Success || apld === undefined) return as;
+    if (as !== Status.Success) return as;
     this.row = row;
     this.hash = hash;
     this.eid = eid;
@@ -315,12 +315,12 @@ export class Msgs {
   // putRow writes hash and row at rowId. edge is set when the id is new.
   #putRow(rowId: number, hash: Uint8Array, row: MsgRow, edge: boolean): Status {
     const [raw, rst] = encodeMsg(row);
-    if (rst !== Status.Success || raw === undefined) return rst;
+    if (rst !== Status.Success) return rst;
     const bytes = new Uint8Array(hashBytes + raw.byteLength);
     bytes.set(hash, 0);
     bytes.set(raw, hashBytes);
     const [cell, cst] = spillPut(this.pager, bytes, 4);
-    if (cst !== Status.Success || cell === undefined) return cst;
+    if (cst !== Status.Success) return cst;
     putBE(idKey, 0, rowId);
     return this.row.put(idKey, cell, edge);
   }
@@ -347,10 +347,10 @@ export class Msgs {
   // hit reads a message cell. The hash is the first 32 bytes.
   #hit(cell: Uint8Array): ValStat<MsgHit> {
     const [raw, st] = spillTake(this.pager, cell);
-    if (st !== Status.Success || raw === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     if (raw.byteLength < hashBytes) return err(Status.InvalidMessage);
     const [row, rst] = decodeMsg(raw.subarray(hashBytes));
-    if (rst !== Status.Success || row === undefined) return err(rst);
+    if (rst !== Status.Success) return err(rst);
     return ok({ hash: raw.subarray(0, hashBytes).slice(), row });
   }
 
@@ -383,7 +383,7 @@ export class Msgs {
   // index inserts the eid and apld keys for rowId.
   #index(rowId: number, row: MsgRow): Status {
     const [key, st] = eidKey(row, rowId);
-    if (st !== Status.Success || key === undefined) return st;
+    if (st !== Status.Success) return st;
     const est = this.eid.put(key, emptyVal, true);
     if (est !== Status.Success) return est;
     return this.apld.put(apldKey(row.apld, rowId), emptyVal, true);
@@ -392,7 +392,7 @@ export class Msgs {
   // unindex drops the eid and apld keys. A missing key is success.
   #unindex(rowId: number, row: MsgRow): Status {
     const [key, st] = eidKey(row, rowId);
-    if (st !== Status.Success || key === undefined) return st;
+    if (st !== Status.Success) return st;
     const est = this.eid.remove(key);
     if (est !== Status.Success) return est;
     return this.apld.remove(apldKey(row.apld, rowId));
@@ -408,7 +408,7 @@ export class Msgs {
         return false;
       }
       const [hit, rst] = this.#hit(cell);
-      if (rst !== Status.Success || hit === undefined) {
+      if (rst !== Status.Success) {
         fail = rst;
         return false;
       }

@@ -63,9 +63,9 @@ export class Pager {
       pager.#dirty.add(0);
       return ok(pager);
     }
-    if (st !== Status.Success || buf === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     const [head, ost] = seal.open(0, buf);
-    if (ost !== Status.Success || head === undefined) return err(ost);
+    if (ost !== Status.Success) return err(ost);
     if (head.byteLength !== pageBytes) return err(Status.InvalidMessage);
     if (readU32(head, 0) !== pageMagic) return err(Status.InvalidMessage);
     const count = readU32(head, 4);
@@ -94,9 +94,8 @@ export class Pager {
     if (hit !== undefined) return ok(hit);
     const [buf, st] = this.#io.read(id * pageBytes, pageBytes);
     if (st !== Status.Success) return err(st);
-    if (buf === undefined) return err(Status.InvalidMessage);
     const [plain, ost] = this.#seal.open(id, buf);
-    if (ost !== Status.Success || plain === undefined) return err(ost);
+    if (ost !== Status.Success) return err(ost);
     if (plain.byteLength !== pageBytes) return err(Status.InvalidMessage);
     this.#pages[id] = plain;
     return ok(plain);
@@ -133,7 +132,7 @@ export class Pager {
   place(id: number, page: Uint8Array): Status {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
     const [copy, st] = this.#seal.open(id, page);
-    if (st !== Status.Success || copy === undefined) return st;
+    if (st !== Status.Success) return st;
     if (id === 0) {
       if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
       const n = readU32(copy, 4);
@@ -156,7 +155,7 @@ export class Pager {
       const buf = this.#pages[id];
       if (buf === undefined) return Status.DatabaseError;
       const [sealed, sst] = this.#seal.seal(id, buf);
-      if (sst !== Status.Success || sealed === undefined) return sst;
+      if (sst !== Status.Success) return sst;
       const st = this.#io.write(id * pageBytes, sealed);
       if (st !== Status.Success) return st;
     }
@@ -179,7 +178,7 @@ export function openDb<T>(
   build: (pager: Pager) => ValStat<T>,
 ): ValStat<T> {
   const [pager, pst] = Pager.open(io, seal);
-  if (pst !== Status.Success || pager === undefined) return err(pst);
+  if (pst !== Status.Success) return err(pst);
   const [db, st] = build(pager);
   if (st !== Status.Success) {
     pager.close();

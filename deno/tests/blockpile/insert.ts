@@ -54,7 +54,7 @@ function eidAt(n: number): EntityID {
   idBuf[2] = (n >>> 16) & 0xff;
   idBuf[3] = (n >>> 24) & 0xff;
   const [eid, st] = makeEID({ id: idBuf, ts: new Date(createdMs) });
-  if (st !== Status.Success || eid === undefined) throw new Error("eid");
+  if (st !== Status.Success) throw new Error("eid");
   return eid;
 }
 

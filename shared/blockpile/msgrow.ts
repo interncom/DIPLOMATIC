@@ -155,44 +155,44 @@ export function encodeMsg(row: MsgRow): ValStat<Uint8Array> {
 export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
   const dec = new Decoder(raw);
   const [head, hst] = dec.readBytes(2);
-  if (hst !== Status.Success || head === undefined) return err(hst);
+  if (hst !== Status.Success) return err(hst);
   const apld = head[0] ?? 0;
   const flags = head[1] ?? 0;
   if (!isApld(apld) || (flags & ~msgFlags) !== 0) {
     return err(Status.InvalidMessage);
   }
   const [eid, est] = dec.readVarBytes(eidMaxLen);
-  if (est !== Status.Success || eid === undefined) return err(est);
+  if (est !== Status.Success) return err(est);
   if (eid.byteLength < 1) return err(Status.InvalidMessage);
   const [off, ost] = dec.readVarInt(numMaxLen);
-  if (ost !== Status.Success || off === undefined || !safe(off)) {
+  if (ost !== Status.Success || !safe(off)) {
     return err(ost === Status.Success ? Status.InvalidMessage : ost);
   }
   const [ctr, cst] = dec.readVarInt(numMaxLen);
-  if (cst !== Status.Success || ctr === undefined || !safe(ctr)) {
+  if (cst !== Status.Success || !safe(ctr)) {
     return err(cst === Status.Success ? Status.InvalidMessage : cst);
   }
   const row: MsgRow = { eid, off, ctr, typ: "", apld };
   if ((flags & flagTyp) !== 0) {
     const [typ, st] = dec.readVarString(typMaxLen);
-    if (st !== Status.Success || typ === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.typ = typ;
   }
   if ((flags & flagBody) !== 0) {
     const [body, st] = dec.readVarBytes(spillMaxLen);
-    if (st !== Status.Success || body === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.body = body;
   }
   if ((flags & flagErr) !== 0) {
     const [code, st] = dec.readVarInt(errMaxLen);
-    if (st !== Status.Success || code === undefined || !safe(code)) {
+    if (st !== Status.Success || !safe(code)) {
       return err(st === Status.Success ? Status.InvalidMessage : st);
     }
     row.err = code;
   }
   if ((flags & flagRlm) !== 0) {
     const [rlm, st] = dec.readVarString(rlmMaxLen);
-    if (st !== Status.Success || rlm === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.rlm = rlm;
   }
   if (!dec.done()) return err(Status.InvalidMessage);

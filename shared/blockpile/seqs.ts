@@ -17,7 +17,7 @@ export class Seqs {
   static create(io: PageIO, seal: PageSeal): ValStat<Seqs> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.create(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Seqs(file));
     });
   }
@@ -26,7 +26,7 @@ export class Seqs {
   static open(io: PageIO, seal: PageSeal): ValStat<Seqs> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.open(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Seqs(file));
     });
   }
@@ -49,7 +49,7 @@ export class Seqs {
   // put stores lastSeq for one host realm. It replaces, including a lower seq.
   put(host: string, label: string, index: number, lastSeq: number): Status {
     const [key, kst] = seqKey(host, label, index);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     if (!safe(lastSeq)) return Status.InvalidParam;
     const val = new Uint8Array(8);
     putTime(val, 0, lastSeq);
@@ -59,7 +59,7 @@ export class Seqs {
   // get returns lastSeq, or undefined when that cursor is absent.
   get(host: string, label: string, index: number): ValStat<number | undefined> {
     const [key, kst] = seqKey(host, label, index);
-    if (kst !== Status.Success || key === undefined) return err(kst);
+    if (kst !== Status.Success) return err(kst);
     const [val, st] = this.file.btree().get(key);
     if (st !== Status.Success) return err(st);
     if (val === undefined) return ok(undefined);
@@ -70,7 +70,7 @@ export class Seqs {
   // list returns every cursor for host.
   list(host: string): ValStat<SeqRow[]> {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return err(pst);
+    if (pst !== Status.Success) return err(pst);
     const out: SeqRow[] = [];
     let fail = Status.Success;
     const st = this.file.btree().scan(pre, (key, val) => {
@@ -90,7 +90,7 @@ export class Seqs {
   // has reports whether host has any cursor row.
   has(host: string): ValStat<boolean> {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return err(pst);
+    if (pst !== Status.Success) return err(pst);
     let found = false;
     const st = this.file.btree().scan(pre, () => {
       found = true;
@@ -103,7 +103,7 @@ export class Seqs {
   // drop removes every cursor for host.
   drop(host: string): Status {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return pst;
+    if (pst !== Status.Success) return pst;
     return dropPre(this.file.btree(), pre);
   }
 

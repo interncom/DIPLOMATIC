@@ -79,29 +79,29 @@ export function encodeDn(row: DnRow): ValStat<Uint8Array> {
 export function decodeDn(key: DnKey, raw: Uint8Array): ValStat<DnRow> {
   const dec = new Decoder(raw);
   const [flagB, fst] = dec.readBytes(1);
-  if (fst !== Status.Success || flagB === undefined) return err(fst);
+  if (fst !== Status.Success) return err(fst);
   const flags = flagB[0] ?? 0;
   if ((flags & ~7) !== 0) return err(Status.InvalidMessage);
   const [kdm, kst] = dec.readVarBytes(kdmMaxLen);
-  if (kst !== Status.Success || kdm === undefined) return err(kst);
+  if (kst !== Status.Success) return err(kst);
   const [eid, est] = dec.readVarBytes(eidMaxLen);
-  if (est !== Status.Success || eid === undefined || eid.byteLength < 1) {
+  if (est !== Status.Success || eid.byteLength < 1) {
     return err(est === Status.Success ? Status.InvalidMessage : est);
   }
   const [off, ost] = dec.readVarInt(numMaxLen);
-  if (ost !== Status.Success || off === undefined || !safe(off)) {
+  if (ost !== Status.Success || !safe(off)) {
     return err(ost === Status.Success ? Status.InvalidMessage : ost);
   }
   const [ctr, cst] = dec.readVarInt(numMaxLen);
-  if (cst !== Status.Success || ctr === undefined || !safe(ctr)) {
+  if (cst !== Status.Success || !safe(ctr)) {
     return err(cst === Status.Success ? Status.InvalidMessage : cst);
   }
   const [len, lst] = dec.readVarInt(numMaxLen);
-  if (lst !== Status.Success || len === undefined || !safe(len)) {
+  if (lst !== Status.Success || !safe(len)) {
     return err(lst === Status.Success ? Status.InvalidMessage : lst);
   }
   const [typ, tst] = dec.readVarString(typMaxLen);
-  if (tst !== Status.Success || typ === undefined) return err(tst);
+  if (tst !== Status.Success) return err(tst);
   const row: DnRow = {
     host: key.host,
     seq: key.seq,
@@ -118,17 +118,17 @@ export function decodeDn(key: DnKey, raw: Uint8Array): ValStat<DnRow> {
   }
   if ((flags & flagHsh) !== 0) {
     const [hsh, st] = dec.readBytes(hashBytes);
-    if (st !== Status.Success || hsh === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.hsh = hsh;
   }
   if ((flags & flagEnc) !== 0) {
     const [head, st] = dec.readVarBytes(headEncMaxLen);
-    if (st !== Status.Success || head === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.headEnc = head;
   }
   if ((flags & flagEncHsh) !== 0) {
     const [hsh, st] = dec.readBytes(hashBytes);
-    if (st !== Status.Success || hsh === undefined) return err(st);
+    if (st !== Status.Success) return err(st);
     row.headEncHash = hsh;
   }
   if (!dec.done()) return err(Status.InvalidMessage);

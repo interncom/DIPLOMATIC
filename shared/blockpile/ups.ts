@@ -17,7 +17,7 @@ export class Ups {
   static create(io: PageIO, seal: PageSeal): ValStat<Ups> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.create(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Ups(file));
     });
   }
@@ -26,7 +26,7 @@ export class Ups {
   static open(io: PageIO, seal: PageSeal): ValStat<Ups> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.open(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Ups(file));
     });
   }
@@ -50,7 +50,7 @@ export class Ups {
   enq(host: string, hashes: Iterable<Uint8Array>): Status {
     for (const hash of hashes) {
       const [key, kst] = upKey(host, hash);
-      if (kst !== Status.Success || key === undefined) return kst;
+      if (kst !== Status.Success) return kst;
       const st = this.file.btree().put(key, emptyVal);
       if (st !== Status.Success) return st;
     }
@@ -61,7 +61,7 @@ export class Ups {
   deq(host: string, hashes: Iterable<Uint8Array>): Status {
     for (const hash of hashes) {
       const [key, kst] = upKey(host, hash);
-      if (kst !== Status.Success || key === undefined) return kst;
+      if (kst !== Status.Success) return kst;
       const st = this.file.btree().remove(key);
       if (st !== Status.Success) return st;
     }
@@ -71,7 +71,7 @@ export class Ups {
   // list returns the hashes queued for host.
   list(host: string): ValStat<Uint8Array[]> {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return err(pst);
+    if (pst !== Status.Success) return err(pst);
     const out: Uint8Array[] = [];
     let fail = Status.Success;
     const st = this.file.btree().scan(pre, (key) => {
@@ -95,7 +95,7 @@ export class Ups {
   // drop removes every upload for host.
   drop(host: string): Status {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return pst;
+    if (pst !== Status.Success) return pst;
     return dropPre(this.file.btree(), pre);
   }
 

@@ -18,7 +18,7 @@ export class Hosts {
   static create(io: PageIO, seal: PageSeal): ValStat<Hosts> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.create(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Hosts(file, pager));
     });
   }
@@ -27,7 +27,7 @@ export class Hosts {
   static open(io: PageIO, seal: PageSeal): ValStat<Hosts> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.open(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Hosts(file, pager));
     });
   }
@@ -50,16 +50,16 @@ export class Hosts {
   // put stores row under its label.
   put(row: HostRow): Status {
     const [key, kst] = labelKey(row.label);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeHost(row);
-    if (rst !== Status.Success || raw === undefined) return rst;
+    if (rst !== Status.Success) return rst;
     return putCell(this.pager, this.file.btree(), key, raw);
   }
 
   // get returns the host, or undefined when the label is absent.
   get(label: string): ValStat<HostRow | undefined> {
     const [key, kst] = labelKey(label);
-    if (kst !== Status.Success || key === undefined) return err(kst);
+    if (kst !== Status.Success) return err(kst);
     const [raw, st] = getCell(this.pager, this.file.btree(), key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
@@ -69,7 +69,7 @@ export class Hosts {
   // del removes the host. Cursors and queues live in their own pagers.
   del(label: string): Status {
     const [key, kst] = labelKey(label);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     return this.file.btree().remove(key);
   }
 
@@ -84,12 +84,12 @@ export class Hosts {
         return false;
       }
       const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success || raw === undefined) {
+      if (rst !== Status.Success) {
         fail = rst;
         return false;
       }
       const [row, dst] = decodeHost(label, raw);
-      if (dst !== Status.Success || row === undefined) {
+      if (dst !== Status.Success) {
         fail = dst;
         return false;
       }

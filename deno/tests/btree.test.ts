@@ -80,9 +80,9 @@ function val(n: number): Uint8Array {
 // openTree creates a tree on io and returns the pager that owns its pages.
 function openTree(io: PageIO): { pager: Pager; tree: Btree } {
   const [pager, st] = Pager.open(io, plain);
-  if (st !== Status.Success || pager === undefined) throw new Error("pager");
+  if (st !== Status.Success) throw new Error("pager");
   const [tree, tst] = Btree.create(pager);
-  if (tst !== Status.Success || tree === undefined) throw new Error("tree");
+  if (tst !== Status.Success) throw new Error("tree");
   return { pager, tree };
 }
 
@@ -179,7 +179,7 @@ Deno.test("btree reopens from the pager file", () => {
 
   const [re, st] = Pager.open(io, plain);
   assertEquals(st, Status.Success);
-  if (st !== Status.Success || re === undefined) return;
+  if (st !== Status.Success) return;
   const root = metaOf(re);
   const again = Btree.open(re, root);
   const [got, gst] = again.get(key(300));
@@ -235,26 +235,26 @@ Deno.test("btree remove leaves neighbors and a bump appends", () => {
 Deno.test("treedb bump moves the ent to the end of its type", () => {
   const io = new MemIO();
   const [db, dst] = TreeDB.create(io, plain);
-  if (dst !== Status.Success || db === undefined) throw new Error("tree");
+  if (dst !== Status.Success) throw new Error("tree");
   for (const n of [1, 2, 3]) {
     const [eid, est] = makeEID({ id: Uint8Array.of(n), ts: new Date(0) });
-    if (est !== Status.Success || eid === undefined) throw new Error("eid");
+    if (est !== Status.Success) throw new Error("eid");
     assertEquals(
       db.put({ eid, crd: 0, upd: n, ctr: 1, typ: "note", tags: ["hot"] }),
       Status.Success,
     );
   }
   const [bumped, bst] = makeEID({ id: Uint8Array.of(2), ts: new Date(0) });
-  if (bst !== Status.Success || bumped === undefined) throw new Error("eid");
+  if (bst !== Status.Success) throw new Error("eid");
   assertEquals(
     db.put({ eid: bumped, crd: 0, upd: 9, ctr: 2, typ: "note", tags: ["hot"] }),
     Status.Success,
   );
   const [byTyp, tst] = db.byType("note", 10);
-  if (tst !== Status.Success || byTyp === undefined) throw new Error("typ");
+  if (tst !== Status.Success) throw new Error("typ");
   assertEquals(byTyp.map((ent) => ent.updatedAt.getTime()), [9, 3, 1]);
   const [byTag, gst] = db.byTag("hot", 10);
-  if (gst !== Status.Success || byTag === undefined) throw new Error("tag");
+  if (gst !== Status.Success) throw new Error("tag");
   assertEquals(byTag.map((ent) => ent.updatedAt.getTime()), [9, 3, 1]);
   const [one, oneSt] = db.get(bumped);
   if (oneSt !== Status.Success || one === undefined) throw new Error("get");
@@ -263,7 +263,7 @@ Deno.test("treedb bump moves the ent to the end of its type", () => {
   db.close();
 
   const [again, againSt] = TreeDB.open(io, plain);
-  if (againSt !== Status.Success || again === undefined) {
+  if (againSt !== Status.Success) {
     throw new Error("open");
   }
   const [got, gotSt] = again.get(bumped);
@@ -370,10 +370,10 @@ Deno.test("pager flush retries a page after sync fails", () => {
     },
   };
   const [pager, st] = Pager.open(wrapped, plain);
-  if (st !== Status.Success || pager === undefined) throw new Error("pager");
+  if (st !== Status.Success) throw new Error("pager");
   const id = pager.alloc();
   const [page, pst] = pager.page(id);
-  if (pst !== Status.Success || page === undefined) throw new Error("page");
+  if (pst !== Status.Success) throw new Error("page");
   page[0] = 7;
   pager.dirty(id);
   assertEquals(pager.flush(), Status.StorageError);
@@ -382,7 +382,7 @@ Deno.test("pager flush retries a page after sync fails", () => {
   assertEquals(pager.flush(), Status.Success);
   pager.close();
   const [re, rst] = Pager.open(io, plain);
-  if (rst !== Status.Success || re === undefined) throw new Error("reopen");
+  if (rst !== Status.Success) throw new Error("reopen");
   const [again, ast] = re.page(id);
   assertEquals(ast, Status.Success);
   assertEquals(again?.[0], 7);
@@ -398,11 +398,11 @@ Deno.test("treedb open rejects a header that was never flushed", () => {
 Deno.test("treedb rejects an order key before it writes the row", () => {
   const io = new MemIO();
   const [db, dst] = TreeDB.create(io, plain);
-  if (dst !== Status.Success || db === undefined) throw new Error("tree");
+  if (dst !== Status.Success) throw new Error("tree");
   const [eid, est] = makeEID({ id: Uint8Array.of(1), ts: new Date(0) });
-  if (est !== Status.Success || eid === undefined) throw new Error("eid");
+  if (est !== Status.Success) throw new Error("eid");
   const [other, ost] = makeEID({ id: Uint8Array.of(2), ts: new Date(0) });
-  if (ost !== Status.Success || other === undefined) throw new Error("eid");
+  if (ost !== Status.Success) throw new Error("eid");
   assertEquals(
     db.put({ eid, crd: 0, upd: 1, ctr: 1, typ: "note", tags: ["hot"] }),
     Status.Success,
@@ -416,10 +416,10 @@ Deno.test("treedb rejects an order key before it writes the row", () => {
   if (kst !== Status.Success || kept === undefined) throw new Error("get");
   assertEquals(kept.type, "note");
   const [byTyp, tst] = db.byType("note", 10);
-  if (tst !== Status.Success || byTyp === undefined) throw new Error("typ");
+  if (tst !== Status.Success) throw new Error("typ");
   assertEquals(byTyp.length, 1);
   const [byTag, gst] = db.byTag("hot", 10);
-  if (gst !== Status.Success || byTag === undefined) throw new Error("tag");
+  if (gst !== Status.Success) throw new Error("tag");
   assertEquals(byTag.length, 1);
 
   // A rejected new eid does not take a row id.
@@ -433,7 +433,7 @@ Deno.test("treedb rejects an order key before it writes the row", () => {
   );
   assertEquals(db.flush(), Status.Success);
   const [pager, pst] = Pager.open(io, plain);
-  if (pst !== Status.Success || pager === undefined) throw new Error("pager");
+  if (pst !== Status.Success) throw new Error("pager");
   const meta = pager.meta();
   if (meta === undefined) throw new Error("meta");
   assertEquals(readU32(meta, 16), 3);
@@ -663,7 +663,7 @@ function wideKey(n: number): Uint8Array {
 // pageOf returns the bytes of id.
 function pageOf(pager: Pager, id: number): Uint8Array {
   const [page, st] = pager.page(id);
-  if (st !== Status.Success || page === undefined) fail("page");
+  if (st !== Status.Success) fail("page");
   return page;
 }
 

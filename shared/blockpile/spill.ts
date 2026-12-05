@@ -45,7 +45,7 @@ export function spillPut(
     return ok(out);
   }
   const [id, st] = writeChain(pager, raw);
-  if (st !== Status.Success || id === undefined) return err(st);
+  if (st !== Status.Success) return err(st);
   const out = new Uint8Array(spillHead);
   out[0] = spillPage;
   putU32(out, 1, id);

@@ -72,7 +72,7 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 // fresh opens an empty protocol pager.
 function fresh(): Msgs {
   const [msgs, st] = Msgs.create(new MemIO(), new PageSeal());
-  if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
+  if (st !== Status.Success) throw new Error("msgs");
   return msgs;
 }
 

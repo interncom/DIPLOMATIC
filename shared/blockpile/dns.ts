@@ -18,7 +18,7 @@ export class Dns {
   static create(io: PageIO, seal: PageSeal): ValStat<Dns> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.create(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Dns(file, pager));
     });
   }
@@ -27,7 +27,7 @@ export class Dns {
   static open(io: PageIO, seal: PageSeal): ValStat<Dns> {
     return openDb(io, seal, (pager) => {
       const [file, st] = BtreeFile.open(pager);
-      if (st !== Status.Success || file === undefined) return err(st);
+      if (st !== Status.Success) return err(st);
       return ok(new Dns(file, pager));
     });
   }
@@ -52,9 +52,9 @@ export class Dns {
     const label = row.label ?? "";
     const index = row.index ?? 0;
     const [key, kst] = dnKey(row.host, label, index, row.seq);
-    if (kst !== Status.Success || key === undefined) return kst;
+    if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeDn(row);
-    if (rst !== Status.Success || raw === undefined) return rst;
+    if (rst !== Status.Success) return rst;
     return putCell(this.pager, this.file.btree(), key, raw);
   }
 
@@ -62,7 +62,7 @@ export class Dns {
   del(host: string, seqs: Iterable<number>, label = "", index = 0): Status {
     for (const seq of seqs) {
       const [key, kst] = dnKey(host, label, index, seq);
-      if (kst !== Status.Success || key === undefined) return kst;
+      if (kst !== Status.Success) return kst;
       const st = this.file.btree().remove(key);
       if (st !== Status.Success) return st;
     }
@@ -80,12 +80,12 @@ export class Dns {
         return false;
       }
       const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success || raw === undefined) {
+      if (rst !== Status.Success) {
         fail = rst;
         return false;
       }
       const [row, dst] = decodeDn(parsed, raw);
-      if (dst !== Status.Success || row === undefined) {
+      if (dst !== Status.Success) {
         fail = dst;
         return false;
       }
@@ -105,7 +105,7 @@ export class Dns {
   // drop removes every download for host.
   drop(host: string): Status {
     const [pre, pst] = labelKey(host);
-    if (pst !== Status.Success || pre === undefined) return pst;
+    if (pst !== Status.Success) return pst;
     return dropPre(this.file.btree(), pre);
   }
 

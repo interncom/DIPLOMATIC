@@ -102,9 +102,9 @@ export function seqKey(
   index: number,
 ): ValStat<Uint8Array> {
   const [hp, hs] = labelKey(host);
-  if (hs !== Status.Success || hp === undefined) return err(hs);
+  if (hs !== Status.Success) return err(hs);
   const [rp, rs] = labelKey(label);
-  if (rs !== Status.Success || rp === undefined) return err(rs);
+  if (rs !== Status.Success) return err(rs);
   if (!u32ok(index)) return err(Status.InvalidParam);
   return ok(join([hp, rp, be32(index)]));
 }
@@ -117,7 +117,7 @@ export function dnKey(
   seq: number,
 ): ValStat<Uint8Array> {
   const [base, st] = seqKey(host, label, index);
-  if (st !== Status.Success || base === undefined) return err(st);
+  if (st !== Status.Success) return err(st);
   if (!safe(seq)) return err(Status.InvalidParam);
   return ok(join([base, be64(seq)]));
 }
@@ -126,7 +126,7 @@ export function dnKey(
 export function upKey(host: string, hash: Uint8Array): ValStat<Uint8Array> {
   if (hash.byteLength !== hashBytes) return err(Status.InvalidParam);
   const [pre, st] = labelKey(host);
-  if (st !== Status.Success || pre === undefined) return err(st);
+  if (st !== Status.Success) return err(st);
   return ok(join([pre, hash]));
 }
 

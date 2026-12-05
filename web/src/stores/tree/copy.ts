@@ -22,7 +22,7 @@ import type {
 import { apldFromStored } from "../../types";
 import { isDefaultRealm } from "../cursor";
 import { decodeAccount, type IDBAccountStore } from "../idb/account";
-import { openDataDB, openMetaDB } from "../idb/migrate";
+import { openMetaDB } from "../idb/migrate";
 import { META_DB_NAME } from "../idb/names";
 import {
   ACCOUNTS_TABLE,
@@ -42,15 +42,21 @@ const batchBytes = 1 << 20;
 // copyData copies the non-tree protocol database into tree when those stores are empty.
 export async function copyData(tree: DataTree): Promise<Status> {
   const from = sourceName(tree.name);
-  if (from === undefined || !(await hasDB(from))) return Status.Success;
-  let old: IDBDatabase;
+  if (from === undefined) return Status.Success;
+  let old: IDBDatabase | undefined;
   try {
-    old = await openDataDB(from);
-  } catch {
+    old = await openExisting(from);
+  } catch (e) {
+    console.warn(`[DIPLOMATIC] could not open ${from} to copy`, e);
     return Status.DatabaseError;
   }
+  if (old === undefined) return Status.Success;
   try {
-    return await copyFrom(tree, old);
+    const st = await copyFrom(tree, old);
+    if (st !== Status.Success) {
+      console.warn(`[DIPLOMATIC] copy of ${from} failed (${Status[st]})`);
+    }
+    return st;
   } finally {
     old.close();
   }
@@ -91,27 +97,40 @@ export async function copyFrom(
   old: IDBDatabase,
 ): Promise<Status> {
   try {
+    if (await tree.empty(tree.msgs.name)) {
+      console.info(`[DIPLOMATIC] copying ${old.name}`);
+    }
     if (await tree.empty(tree.hostRows.name)) {
       const st = await copyHosts(tree, old);
-      if (st !== Status.Success) return st;
+      if (st !== Status.Success) return fail("hosts", st);
     }
     if (await tree.empty(tree.ups.name)) {
       const st = await copyUps(tree, old);
-      if (st !== Status.Success) return st;
+      if (st !== Status.Success) return fail("uploads", st);
     }
     if (await tree.empty(tree.dns.name)) {
       const st = await copyDns(tree, old);
-      if (st !== Status.Success) return st;
+      if (st !== Status.Success) return fail("downloads", st);
     }
     if (await tree.empty(tree.realmRows.name)) {
       const st = await copyRealms(tree, old);
-      if (st !== Status.Success) return st;
+      if (st !== Status.Success) return fail("realms", st);
     }
-    if (await tree.empty(tree.msgs.name)) return await copyMsgs(tree, old);
+    if (await tree.empty(tree.msgs.name)) {
+      const st = await copyMsgs(tree, old);
+      if (st !== Status.Success) return fail("messages", st);
+    }
     return Status.Success;
-  } catch {
+  } catch (e) {
+    console.warn("[DIPLOMATIC] copy failed", e);
     return Status.DatabaseError;
   }
+}
+
+// fail logs which table rejected the copy and returns that status.
+function fail(step: string, st: Status): Status {
+  console.warn(`[DIPLOMATIC] copy ${step} failed (${Status[st]})`);
+  return st;
 }
 
 // sourceName strips the -tree suffix. A name that is only that suffix is skipped.
@@ -121,6 +140,51 @@ function sourceName(treeName: string): string | undefined {
     return undefined;
   }
   return treeName.slice(0, -suffix.length);
+}
+
+// openExisting opens name at the version it already has.
+// A database that does not exist yet is left uncreated.
+function openExisting(name: string): Promise<IDBDatabase | undefined> {
+  return new Promise((resolve, reject) => {
+    let created = false;
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(name);
+    } catch (e) {
+      reject(e instanceof Error ? e : new Error(String(e)));
+      return;
+    }
+    req.onupgradeneeded = () => {
+      created = true;
+      req.transaction?.abort();
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!created) {
+        resolve(db);
+        return;
+      }
+      db.close();
+      dropNew(name, resolve);
+    };
+    req.onerror = (ev) => {
+      if (!created) {
+        reject(
+          req.error ?? new Error(`[DIPLOMATIC] IDB open failed (${name})`),
+        );
+        return;
+      }
+      ev.preventDefault();
+      dropNew(name, resolve);
+    };
+  });
+}
+
+// dropNew deletes a database openExisting aborted while creating.
+function dropNew(name: string, resolve: (db: undefined) => void): void {
+  const del = indexedDB.deleteDatabase(name);
+  del.onsuccess = () => resolve(undefined);
+  del.onerror = () => resolve(undefined);
 }
 
 // hasDB reports whether this origin already has name. A missing probe skips the copy.

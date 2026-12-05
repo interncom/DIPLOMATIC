@@ -264,7 +264,12 @@ export async function openIDBStore(crypto: ICrypto) {
   );
   account.setCloser(() => store.close());
   const home = await account.dataName("");
-  if (home !== undefined) await store.bind("");
+  if (home !== undefined) {
+    const bst = await store.bind("");
+    if (bst !== Status.Success) {
+      console.warn(`[DIPLOMATIC] bind failed (${Status[bst]})`);
+    }
+  }
   return store;
 }
 

@@ -127,6 +127,7 @@ function rowDB(
   tables: Record<string, Map<string, unknown>>,
 ): IDBDatabase {
   const db = {
+    name: "data-ab",
     objectStoreNames: {
       contains(name: string) {
         return tables[name] !== undefined;
@@ -235,6 +236,7 @@ describe("copy into the tree", () => {
         label: "h",
         handle: "https://h.example/",
         idx: 1,
+        clockOffset: 1.5,
       }]]),
       host_seqs: new Map([["c", {
         host: "h",
@@ -257,6 +259,7 @@ describe("copy into the tree", () => {
     expect(await tree.hosts.hasSeqs("h")).toBe(true);
     expect((await tree.hosts.get("h"))?.lastSeq).toBe(0);
     expect((await tree.hosts.get("h"))?.idx).toBe(1);
+    expect((await tree.hosts.get("h"))?.clockOffset).toBe(2);
     expect(await tree.uploads.list("h")).toEqual([hash]);
     expect([...(await tree.downloads.list())][0]?.seq).toBe(3);
     const realm = await tree.realms.get("inbox");

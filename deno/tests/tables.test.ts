@@ -229,7 +229,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
     label: "h",
     handle: "https://host.example/a",
     idx: 1,
-    clockOffset: -40,
+    clockOffset: -40.5,
     sub: {
       term: 5,
       elapsed: 1,

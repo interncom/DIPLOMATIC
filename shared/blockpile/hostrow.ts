@@ -49,7 +49,9 @@ export function encodeHost(row: HostRow): ValStat<Uint8Array> {
   }
   let clock: number | undefined;
   if (row.clockOffset !== undefined) {
-    clock = zig(row.clockOffset);
+    // NTP averages the two delays, so the offset can be a half millisecond.
+    if (!Number.isFinite(row.clockOffset)) return err(Status.InvalidParam);
+    clock = zig(Math.round(row.clockOffset));
     if (clock === undefined) return err(Status.InvalidParam);
   }
   let flags = 0;

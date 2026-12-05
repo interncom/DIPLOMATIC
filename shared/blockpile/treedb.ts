@@ -173,7 +173,26 @@ export class TreeDB {
     return fail;
   }
 
-  // flush stores the four roots, the next row id, and writes dirty pages.
+  // place installs peer pages, then re-reads the roots from page 0.
+  place(pages: ReadonlyArray<readonly [number, Uint8Array]>): Status {
+    const ordered = pages.slice().sort((a, b) => a[0] - b[0]);
+    for (const [id, page] of ordered) {
+      const st = this.pager.place(id, page);
+      if (st !== Status.Success) return st;
+    }
+    const meta = this.pager.meta();
+    if (meta === undefined || meta.byteLength < 20) {
+      return Status.InvalidMessage;
+    }
+    this.row = Btree.open(this.pager, readU32(meta, 0));
+    this.eid = Btree.open(this.pager, readU32(meta, 4));
+    this.typ = Btree.open(this.pager, readU32(meta, 8));
+    this.tag = Btree.open(this.pager, readU32(meta, 12));
+    this.next = readU32(meta, 16);
+    return Status.Success;
+  }
+
+  // flush stores the four roots and the next row id, then writes dirty pages.
   flush(): Status {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;

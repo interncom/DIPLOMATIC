@@ -8,10 +8,10 @@ import { err, ok, ValStat } from "../valstat.ts";
 export const pageBytes = 4096;
 
 // pageMagic marks a pager file. The bytes are "pagr".
-const pageMagic = 0x72676170;
+export const pageMagic = 0x72676170;
 
 // pageHead is the pager header: magic and page count. The rest of page 0 is meta.
-const pageHead = 8;
+export const pageHead = 8;
 
 // PageIO reads and writes the file behind a pager. off is a byte offset.
 export interface PageIO {
@@ -108,6 +108,28 @@ export class Pager {
   dirty(id: number): void {
     if (!Number.isInteger(id) || id < 0 || id >= this.#count) return;
     this.#dirty.add(id);
+  }
+
+  // place installs a peer page. It does not mark the page dirty.
+  // Page 0 updates the page count and drops cached pages past that count.
+  place(id: number, page: Uint8Array): Status {
+    if (!Number.isInteger(id) || id < 0 || page.byteLength !== pageBytes) {
+      return Status.InvalidMessage;
+    }
+    const copy = new Uint8Array(pageBytes);
+    copy.set(page);
+    if (id === 0) {
+      if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
+      const n = readU32(copy, 4);
+      if (n < 1) return Status.InvalidMessage;
+      this.#count = n;
+      this.#pages.length = n;
+    } else if (id >= this.#count) {
+      return Status.OutOfBounds;
+    }
+    this.#pages[id] = copy;
+    this.#dirty.delete(id);
+    return Status.Success;
   }
 
   // flush writes dirty pages and syncs the file.

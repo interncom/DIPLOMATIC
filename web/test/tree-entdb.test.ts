@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import libsodiumCrypto from "../src/crypto";
+import { CachedEntDB } from "../src/entdb/cached";
 import { EntDBMemory } from "../src/entdb/memory";
 import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
@@ -65,43 +66,82 @@ function treeWith(rows: IEntRecord[]): { trees: TreeDB; pages: Uint8Array[] } {
   return { trees, pages };
 }
 
-type FakeDb = IDBDatabase & { failWrite: boolean };
+type FakeDb = IDBDatabase & {
+  failWrite: boolean;
+  writes: number;
+  gets: number;
+  scans: number;
+};
 
 // fakePageDb stores pages in a map. fail aborts a read. failWrite aborts a write.
 function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
   const stored = new Map<number, Uint8Array>();
+  const log = new Map<number, number[]>();
   for (let i = 0; i < pages.length; i++) {
     const page = pages[i];
     if (page !== undefined) stored.set(i, page);
   }
   const db = {
     failWrite: false,
+    writes: 0,
+    gets: 0,
+    scans: 0,
     close() {},
     transaction() {
       const ops: Array<() => void> = [];
+      let aborted = false;
       const tx = {
         oncomplete: null as (() => void) | null,
         onerror: null as (() => void) | null,
-        objectStore() {
+        onabort: null as (() => void) | null,
+        abort() {
+          aborted = true;
+        },
+        objectStore(name?: string) {
+          const isLog = name === "log";
           return {
             clear() {
-              ops.push(() => stored.clear());
-            },
-            put(val: Uint8Array, key: number) {
               ops.push(() => {
+                if (isLog) log.clear();
+                else stored.clear();
+              });
+            },
+            put(val: Uint8Array | number[], key: number) {
+              ops.push(() => {
+                if (isLog) {
+                  log.set(key, Array.isArray(val) ? [...val] : []);
+                  return;
+                }
+                if (!(val instanceof Uint8Array)) return;
                 const copy = new Uint8Array(val.byteLength);
                 copy.set(val);
                 stored.set(key, copy);
+                db.writes += 1;
               });
-              return { onerror: null };
+              return { onerror: null as (() => void) | null };
+            },
+            get(key: number) {
+              const req: {
+                result: unknown;
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = { result: undefined, onsuccess: null, onerror: null };
+              ops.push(() => {
+                db.gets += 1;
+                req.result = isLog ? log.get(key) : stored.get(key);
+                req.onsuccess?.();
+              });
+              return req;
             },
             delete(key: number) {
               ops.push(() => {
-                stored.delete(key);
+                if (isLog) log.delete(key);
+                else stored.delete(key);
               });
               return { onerror: null };
             },
             openCursor() {
+              db.scans += 1;
               const keys = [...stored.keys()].sort((a, b) => a - b);
               let i = 0;
               const req = {
@@ -143,8 +183,15 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
           tx.onerror?.();
           return;
         }
-        for (const op of ops) op();
-        tx.oncomplete?.();
+        let i = 0;
+        while (i < ops.length) {
+          if (aborted) break;
+          const op = ops[i];
+          i += 1;
+          op();
+        }
+        if (aborted) tx.onabort?.();
+        else tx.oncomplete?.();
       });
       return tx;
     },
@@ -292,7 +339,7 @@ describe("TreeEntDB apply", () => {
       { eid, off: 0, ctr: 2, type: "note", body },
     ]);
     expect(wrote.stats).toEqual([Status.Success, Status.NoChange]);
-    expect(wrote.eids).toEqual([eid]);
+    expect(wrote.eids).toEqual([eid, eid]);
     expect([...wrote.types]).toEqual(["note"]);
     const [n, nst] = await db.countEntities({ type: "note" });
     expect(nst).toBe(Status.Success);
@@ -712,6 +759,72 @@ describe("TreeEntDB list and checksum", () => {
     expect(bytesEqual(treeSum ?? new Uint8Array(), memSum ?? new Uint8Array()))
       .toBe(true);
     db.close();
+  });
+});
+
+describe("TreeEntDB peer image", () => {
+  test("pull installs a peer's dirty pages and does not write", async () => {
+    const idb = fakePageDb([]);
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    expect(wst).toBe(Status.Success);
+    expect(rst).toBe(Status.Success);
+    if (writer === undefined || reader === undefined) return;
+    const eid = eidOf(7);
+    const [before] = await reader.countEntities({ type: "note" });
+    expect(before).toBe(0);
+    const wrote = await writer.apply([
+      { eid, off: 0, ctr: 1, type: "note", body: Uint8Array.of(1) },
+    ]);
+    expect(wrote.stats).toEqual([Status.Success]);
+    const [stale] = await reader.countEntities({ type: "note" });
+    expect(stale).toBe(0);
+    const pages = writer.taken();
+    const writes = idb.writes;
+    idb.scans = 0;
+    idb.gets = 0;
+    expect(await reader.pull(pages)).toBe(Status.Success);
+    expect(idb.writes).toBe(writes);
+    expect(idb.scans).toBe(0);
+    expect(idb.gets).toBe(pages.length);
+    const [n] = await reader.countEntities({ type: "note" });
+    expect(n).toBe(1);
+    const [row] = await reader.getRow<Uint8Array>(eid);
+    expect(row?.ctr).toBe(1);
+    writer.close();
+    reader.close();
+  });
+
+  test("a warm cache counts a peer rebuild without clearing pages", async () => {
+    const idb = fakePageDb([]);
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb));
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb));
+    expect(wst).toBe(Status.Success);
+    expect(rst).toBe(Status.Success);
+    if (writer === undefined || reader === undefined) return;
+    const cache = new CachedEntDB(reader);
+    const eid = eidOf(8);
+    const writes = idb.writes;
+    expect(await cache.peerClear()).toBe(Status.Success);
+    expect(idb.writes).toBe(writes);
+    // Warm the empty image. A later peer write must still show up.
+    const [empty] = await cache.countEntities({ type: "note" });
+    expect(empty).toBe(0);
+    const wrote = await writer.apply([
+      { eid, off: 0, ctr: 1, type: "note", body: Uint8Array.of(2) },
+    ]);
+    expect(wrote.stats).toEqual([Status.Success]);
+    await cache.ingestFromDurable([eid], writer.taken());
+    const [n] = await cache.countEntities({ type: "note" });
+    expect(n).toBe(1);
+    const [treeSum, tst] = await cache.checksum(libsodiumCrypto);
+    const [peerSum, pst] = await writer.checksum(libsodiumCrypto);
+    expect(tst).toBe(Status.Success);
+    expect(pst).toBe(Status.Success);
+    expect(bytesEqual(treeSum ?? new Uint8Array(), peerSum ?? new Uint8Array()))
+      .toBe(true);
+    writer.close();
+    reader.close();
   });
 });
 

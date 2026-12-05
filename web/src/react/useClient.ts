@@ -171,7 +171,11 @@ export function useClient(opts: UseClientOptions = {}) {
     let dispose: (() => void) | undefined;
 
     (async () => {
-      const entDB = await openEntDB({ optimistic, verbose });
+      const entDB = await openEntDB({
+        optimistic,
+        verbose,
+        persist: !useWorker,
+      });
       if (cancelled) return;
       const entMgr = entStateManager(entDB);
 

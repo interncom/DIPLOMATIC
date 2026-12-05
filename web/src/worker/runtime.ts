@@ -1,9 +1,10 @@
 // Worker-side host: protocol store, crypto, transport, SyncClient, and EntDB writes.
-// Main thread reads EntDB from the same IndexedDB; we only post dirty/wiped signals.
+// Main archives msgs and patches mem. This thread is the only page writer.
 
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
+import { TreeEntDB } from "../entdb/tree";
 import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";
 import { Status } from "../shared/consts";
@@ -17,6 +18,12 @@ export type PostFn = (msg: WorkerEvent, transfer?: Transferable[]) => void;
 
 function canClose(value: object): value is { close(): void } {
   return "close" in value && typeof value.close === "function";
+}
+
+// committedPages takes the page ids of the last TreeEntDB commit.
+function committedPages(db: IEntDB): number[] {
+  if (!(db instanceof TreeEntDB)) return [];
+  return db.taken();
 }
 
 export class WorkerRuntime {
@@ -66,6 +73,7 @@ export class WorkerRuntime {
           this.post({
             kind: "dirty",
             eids: eids.map((e) => e.slice()),
+            pages: committedPages(entDB),
           });
         },
       );
@@ -73,7 +81,7 @@ export class WorkerRuntime {
       state.clear = async () => {
         const st = await origClear();
         if (st === Status.Success) {
-          this.post({ kind: "wiped" });
+          this.post({ kind: "wiped", pages: committedPages(entDB) });
         }
         return st;
       };
@@ -232,6 +240,10 @@ export class WorkerRuntime {
 
       case "sync": {
         return await client.sync();
+      }
+
+      case "drain": {
+        return await client.drainApplyQueue();
       }
 
       case "rebuild": {

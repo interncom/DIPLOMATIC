@@ -1,6 +1,7 @@
 // TreeEntDB is IEntDB over a TreeDB. A PageStore holds the pager pages.
 
 import { bytesEqual } from "../shared/binary";
+import { readU32 } from "../shared/blockpile/bytes.ts";
 import { type Ent } from "../shared/blockpile/ent.ts";
 import { pageBytes, type PageIO, Pager } from "../shared/blockpile/pager.ts";
 import { TreeDB } from "../shared/blockpile/treedb.ts";
@@ -34,6 +35,9 @@ import {
 
 // TreeEntDB reads ents from a TreeDB. open loads that tree from a page store.
 export class TreeEntDB implements IEntDB {
+  // pages are the ids committed by the last successful write.
+  #pages: number[] = [];
+
   // constructor wraps an open tree. io is the image flush writes. store saves it.
   constructor(
     private trees: TreeDB,
@@ -110,12 +114,101 @@ export class TreeEntDB implements IEntDB {
     return checksumEntRevs(revs, crypto);
   }
 
+  // pull installs the named pages. An empty list is a no-op.
+  async pull(ids: readonly number[]): Promise<Status> {
+    const store = this.store;
+    const io = this.io;
+    if (ids.length === 0 || store === undefined || io === undefined) {
+      return Status.Success;
+    }
+    const [pages, st] = await store.readSome(ids);
+    if (st !== Status.Success || pages === undefined) return st;
+    let count = io.buf.byteLength / pageBytes;
+    for (const [id, page] of pages) {
+      if (id === 0) count = readU32(page, 4);
+    }
+    const pst = io.place(count, pages);
+    if (pst !== Status.Success) return pst;
+    return this.trees.place(pages);
+  }
+
+  // taken returns the page ids of the last commit and clears that list.
+  taken(): number[] {
+    const ids = this.#pages;
+    this.#pages = [];
+    return ids;
+  }
+
   // apply runs ops in order, then flushes. An arrow so it can be stored unbound.
   apply = async (ops: IOp[]) => {
+    return this.#applyMemory(ops);
+  };
+
+  // clear drops every ent and tombstone. A store then writes the empty image.
+  async clear(): Promise<Status> {
+    const store = this.store;
+    if (store === undefined || this.io === undefined) {
+      return this.#clearMemory();
+    }
+    const [opened, st] = openImage(undefined);
+    if (st !== Status.Success || opened === undefined) return st;
+    const fst = opened.trees.flush();
+    if (fst !== Status.Success) {
+      opened.trees.close();
+      return fst;
+    }
+    const ids = opened.io.dirtyIds();
+    const cst = await commitPages(store, opened.io);
+    if (cst !== Status.Success) {
+      opened.trees.close();
+      return cst;
+    }
+    this.trees.close();
+    this.trees = opened.trees;
+    this.io = opened.io;
+    this.#pages = ids;
+    return Status.Success;
+  }
+
+  // applyMemory mutates this image. There is no peer to catch up with.
+  async #applyMemory(ops: IOp[]) {
+    const prior = this.io?.buf.slice();
+    const result = this.#mutate(ops);
+    if (!result.changed) {
+      return { stats: result.stats, types: result.types, eids: result.eids };
+    }
+    const fst = await this.#persist();
+    if (fst !== Status.Success) {
+      this.#restore(prior);
+      return {
+        stats: result.stats.map((s) => s === Status.Success ? fst : s),
+        types: new Set<string>(),
+        eids: [],
+      };
+    }
+    return { stats: result.stats, types: result.types, eids: result.eids };
+  }
+
+  // clearMemory swaps in an empty image. A page store uses clear.
+  async #clearMemory(): Promise<Status> {
+    const [opened, st] = openImage(undefined);
+    if (st !== Status.Success || opened === undefined) return st;
+    const fst = opened.trees.flush();
+    if (fst !== Status.Success) {
+      opened.trees.close();
+      return fst;
+    }
+    this.trees.close();
+    this.trees = opened.trees;
+    this.io = opened.io;
+    return Status.Success;
+  }
+
+  // mutate applies ops to the open tree. It does not flush.
+  #mutate(ops: IOp[]): Mutated {
     const types = new Set<string>();
     const eids: EntityID[] = [];
     const stats: Status[] = [];
-    const prior = this.io?.buf.slice();
     let changed = false;
     for (const op of ops) {
       const [curr, cst] = this.#row<Uint8Array>(op.eid);
@@ -124,6 +217,12 @@ export class TreeEntDB implements IEntDB {
         continue;
       }
       const [next, st] = applyOp(curr, op);
+      // NoChange still names the eid so a peer can reload the row the tree kept.
+      if (st === Status.NoChange) {
+        eids.push(op.eid);
+        stats.push(st);
+        continue;
+      }
       if (st !== Status.Success || next === undefined) {
         stats.push(st === Status.Success ? Status.InternalError : st);
         continue;
@@ -143,39 +242,7 @@ export class TreeEntDB implements IEntDB {
       stats.push(Status.Success);
       changed = true;
     }
-    if (!changed) return { stats, types, eids };
-    const fst = await this.#persist();
-    if (fst !== Status.Success) {
-      this.#restore(prior);
-      return {
-        stats: stats.map((s) => s === Status.Success ? fst : s),
-        types: new Set<string>(),
-        eids: [],
-      };
-    }
-    return { stats, types, eids };
-  };
-
-  // clear drops every ent and tombstone, then writes the empty image.
-  async clear(): Promise<Status> {
-    const [opened, st] = openImage(undefined);
-    if (st !== Status.Success || opened === undefined) return st;
-    const fst = opened.trees.flush();
-    if (fst !== Status.Success) {
-      opened.trees.close();
-      return fst;
-    }
-    if (this.store !== undefined) {
-      const wst = await commitPages(this.store, opened.io);
-      if (wst !== Status.Success) {
-        opened.trees.close();
-        return wst;
-      }
-    }
-    this.trees.close();
-    this.trees = opened.trees;
-    this.io = opened.io;
-    return Status.Success;
+    return { stats, types, eids, changed };
   }
 
   // ofQuery selects ents of query.type. pid and tag filter that scan.
@@ -224,10 +291,17 @@ export class TreeEntDB implements IEntDB {
   async #persist(): Promise<Status> {
     const st = this.trees.flush();
     if (st !== Status.Success) return st;
-    if (this.store === undefined || this.io === undefined) {
-      return Status.Success;
-    }
-    return commitPages(this.store, this.io);
+    if (this.io === undefined) return Status.Success;
+    return this.#commit(this.io);
+  }
+
+  // commit writes io's dirty pages and remembers their ids.
+  async #commit(io: BufIO): Promise<Status> {
+    if (this.store === undefined) return Status.Success;
+    const ids = io.dirtyIds();
+    const st = await commitPages(this.store, io);
+    if (st === Status.Success) this.#pages = ids;
+    return st;
   }
 
   // restore reopens a flushed image after a failed persist.
@@ -240,6 +314,13 @@ export class TreeEntDB implements IEntDB {
     this.io = opened.io;
   }
 }
+
+type Mutated = {
+  stats: Status[];
+  types: Set<string>;
+  eids: EntityID[];
+  changed: boolean;
+};
 
 // withPid keeps ents whose parent is pid.
 function withPid(ents: Ent[], pid: EntityID): Ent[] {
@@ -386,6 +467,35 @@ class BufIO implements PageIO {
 
   constructor(buf: Uint8Array | undefined) {
     this.buf = buf ?? new Uint8Array(0);
+  }
+
+  // dirtyIds lists pages a commit will write.
+  dirtyIds(): number[] {
+    return [...this.#dirty];
+  }
+
+  // place copies pages into a file of count pages. It does not mark them dirty.
+  place(
+    count: number,
+    pages: ReadonlyArray<readonly [number, Uint8Array]>,
+  ): Status {
+    if (!Number.isInteger(count) || count < 1) return Status.StorageError;
+    const bytes = count * pageBytes;
+    if (this.buf.byteLength !== bytes) {
+      const next = new Uint8Array(bytes);
+      next.set(this.buf.subarray(0, Math.min(this.buf.byteLength, bytes)));
+      this.buf = next;
+    }
+    for (const [id, page] of pages) {
+      if (
+        !Number.isInteger(id) || id < 0 || id >= count ||
+        page.byteLength !== pageBytes
+      ) {
+        return Status.StorageError;
+      }
+      this.buf.set(page, id * pageBytes);
+    }
+    return Status.Success;
   }
 
   // takeDirty copies the dirty pages and clears the set.

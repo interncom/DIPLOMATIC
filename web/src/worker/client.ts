@@ -166,8 +166,17 @@ export class WorkerClient implements IClient<URL> {
       syncDebounceMs,
       () => this.enqueue(runSync),
     );
+    // runDrain applies pending msgs. It does not wait on a network sync.
+    const runDrain = async () => {
+      if (!this.worker) return;
+      try {
+        await this.request({ id: this.allocId(), op: "drain" });
+      } catch (e) {
+        console.error(`${logPrefix} worker drain after local write failed`, e);
+      }
+    };
 
-    // Local mutates write shared IDB and apply state on main; push/sync goes to worker.
+    // Local mutates archive msgs and patch mem. The worker writes pages.
     this.local = new SyncClient(
       clock,
       state,
@@ -182,18 +191,18 @@ export class WorkerClient implements IClient<URL> {
       undefined,
       undefined,
       () => {
+        void this.enqueue(runDrain);
         this.scheduledSync.schedule();
       },
+      true,
     );
     this.insertBlob = this.local.insertBlob.bind(this.local);
     this.updateBlob = this.local.updateBlob.bind(this.local);
     this.deleteBlob = this.local.deleteBlob.bind(this.local);
     this.readBlob = this.local.readBlob.bind(this.local);
 
-    // Local apply enqueues uploads on the shared store and emits local.xferState.
-    // The UI listens to this façade; without forwarding, offline writes never
-    // update pending counts (worker only posts xferState after successful
-    // peek/push/pull, which never runs while disconnected).
+    // Import progress is emitted here. Upload counts follow the worker: drain
+    // enqueues them and posts xferState, including while disconnected.
     this.local.xferState.listen((state) => {
       const phase = state.progress.phase;
       // Import runs here. Other phases stay the worker's.
@@ -388,14 +397,20 @@ export class WorkerClient implements IClient<URL> {
         return;
       }
       case "dirty": {
-        // Worker wrote durable EntDB; cache pulls those eids, notifies types.
-        dipLog("worker dirty", { eids: msg.eids.length });
-        void this.state.refresh(msg.eids.map(entityIDFromBytes));
+        // Worker wrote these pages; cache installs them, then pulls the eids.
+        dipLog("worker dirty", {
+          eids: msg.eids.length,
+          pages: msg.pages.length,
+        });
+        void this.state.refresh(
+          msg.eids.map(entityIDFromBytes),
+          msg.pages,
+        );
         return;
       }
       case "wiped": {
-        // Worker cleared stores; refresh subscribers (clear is idempotent on IDB).
-        void this.state.clear();
+        // The worker already wrote the empty image. Install those pages only.
+        void onWiped(this.state, msg.pages);
         return;
       }
       case "reply": {
@@ -830,4 +845,23 @@ function isReconcileReport(v: unknown): v is ReconcileReport {
 
 function entityIDFromBytes(bytes: Uint8Array): EntityID {
   return bytes as EntityID;
+}
+
+// onWiped refreshes main after the worker wiped EntDB.
+// pages are the ids that wipe wrote. clear() would write the file again.
+function onWiped(
+  state: IStateManager,
+  pages: readonly number[],
+): Promise<Status> {
+  if (hasPeerClear(state)) return state.peerClear(pages);
+  return state.clear();
+}
+
+// hasPeerClear is the main StateManager wired to CachedEntDB.
+function hasPeerClear(
+  state: IStateManager,
+): state is IStateManager & {
+  peerClear: (pages: readonly number[]) => Promise<Status>;
+} {
+  return "peerClear" in state;
 }

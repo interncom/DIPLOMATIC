@@ -26,9 +26,10 @@ export function entStateManager(edb: IEntDB): StateManager {
       undefined,
       {
         cacheDriven: true,
-        peerIngest: async (eids) => {
-          await edb.ingestFromDurable(eids);
+        peerIngest: async (eids, pages) => {
+          await edb.ingestFromDurable(eids, pages);
         },
+        peerDrop: (pages) => edb.peerClear(pages),
       },
     );
     edb.subscribe((types) => sm.notify(types));

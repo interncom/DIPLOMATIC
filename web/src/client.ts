@@ -168,6 +168,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
      * instead of running sync on this client. Use to hand off push to the worker.
      */
     private onScheduleSync?: () => void,
+    // peerApply leaves msgs pending. The worker marks them and enqueues uploads.
+    private peerApply = false,
   ) {
     this.maxPushBytes = maxPushBytes;
     this.maxPullBytes = maxPullBytes;
@@ -288,6 +290,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    *    archive / persist / markApplied must not delay the list.
    * 2) Serialize archive (messages.add) + await apply + markApplied on
    *    applyChain (crash between archive and mark → drainApplyQueue).
+   *    peerApply skips the mark and the upload queue. The worker drain does both.
    * 3) Upload queue.
    * Awaiting apply before archive, or waiting on applyChain before kicking
    * apply, makes the UI wait on IndexedDB.
@@ -348,6 +351,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     dipLog("doApply await persist");
     const stats = await applyP;
     dipLog("doApply persist done");
+    if (this.peerApply) {
+      if (options.triggerUpload) this.scheduleSync();
+      return stats;
+    }
     await this.markApplyStats(hashes, stats);
 
     // Upload only after successful (or no-op) exec for each hash.

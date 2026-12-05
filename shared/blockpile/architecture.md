@@ -118,3 +118,49 @@ so a tag key is 16 bytes and a full tag leaf holds 185 keys.
 | type   | 999,999   | 5,724  | 23,445,504  |
 | tag    | 62,500    | 343    | 1,404,928   |
 | header |           | 1      | 4,096       |
+
+## Web copies
+
+The browser keeps the page file in IndexedDB. The sync worker is the only
+writer. The main thread keeps a memory cache and a read-only image of those
+pages.
+
+`PageIDB` (`web/src/entdb/pages.ts`) is the file. The database is
+`treeEntsName`, `${ents}-tree`. Schema version 3. Store `pages` holds one
+4096-byte page per id. Upgrade deletes a `log` store left by an older schema.
+`open` cursors every page once into a private `BufIO`. The page keys are the
+contiguous ids `0, 1, …`, and each value is `pageBytes`.
+
+The worker opens with `openEntDB({ cache: false })` and applies the message
+archive. That archive is the op log: main inserts each msg as `APLD_PENDING`,
+patches mem, and posts `drain`. It does not mark the msg applied and it does not
+write a page. The worker's `drain` applies pending msgs, marks them, and
+enqueues uploads. A debounced `sync` still runs for the network.
+
+Main's `CachedEntDB` is opened with `persist` false. `apply` patches mem and
+returns. `clear` drops mem. A client with no worker passes `persist: true` and
+is the only writer of its file.
+
+`TreeDB.flush` dirties page 0 on every call, so the page count and the roots
+travel with the commit, plus any tree page the B+ trees rewrote. `taken` returns
+those page ids once. The worker posts them. `dirty` carries the eids and those
+ids. A `NoChange` eid is included so main reloads the row the tree kept. `wiped`
+carries the ids `clear` wrote.
+
+`TreeEntDB.pull` loads those ids with one `get` each and installs them.
+`BufIO.place` copies them into the existing image and resizes the buffer to
+`count * pageBytes`. `Pager.place` replaces the cache slot and leaves it clean.
+Page 0 is placed first: it sets the count and drops cached pages past that
+count. `TreeDB.place` then reopens the four roots from the meta. Each `Btree`
+holds its root id, so new page bytes alone miss a root split.
+
+`checksum` walks that in-memory tree, live ents and tombstones. It matches the
+file after the dirty pages are installed. A warmed type's count and list come
+from mem, so a local edit shows before the worker commits.
+
+A `dirty` message runs `ingestFromDurable`: `pull`, then `getRow` those eids
+into mem. One eid leaves `warmed` set. A `wiped` message runs `peerClear`:
+`pull`, then drop mem and `warmed`. A local wipe asks the worker to `clear`. The
+worker writes the empty image and posts `wiped`. Main installs those pages and
+does not write. A failed worker commit leaves the page rows as they were and
+reopens that image. The commit itself writes the dirty pages.

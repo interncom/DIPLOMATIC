@@ -6,13 +6,17 @@ import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";
 
 const pageStore = "pages";
+const logStore = "log";
 
 // pageIdbVersion is the schema of this database. It does not match EntIDB.
-const pageIdbVersion = 1;
+const pageIdbVersion = 3;
 
-// PageStore is the pager file. read loads it. write commits one flush.
+// PageStore is the pager file. read loads it. readSome loads named pages.
 export interface PageStore {
   read(): Promise<ValStat<Uint8Array | undefined>>;
+  readSome(
+    ids: readonly number[],
+  ): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
   write(
     count: number,
     pages: ReadonlyArray<readonly [number, Uint8Array]>,
@@ -20,7 +24,7 @@ export interface PageStore {
   close(): void;
 }
 
-// PageIDB is the IndexedDB page file. A commit is one transaction.
+// PageIDB is the IndexedDB page file. One transaction writes one commit.
 export class PageIDB implements PageStore {
   #count = 0;
 
@@ -86,6 +90,57 @@ export class PageIDB implements PageStore {
     });
   }
 
+  // readSome loads ids. A missing page is InvalidMessage. It does not scan.
+  readSome(
+    ids: readonly number[],
+  ): Promise<ValStat<Array<readonly [number, Uint8Array]>>> {
+    for (const id of ids) {
+      if (!Number.isInteger(id) || id < 0) {
+        return Promise.resolve(err(Status.InvalidMessage));
+      }
+    }
+    let tx: IDBTransaction;
+    try {
+      tx = this.db.transaction(pageStore, "readonly");
+    } catch {
+      return Promise.resolve(err(Status.DatabaseError));
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (
+        res: ValStat<Array<readonly [number, Uint8Array]>>,
+      ) => {
+        if (done) return;
+        done = true;
+        resolve(res);
+      };
+      if (ids.length === 0) {
+        finish(ok([]));
+        return;
+      }
+      const store = tx.objectStore(pageStore);
+      const pages: Array<readonly [number, Uint8Array]> = [];
+      let left = ids.length;
+      let bad = false;
+      tx.onerror = () => finish(err(Status.DatabaseError));
+      for (const id of ids) {
+        const req = store.get(id);
+        req.onerror = () => {
+          bad = true;
+        };
+        req.onsuccess = () => {
+          const page = copyPage(req.result);
+          if (page === undefined) bad = true;
+          else pages.push([id, page]);
+          left -= 1;
+          if (left > 0) return;
+          if (bad) finish(err(Status.InvalidMessage));
+          else finish(ok(pages));
+        };
+      }
+    });
+  }
+
   // write puts pages and deletes ids at or past count, in one transaction.
   write(
     count: number,
@@ -140,10 +195,13 @@ export class PageIDB implements PageStore {
   }
 }
 
-// upgradePages creates the out-of-line page store.
+// upgradePages creates the page store. A commit log from an older schema is dropped.
 function upgradePages(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains(pageStore)) {
     db.createObjectStore(pageStore);
+  }
+  if (db.objectStoreNames.contains(logStore)) {
+    db.deleteObjectStore(logStore);
   }
 }
 
@@ -162,6 +220,11 @@ function pageOf(
   next: number,
 ): Uint8Array | undefined {
   if (key !== next) return undefined;
+  return copyPage(value);
+}
+
+// copyPage copies one full page. IndexedDB may reuse the value buffer.
+function copyPage(value: unknown): Uint8Array | undefined {
   let bytes: Uint8Array | undefined;
   if (value instanceof Uint8Array && value.byteLength === pageBytes) {
     bytes = value;
@@ -169,8 +232,6 @@ function pageOf(
     bytes = new Uint8Array(value);
   }
   if (bytes === undefined) return undefined;
-
-  // Copy before the cursor moves. IndexedDB may reuse the value buffer.
   const copy = new Uint8Array(pageBytes);
   copy.set(bytes);
   return copy;

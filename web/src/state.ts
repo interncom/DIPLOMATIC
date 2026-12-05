@@ -45,7 +45,10 @@ export function msgToOp(msg: IMessage): ValStat<IOp> {
   return ok(op);
 }
 
-type PeerIngestFn = (eids: Iterable<EntityID>) => Promise<void>;
+type PeerIngestFn = (
+  eids: Iterable<EntityID>,
+  pages?: readonly number[],
+) => Promise<void>;
 
 // StateManager emits events named by the op type which has just been updated.
 export class StateManager implements IStateManager {
@@ -60,23 +63,27 @@ export class StateManager implements IStateManager {
    */
   private cacheDriven: boolean;
   private peerIngest: PeerIngestFn | undefined;
+  /** Drops mem after a peer wipe. Unset means clear() is the wipe. */
+  private peerDrop: ((pages: readonly number[]) => Promise<Status>) | undefined;
 
   constructor(
     public applier: Applier,
     clearer: () => Promise<Status>,
     /**
-     * Called with eids that successfully applied (e.g. worker posts dirty).
+     * Called with eids to refresh (Success and NoChange). The worker posts these.
      */
     onDirtyEids?: (eids: EntityID[]) => void,
     opts?: {
       cacheDriven?: boolean;
       peerIngest?: PeerIngestFn;
+      peerDrop?: (pages: readonly number[]) => Promise<Status>;
     },
   ) {
     this.clearer = clearer;
     this.onDirtyEids = onDirtyEids;
     this.cacheDriven = opts?.cacheDriven ?? false;
     this.peerIngest = opts?.peerIngest;
+    this.peerDrop = opts?.peerDrop;
   }
 
   apply = async (msgs: IMessage[]) => {
@@ -133,6 +140,16 @@ export class StateManager implements IStateManager {
     return stat;
   };
 
+  // peerClear drops local cache after a peer already wiped durable state.
+  // pages are the ids that wipe wrote. It does not write.
+  peerClear = async (pages: readonly number[] = []): Promise<Status> => {
+    if (this.peerDrop === undefined) return this.clear();
+    const stat = await this.peerDrop(pages);
+    if (stat !== Status.Success) return stat;
+    this.emitter.emitAll(null);
+    return stat;
+  };
+
   /** Notify type subscribers without applying msgs. */
   notify = (types: Iterable<string>) => {
     for (const type of types) {
@@ -144,9 +161,9 @@ export class StateManager implements IStateManager {
    * Peer (e.g. sync worker) updated durable EntDB for these eids.
    * Cache pulls those rows; apps still hear type-level events via subscribe.
    */
-  refresh = async (eids: Iterable<EntityID>) => {
+  refresh = async (eids: Iterable<EntityID>, pages?: readonly number[]) => {
     if (this.peerIngest) {
-      await this.peerIngest(eids);
+      await this.peerIngest(eids, pages);
       return;
     }
     // No cache: cannot map eid→type cheaply; callers without cache should

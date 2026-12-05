@@ -430,7 +430,10 @@ export interface IStateManager {
    * With CachedEntDB: pull those eids from durable; type-level UI notifies
    * fire only if mem changed.
    */
-  refresh: (eids: Iterable<EntityID>) => Promise<void>;
+  refresh: (
+    eids: Iterable<EntityID>,
+    pages?: readonly number[],
+  ) => Promise<void>;
   on: (type: string, listener: () => void) => void;
   off: (type: string, listener: () => void) => void;
 }

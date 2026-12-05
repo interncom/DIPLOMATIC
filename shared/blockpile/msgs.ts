@@ -30,8 +30,8 @@ const nTrees = 4;
 // nextOff is the next message row id. The first id is 1.
 const nextOff = nTrees * 4;
 
-// genOff is the commit count, after the next row id.
-const genOff = nextOff + 4;
+// msgGenOff is the commit count in the message meta, after the next row id.
+export const msgGenOff = nextOff + 4;
 
 // idKey is the shared 4-byte row id. Callers copy it out before the next write.
 const idKey = new Uint8Array(4);
@@ -69,7 +69,7 @@ export class Msgs {
   static open(io: PageIO, seal: PageSeal): ValStat<Msgs> {
     return openDb(io, seal, (pager) => {
       const meta = pager.meta();
-      if (meta === undefined || meta.byteLength < genOff + 4) {
+      if (meta === undefined || meta.byteLength < msgGenOff + 4) {
         return err(Status.InvalidMessage);
       }
       const next = readU32(meta, nextOff);
@@ -97,7 +97,7 @@ export class Msgs {
           Btree.open(pager, hash),
           Btree.open(pager, eid),
           Btree.open(pager, apld),
-          readU32(meta, genOff),
+          readU32(meta, msgGenOff),
           next,
         ),
       );
@@ -120,7 +120,7 @@ export class Msgs {
     putU32(meta, 8, this.eid.root);
     putU32(meta, 12, this.apld.root);
     putU32(meta, nextOff, this.next);
-    putU32(meta, genOff, gen);
+    putU32(meta, msgGenOff, gen);
     this.pager.dirty(0);
     const st = this.pager.flush();
     if (st !== Status.Success) return st;

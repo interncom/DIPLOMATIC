@@ -31,6 +31,16 @@ export function treeEntsName(ents: string): string {
   return `${ents}-tree`;
 }
 
+// treeDataName is the TreeDB page file for a catalog data name.
+export function treeDataName(data: string): string {
+  return `${data}-tree`;
+}
+
+// treeMetaName is the TreeDB page file for the account catalog.
+export function treeMetaName(): string {
+  return `${META_DB_NAME}-tree`;
+}
+
 // Fills acct and data. An existing data name is kept.
 export function placeAccount(
   acct: string | undefined,

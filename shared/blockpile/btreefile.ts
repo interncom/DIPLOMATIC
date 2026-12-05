@@ -8,7 +8,9 @@ import { Pager } from "./pager.ts";
 import { spillPut, spillTake } from "./spill.ts";
 
 const rootOff = 0;
-const genOff = 4;
+
+// fileGenOff is the commit count in a one-tree file, after the root.
+export const fileGenOff = 4;
 
 // BtreeFile opens, flushes, and replaces the single tree in a pager.
 export class BtreeFile {
@@ -29,13 +31,13 @@ export class BtreeFile {
   // open returns the tree flush stored. A root of 0 is InvalidMessage.
   static open(pager: Pager): ValStat<BtreeFile> {
     const meta = pager.meta();
-    if (meta === undefined || meta.byteLength < genOff + 4) {
+    if (meta === undefined || meta.byteLength < fileGenOff + 4) {
       return err(Status.InvalidMessage);
     }
     const root = readU32(meta, rootOff);
     if (root === 0 || root >= pager.count) return err(Status.InvalidMessage);
     return ok(
-      new BtreeFile(pager, Btree.open(pager, root), readU32(meta, genOff)),
+      new BtreeFile(pager, Btree.open(pager, root), readU32(meta, fileGenOff)),
     );
   }
 
@@ -56,7 +58,7 @@ export class BtreeFile {
     const gen = this.commit + 1;
     if (gen > 0xffffffff) return Status.DatabaseError;
     putU32(meta, rootOff, this.tree.root);
-    putU32(meta, genOff, gen);
+    putU32(meta, fileGenOff, gen);
     this.pager.dirty(0);
     const st = this.pager.flush();
     if (st !== Status.Success) return st;

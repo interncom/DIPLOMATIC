@@ -185,10 +185,15 @@ reopens that image. The commit itself writes the dirty pages.
 ## Protocol tables
 
 Each protocol table is its own pager, separate from the ent file and from the
-others. Wiping one file leaves the rest. The message indexes share a pager
-because they name rows of that one table. Hosts, cursors, uploads, downloads,
-and realms are one tree each. A small file's meta is the root, then the commit
-count. The message file is:
+others. Wiping one file leaves the rest. The browser keeps those files in
+IndexedDB. `treeDataName` is `${data}-tree`: one database, one object store per
+table (`msgs`, `hosts`, `seqs`, `ups`, `dns`, `realms`). `treeMetaName` is
+`meta-tree`, the catalog pager. A commit reads page 0, reloads the file when its
+commit count moved, mutates, and writes the dirty pages in that same
+transaction, so the main thread and the worker do not tear a pager. The message
+indexes share a pager because they name rows of that one table. Hosts, cursors,
+uploads, downloads, and realms are one tree each. A small file's meta is the
+root, then the commit count. The message file is:
 
 ```
 u32 row root

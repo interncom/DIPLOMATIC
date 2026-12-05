@@ -10,13 +10,11 @@ import {
   IUploadQueue,
 } from "../../types";
 import type { IRealmStore } from "../realm";
+import { PageSeal } from "../../shared/blockpile/pageseal";
+import { openTreeAccount } from "../tree/acct";
+import { DataTree, openDataTree } from "../tree/data";
 import { IDBAccountStore } from "./account";
-import { IDBDownloadQueue } from "./dnlds";
-import { IDBHostStore } from "./hosts";
-import { openDataDB, openMetaDB } from "./migrate";
-import { IDBMessageStore } from "./msgs";
-import { IDBRealmStore } from "./realms";
-import { IDBUploadQueue } from "./uplds";
+import { treeDataName } from "./names";
 export const ACCOUNTS_TABLE = "accounts";
 export const HOSTS_TABLE = "hosts";
 /** Host-realm cursors. Key is host, realm label, realm index. */
@@ -42,14 +40,14 @@ type Tables = {
   messages: IMessageStore;
 };
 
-// Protocol stores for one open data database.
-function openTables(db: IDBDatabase, crypto: ICrypto): Tables {
+// treeTables is the protocol stores on one data-tree.
+function treeTables(tree: DataTree): Tables {
   return {
-    realms: new IDBRealmStore(db),
-    hosts: new IDBHostStore(db),
-    uploads: new IDBUploadQueue(db),
-    downloads: new IDBDownloadQueue(db),
-    messages: new IDBMessageStore(db, crypto),
+    realms: tree.realms,
+    hosts: tree.hosts,
+    uploads: tree.uploads,
+    downloads: tree.downloads,
+    messages: tree.messages,
   };
 }
 
@@ -148,7 +146,7 @@ export class IDBStore implements IStore<URL> {
   uploads: IUploadQueue;
   downloads: IDownloadQueue;
   messages: IMessageStore;
-  #db: IDBDatabase | undefined;
+  #tree: DataTree | undefined;
   #crypto: ICrypto;
   #lookup: ((label: string) => Promise<string | undefined>) | undefined;
 
@@ -156,7 +154,7 @@ export class IDBStore implements IStore<URL> {
     account: IAccountStore,
     crypto: ICrypto,
     lookup?: (label: string) => Promise<string | undefined>,
-    db?: IDBDatabase,
+    tree?: DataTree,
   ) {
     this.account = account;
     this.#crypto = crypto;
@@ -167,27 +165,27 @@ export class IDBStore implements IStore<URL> {
     this.uploads = idle.uploads;
     this.downloads = idle.downloads;
     this.messages = idle.messages;
-    if (db !== undefined) this.#mount(db);
+    if (tree !== undefined) this.#mount(tree);
   }
 
-  // Points the protocol stores at `db` and closes the previous connection.
-  #mount(db: IDBDatabase) {
-    const prev = this.#db;
-    this.#db = db;
-    db.onversionchange = () => {
-      if (this.#db !== db) return;
+  // Points the protocol stores at `tree` and closes the previous connection.
+  #mount(tree: DataTree) {
+    const prev = this.#tree;
+    this.#tree = tree;
+    tree.noteVersion(() => {
+      if (this.#tree !== tree) return;
       this.#drop();
-    };
-    this.#use(openTables(db, this.#crypto));
-    if (prev !== undefined && prev !== db) prev.close();
+    });
+    this.#use(treeTables(tree));
+    if (prev !== undefined && prev !== tree) prev.close();
   }
 
-  // Closes the open data database and serves empty protocol stores.
+  // Closes the open data tree and serves empty protocol stores.
   #drop() {
-    const db = this.#db;
-    this.#db = undefined;
+    const tree = this.#tree;
+    this.#tree = undefined;
     this.#use(idleTables());
-    if (db !== undefined) db.close();
+    if (tree !== undefined) tree.close();
   }
 
   // Installs one set of protocol stores.
@@ -199,16 +197,21 @@ export class IDBStore implements IStore<URL> {
     this.messages = tables.messages;
   }
 
-  // Opens this account's protocol database. A worker store is already open.
+  // Opens this account's protocol tree. A worker store is already open.
   async bind(label: string): Promise<Status> {
     if (this.#lookup === undefined) {
-      return this.#db === undefined ? Status.NotFound : Status.Success;
+      return this.#tree === undefined ? Status.NotFound : Status.Success;
     }
     const data = await this.#lookup(label);
     if (data === undefined) return Status.NotFound;
-    if (this.#db !== undefined && this.#db.name === data) return Status.Success;
-    const db = await openDataDB(data);
-    this.#mount(db);
+    const name = treeDataName(data);
+    if (this.#tree !== undefined && this.#tree.name === name) {
+      return Status.Success;
+    }
+    const [tree, st] = await openDataTree(name, this.#crypto, new PageSeal());
+    if (st !== Status.Success) return st;
+    if (tree === undefined) return Status.DatabaseError;
+    this.#mount(tree);
     return Status.Success;
   }
 
@@ -244,8 +247,10 @@ export class IDBStore implements IStore<URL> {
 // Opens the catalog and, when the default account already has one, its data.
 export async function openIDBStore(crypto: ICrypto) {
   await persistBestEffort();
-  const meta = await openMetaDB();
-  const account = new IDBAccountStore(meta, crypto);
+  const [account, st] = await openTreeAccount(crypto);
+  if (st !== Status.Success || account === undefined) {
+    throw new Error("[DIPLOMATIC] meta-tree open failed");
+  }
   const store = new IDBStore(
     account,
     crypto,
@@ -257,19 +262,26 @@ export async function openIDBStore(crypto: ICrypto) {
   return store;
 }
 
-// Worker protocol database. The catalog stays on the main thread.
+// Worker protocol tree. The catalog stays on the main thread.
 export async function openBoundStore(
   crypto: ICrypto,
   data: string,
 ): Promise<IDBStore> {
-  const db = await openDataDB(data);
+  const [tree, st] = await openDataTree(
+    treeDataName(data),
+    crypto,
+    new PageSeal(),
+  );
+  if (st !== Status.Success || tree === undefined) {
+    throw new Error("[DIPLOMATIC] data-tree open failed");
+  }
   const account: IAccountStore = {
     async save() {
       return err(Status.InvalidParam);
     },
     async wipe() {},
   };
-  return new IDBStore(account, crypto, undefined, db);
+  return new IDBStore(account, crypto, undefined, tree);
 }
 
 async function persistBestEffort() {

@@ -11,9 +11,11 @@ import { openDb, type PageIO, Pager } from "./pager.ts";
 import { PageSeal } from "./pageseal.ts";
 import { spillPut, spillTake } from "./spill.ts";
 
-// acctRootOff is the accounts tree root. acctGenOff is the commit count.
+// acctRootOff is the accounts tree root.
 const acctRootOff = 0;
-const acctGenOff = 4;
+
+// acctGenOff is the commit count in the catalog meta, after the root.
+export const acctGenOff = 4;
 
 // nameMaxLen is the longest acct, data, or ents name, in bytes.
 const nameMaxLen = 128;

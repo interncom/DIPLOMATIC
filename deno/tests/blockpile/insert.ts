@@ -1,4 +1,4 @@
-// Times one durable insert of a new note into a million-ent TreeDB and SQLite.
+// Times one durable insert of a new note into a million-ent Ents and SQLite.
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { makeEID } from "../../../shared/codecs/eid.ts";
@@ -6,8 +6,8 @@ import { IEntRecord } from "../../../shared/codecs/ent.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { ValStat } from "../../../shared/valstat.ts";
-import { PageSeal } from "../../../shared/blockpile/pageseal.ts";
-import { TreeDB } from "../../../shared/blockpile/treedb.ts";
+import { PageSeal } from "../../../shared/blockpile/btree/pageseal.ts";
+import { Ents } from "../../../shared/blockpile/dbs/ents.ts";
 import { openPageFile } from "../../src/storage/pagefile.ts";
 
 const root = "/home/rdr/.cache/diplomatic-pile-bench/insert";
@@ -188,16 +188,16 @@ function buildSql(): void {
   db.close();
 }
 
-// createTree creates an empty TreeDB.
-async function createTree(): Promise<TreeDB> {
+// createTree creates an empty Ents.
+async function createTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await TreeDB.create(io, new PageSeal()), "tree");
+  return take(await Ents.create(io, new PageSeal()), "tree");
 }
 
-// openTree opens the TreeDB written by buildTree.
-async function openTree(): Promise<TreeDB> {
+// openTree opens the Ents written by buildTree.
+async function openTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await TreeDB.open(io, new PageSeal()), "tree");
+  return take(await Ents.open(io, new PageSeal()), "tree");
 }
 
 // buildTree writes the fixture, including the tombstone at index 2.
@@ -223,7 +223,7 @@ async function buildTree(): Promise<void> {
 }
 
 // checkTree reads back insert n.
-async function checkTree(trees: TreeDB, n: number): Promise<void> {
+async function checkTree(trees: Ents, n: number): Promise<void> {
   const row = rowAt(n);
   const [ent, st] = await trees.get(row.eid);
   if (st !== Status.Success || ent === undefined) throw new Error("get");
@@ -235,7 +235,7 @@ async function checkTree(trees: TreeDB, n: number): Promise<void> {
 }
 
 // treePut times put and flush of insert n. The caller checks it afterward.
-async function treePut(trees: TreeDB, n: number): Promise<number> {
+async function treePut(trees: Ents, n: number): Promise<number> {
   const t0 = performance.now();
   if (await trees.put(rowAt(n)) !== Status.Success) throw new Error("put");
   if (await trees.flush() !== Status.Success) throw new Error("flush");

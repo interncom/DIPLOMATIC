@@ -1,8 +1,8 @@
 // realmrow encodes one realm counter. The label is the key.
 
-import { Decoder, Encoder } from "../codec.ts";
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Decoder, Encoder } from "../../codec.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { numMaxLen, u32ok } from "./tabkey.ts";
 
 // priorMaxNum is the most older realm indexes one row holds.

@@ -1,16 +1,16 @@
-// TreeDB stores ents in one pager, ordered by row id, with eid, type, and tag indexes.
+// Ents stores ents in one pager, ordered by row id, with eid, type, and tag indexes.
 
-import { Decoder } from "../codec.ts";
-import { encodeEntRow, entRowCodec, IEntRecord } from "../codecs/ent.ts";
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { headBytes } from "./btreenode.ts";
-import { putBE, putU32, readBE, readTime, readU32 } from "./bytes.ts";
-import { Btree } from "./btree.ts";
+import { Decoder } from "../../codec.ts";
+import { encodeEntRow, entRowCodec, IEntRecord } from "../../codecs/ent.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { headBytes } from "../btree/btreenode.ts";
+import { putBE, putU32, readBE, readTime, readU32 } from "../btree/bytes.ts";
+import { Btree } from "../btree/btree.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
-import { openDb, pageBytes, type PageIO, Pager } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
+import { openDb, pageBytes, type PageIO, Pager } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
 
 // metaGenOff is the commit count, after the roots and the next row id.
 export const metaGenOff = 20;
@@ -63,8 +63,8 @@ function rootsOf(pager: Pager, meta: Uint8Array): ValStat<Roots> {
   return ok({ row, eid, typ, tag, next, gen });
 }
 
-// TreeDB is the row tree plus eid, type, and tag indexes, in one pager.
-export class TreeDB {
+// Ents is the row tree plus eid, type, and tag indexes, in one pager.
+export class Ents {
   // pres means the order-key prefix of a type or tag already indexed.
   #pres = new Map<string, Uint8Array>();
 
@@ -81,7 +81,7 @@ export class TreeDB {
   ) {}
 
   // create allocates an empty row tree and empty eid, type, and tag indexes.
-  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<TreeDB>> {
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Ents>> {
     return openDb(io, seal, async (pager) => {
       const [row, rs] = await Btree.create(pager);
       if (rs !== Status.Success) return err(rs);
@@ -91,19 +91,19 @@ export class TreeDB {
       if (ts !== Status.Success) return err(ts);
       const [tag, gs] = await Btree.create(pager);
       if (gs !== Status.Success) return err(gs);
-      return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
+      return ok(new Ents(pager, row, eid, typ, tag, 1, 0));
     });
   }
 
   // open returns the trees whose roots were stored by flush.
-  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<TreeDB>> {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Ents>> {
     return openDb(io, seal, async (pager) => {
       const meta = pager.meta();
       if (meta === undefined) return err(Status.InvalidMessage);
       const [roots, st] = rootsOf(pager, meta);
       if (st !== Status.Success) return err(st);
       return ok(
-        new TreeDB(
+        new Ents(
           pager,
           Btree.open(pager, roots.row),
           Btree.open(pager, roots.eid),

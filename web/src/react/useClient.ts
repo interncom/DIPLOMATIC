@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { openEntDB } from "../entdb/cached";
-import { PageSeal } from "../shared/blockpile/pageseal";
+import { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { entStateManager } from "../entdb/entdb";
 import { openDiplomaticClient } from "../openClient";
 import { Clock, IClock } from "../shared/clock";

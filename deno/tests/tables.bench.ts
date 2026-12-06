@@ -1,9 +1,9 @@
 // Benchmarks archive put and get for 512-byte and 1KiB messages, and for 5MiB and 10MiB bodies.
 
-import { type PageIO } from "../../shared/blockpile/pager.ts";
-import { PageSeal } from "../../shared/blockpile/pageseal.ts";
-import { Msgs } from "../../shared/blockpile/msgs.ts";
-import { apldPending, type MsgRow } from "../../shared/blockpile/msgrow.ts";
+import { type PageIO } from "../../shared/blockpile/btree/pager.ts";
+import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { Msgs } from "../../shared/blockpile/dbs/msgs.ts";
+import { apldPending, type MsgRow } from "../../shared/blockpile/dbs/msgrow.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 

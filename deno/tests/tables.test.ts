@@ -1,24 +1,24 @@
 // Protocol tables and the account catalog round-trip through a pager.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { Accounts, type AcctRow } from "../../shared/blockpile/accounts.ts";
-import { type PageIO } from "../../shared/blockpile/pager.ts";
-import { PageSeal } from "../../shared/blockpile/pageseal.ts";
-import { Dns } from "../../shared/blockpile/dns.ts";
-import { type DnRow } from "../../shared/blockpile/dnrow.ts";
-import { Hosts } from "../../shared/blockpile/hosts.ts";
-import { type HostRow } from "../../shared/blockpile/hostrow.ts";
-import { Msgs } from "../../shared/blockpile/msgs.ts";
+import { Accounts, type AcctRow } from "../../shared/blockpile/dbs/accounts.ts";
+import { type PageIO } from "../../shared/blockpile/btree/pager.ts";
+import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { Dns } from "../../shared/blockpile/dbs/dns.ts";
+import { type DnRow } from "../../shared/blockpile/dbs/dnrow.ts";
+import { Hosts } from "../../shared/blockpile/dbs/hosts.ts";
+import { type HostRow } from "../../shared/blockpile/dbs/hostrow.ts";
+import { Msgs } from "../../shared/blockpile/dbs/msgs.ts";
 import {
   apldApplied,
   apldError,
   apldPending,
   type MsgRow,
-} from "../../shared/blockpile/msgrow.ts";
-import { Realms } from "../../shared/blockpile/realms.ts";
-import { Seqs } from "../../shared/blockpile/seqs.ts";
-import { Ups } from "../../shared/blockpile/ups.ts";
-import { TreeDB } from "../../shared/blockpile/treedb.ts";
+} from "../../shared/blockpile/dbs/msgrow.ts";
+import { Realms } from "../../shared/blockpile/dbs/realms.ts";
+import { Seqs } from "../../shared/blockpile/dbs/seqs.ts";
+import { Ups } from "../../shared/blockpile/dbs/ups.ts";
+import { Ents } from "../../shared/blockpile/dbs/ents.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
@@ -308,7 +308,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", async () => {
 
 Deno.test("wiping messages leaves realms and the ent file", async () => {
   const ents = new MemIO();
-  const [tree, tst] = await TreeDB.create(ents, plain);
+  const [tree, tst] = await Ents.create(ents, plain);
   if (tst !== Status.Success) throw new Error("tree");
   assertEquals(await tree.flush(), Status.Success);
   const before = ents.buf.slice();

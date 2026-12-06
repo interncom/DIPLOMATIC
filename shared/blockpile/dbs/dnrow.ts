@@ -1,8 +1,8 @@
 // dnrow encodes one queued download. The host, realm, and seq are the key.
 
-import { Decoder, Encoder } from "../codec.ts";
-import { hashBytes, Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Decoder, Encoder } from "../../codec.ts";
+import { hashBytes, Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { type DnKey, eidMaxLen, numMaxLen, safe, typMaxLen } from "./tabkey.ts";
 
 // headEncMaxLen is the longest encoded download head, in bytes.

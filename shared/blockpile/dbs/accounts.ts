@@ -1,15 +1,15 @@
 // Accounts is the catalog pager. One row per account, keyed by label.
 
-import { Decoder, Encoder } from "../codec.ts";
-import { hashBytes, Status } from "../consts.ts";
-import { SEALED_MASTER_KEY_LEN } from "../seed.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { putU32, readU32 } from "./bytes.ts";
-import { Btree } from "./btree.ts";
+import { Decoder, Encoder } from "../../codec.ts";
+import { hashBytes, Status } from "../../consts.ts";
+import { SEALED_MASTER_KEY_LEN } from "../../seed.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { putU32, readU32 } from "../btree/bytes.ts";
+import { Btree } from "../btree/btree.ts";
 import { textPrefix } from "./indexes.ts";
-import { openDb, type PageIO, Pager } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
-import { spillPut, spillTake } from "./spill.ts";
+import { openDb, type PageIO, Pager } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
+import { spillPut, spillTake } from "../btree/spill.ts";
 
 // acctRootOff is the accounts tree root.
 const acctRootOff = 0;

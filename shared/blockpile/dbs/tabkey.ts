@@ -1,8 +1,8 @@
 // tabkey builds the byte keys for hosts, cursors, and queues.
 
-import { hashBytes, Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { putBE, putTime, readBE, readTime } from "./bytes.ts";
+import { hashBytes, Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { putBE, putTime, readBE, readTime } from "../btree/bytes.ts";
 import { textPrefix } from "./indexes.ts";
 
 // numMaxLen is the longest varint for a safe integer, in bytes.

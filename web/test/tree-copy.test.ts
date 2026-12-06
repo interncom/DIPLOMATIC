@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { btob64, btoh } from "../src/shared/binary";
 import { makeEID } from "../src/shared/codecs/eid";
 import crypto from "../src/crypto";
-import { PageSeal } from "../src/shared/blockpile/pageseal";
+import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Status } from "../src/shared/consts";
 import { copyFrom } from "../src/stores/tree/copy";
 import { DataTree } from "../src/stores/tree/data";

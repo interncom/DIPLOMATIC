@@ -1,10 +1,10 @@
-// Times one ent, and the first frame of 50, from a million-row TreeDB and SQLite.
+// Times one ent, and the first frame of 50, from a million-row Ents and SQLite.
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { Decoder } from "../../../shared/codec.ts";
-import { Ent } from "../../../shared/blockpile/ent.ts";
-import { PageSeal } from "../../../shared/blockpile/pageseal.ts";
-import { TreeDB } from "../../../shared/blockpile/treedb.ts";
+import { Ent } from "../../../shared/blockpile/dbs/ent.ts";
+import { PageSeal } from "../../../shared/blockpile/btree/pageseal.ts";
+import { Ents } from "../../../shared/blockpile/dbs/ents.ts";
 import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
@@ -336,7 +336,7 @@ function checkEids(ents: Ent[], idxs: number[]): void {
   }
 }
 
-// buildTree writes the fixture into a TreeDB file.
+// buildTree writes the fixture into an Ents file.
 async function buildTree(): Promise<void> {
   const db = await createTree();
   let parent: EntityID | undefined;
@@ -364,16 +364,16 @@ async function buildTree(): Promise<void> {
   db.close();
 }
 
-// createTree creates an empty TreeDB on treePath.
-async function createTree(): Promise<TreeDB> {
+// createTree creates an empty Ents on treePath.
+async function createTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await TreeDB.create(io, new PageSeal()), "tree");
+  return take(await Ents.create(io, new PageSeal()), "tree");
 }
 
-// openTree opens the TreeDB written by buildTree.
-async function openTree(): Promise<TreeDB> {
+// openTree opens the Ents written by buildTree.
+async function openTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await TreeDB.open(io, new PageSeal()), "tree");
+  return take(await Ents.open(io, new PageSeal()), "tree");
 }
 
 await Deno.remove(root, { recursive: true }).catch(() => undefined);
@@ -457,7 +457,7 @@ function sqlSamples(kind: "task" | "hot", cold: boolean): Sample[] {
 }
 
 // treeOne times one ent from the eid tree.
-async function treeOne(trees: TreeDB, eid: Uint8Array): Promise<Frame> {
+async function treeOne(trees: Ents, eid: Uint8Array): Promise<Frame> {
   const t0 = performance.now();
   const [ent, st] = await trees.get(eid);
   if (st !== Status.Success || ent === undefined) throw new Error("ent");

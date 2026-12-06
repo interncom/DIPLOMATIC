@@ -1,7 +1,7 @@
 // spill stores a value that does not fit in one B+ tree cell.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { putU16, putU32, readU16, readU32 } from "./bytes.ts";
 import { headBytes } from "./btreenode.ts";
 import { pageBytes, Pager } from "./pager.ts";

@@ -1,11 +1,11 @@
 // Ups stores the upload queue, one pager of its own.
 
-import { hashBytes, Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { BtreeFile, countAll, dropPre } from "./btreefile.ts";
+import { hashBytes, Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { BtreeFile, countAll, dropPre } from "../btree/btreefile.ts";
 import { emptyVal } from "./indexes.ts";
-import { openDb, type PageIO } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
+import { openDb, type PageIO } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
 import { labelKey, upKey } from "./tabkey.ts";
 
 // Ups queues message hashes per host. The value is empty.

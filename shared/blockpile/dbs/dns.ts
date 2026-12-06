@@ -1,12 +1,12 @@
 // Dns stores the download queue, one pager of its own.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { BtreeFile, countAll, dropPre, putCell } from "./btreefile.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { BtreeFile, countAll, dropPre, putCell } from "../btree/btreefile.ts";
 import { decodeDn, type DnRow, encodeDn } from "./dnrow.ts";
-import { openDb, type PageIO, Pager } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
-import { spillTake } from "./spill.ts";
+import { openDb, type PageIO, Pager } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
+import { spillTake } from "../btree/spill.ts";
 import { dnKey, labelKey, readDnKey } from "./tabkey.ts";
 
 // Dns queues downloads under host, realm, and seq.

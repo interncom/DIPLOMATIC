@@ -1,7 +1,7 @@
 // ent turns a stored record into an Ent.
 
-import { IEntRecord } from "../codecs/ent.ts";
-import { EntityID } from "../types.ts";
+import { IEntRecord } from "../../codecs/ent.ts";
+import { EntityID } from "../../types.ts";
 
 // Ent is one stored ent. An empty type is a tombstone.
 export type Ent = {

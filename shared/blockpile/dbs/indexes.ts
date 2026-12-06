@@ -1,6 +1,6 @@
 // indexes builds a type or tag order key from the string, the time, and the row id.
 
-import { putBE, putTime } from "./bytes.ts";
+import { putBE, putTime } from "../btree/bytes.ts";
 
 // maxKey is the longest order key, in bytes. btree rejects a longer key.
 const maxKey = 1024;

@@ -3,10 +3,10 @@
 import { describe, expect, test } from "vitest";
 import { PageIDB } from "../src/entdb/pages";
 import { bytesEqual } from "../src/shared/binary";
-import { pageBytes, type PageIO } from "../src/shared/blockpile/pager";
-import { PageSeal } from "../src/shared/blockpile/pageseal";
-import { Msgs } from "../src/shared/blockpile/msgs";
-import { apldPending, type MsgRow } from "../src/shared/blockpile/msgrow";
+import { pageBytes, type PageIO } from "../src/shared/blockpile/btree/pager";
+import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { Msgs } from "../src/shared/blockpile/dbs/msgs";
+import { apldPending, type MsgRow } from "../src/shared/blockpile/dbs/msgrow";
 import { hashBytes, Status } from "../src/shared/consts";
 import { err, ok, type ValStat } from "../src/shared/valstat";
 

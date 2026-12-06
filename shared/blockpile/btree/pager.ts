@@ -1,9 +1,9 @@
 // Pager caches fixed-size pages of one file.
 
-import { Status } from "../consts.ts";
+import { Status } from "../../consts.ts";
 import { putU32, readU32 } from "./bytes.ts";
 import { PageSeal } from "./pageseal.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 
 // pageBytes is the size of one pager page.
 export const pageBytes = 4096;

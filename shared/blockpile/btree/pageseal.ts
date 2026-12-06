@@ -1,8 +1,8 @@
 // PageSeal turns a plaintext page into the bytes that rest on disk, and back.
 // Every database create and open takes one. Replace seal and open to encrypt.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { pageBytes } from "./pager.ts";
 
 // PageSeal is the at-rest boundary for one pager file.

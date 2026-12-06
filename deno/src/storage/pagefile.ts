@@ -1,7 +1,7 @@
 // Page file for a Pager. Reads wait, so a walk can pause on this file.
 
 import { Status } from "../../../shared/consts.ts";
-import { PageIO } from "../../../shared/blockpile/pager.ts";
+import { PageIO } from "../../../shared/blockpile/btree/pager.ts";
 import { err, ok, ValStat } from "../../../shared/valstat.ts";
 
 // openPageFile opens path for a pager. A new file is empty until the first flush.

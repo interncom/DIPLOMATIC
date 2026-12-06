@@ -5,7 +5,7 @@ import crypto from "../src/crypto";
 import { Enclave } from "../src/shared/crypto/enclave";
 import { makeEID } from "../src/shared/codecs/eid";
 import type { EntityID } from "../src/shared/types";
-import { PageSeal } from "../src/shared/blockpile/pageseal";
+import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Status } from "../src/shared/consts";
 import { accountTree } from "../src/stores/tree/acct";
 import { DataTree } from "../src/stores/tree/data";

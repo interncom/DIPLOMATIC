@@ -1,11 +1,11 @@
 // msgrow encodes an archived message and the keys that point at its row id.
 
-import { Decoder, decodeVarInt, Encoder } from "../codec.ts";
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { putBE } from "./bytes.ts";
+import { Decoder, decodeVarInt, Encoder } from "../../codec.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { putBE } from "../btree/bytes.ts";
 import { prefixEnd } from "./indexes.ts";
-import { spillMaxLen, type SpillPull } from "./spill.ts";
+import { spillMaxLen, type SpillPull } from "../btree/spill.ts";
 import {
   be32,
   be64,

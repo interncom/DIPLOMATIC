@@ -5,9 +5,9 @@ import { EntDBMemory } from "../src/entdb/memory";
 import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 import { bytesEqual } from "../src/shared/binary";
-import { pageBytes, type PageIO } from "../src/shared/blockpile/pager";
-import { PageSeal } from "../src/shared/blockpile/pageseal";
-import { TreeDB } from "../src/shared/blockpile/treedb";
+import { pageBytes, type PageIO } from "../src/shared/blockpile/btree/pager";
+import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { Ents } from "../src/shared/blockpile/dbs/ents";
 import { checksumEntRevs } from "../src/shared/checksum";
 import { type IEntRecord } from "../src/shared/codecs/ent";
 import { makeEID } from "../src/shared/codecs/eid";
@@ -54,9 +54,9 @@ function eidOf(n: number): EntityID {
 
 async function treeWith(
   rows: IEntRecord[],
-): Promise<{ trees: TreeDB; pages: Uint8Array[] }> {
+): Promise<{ trees: Ents; pages: Uint8Array[] }> {
   const io = new MemIO();
-  const [trees, tst] = await TreeDB.create(io, plain);
+  const [trees, tst] = await Ents.create(io, plain);
   if (tst !== Status.Success || trees === undefined) throw new Error("tree");
   for (const row of rows) {
     if (await trees.put(row) !== Status.Success) throw new Error("put");

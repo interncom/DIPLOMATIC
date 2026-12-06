@@ -1,7 +1,7 @@
 // BtreeFile is one B+ tree in its own pager. The meta is the root, then the commit count.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { putU32, readU32 } from "./bytes.ts";
 import { Btree } from "./btree.ts";
 import { Pager } from "./pager.ts";

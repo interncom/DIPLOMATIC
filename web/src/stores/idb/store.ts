@@ -10,7 +10,7 @@ import {
   IUploadQueue,
 } from "../../types";
 import type { IRealmStore } from "../realm";
-import { PageSeal } from "../../shared/blockpile/pageseal";
+import { PageSeal } from "../../shared/blockpile/btree/pageseal";
 import { openTreeAccount } from "../tree/acct";
 import { copyData } from "../tree/copy";
 import { DataTree, openDataTree } from "../tree/data";

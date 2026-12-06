@@ -1,11 +1,15 @@
-// TreeEntDB is IEntDB over a TreeDB. A walk reads the pages it needs.
+// TreeEntDB is IEntDB over an Ents. A walk reads the pages it needs.
 
 import { bytesEqual } from "../shared/binary";
-import { readU32 } from "../shared/blockpile/bytes.ts";
-import { type Ent } from "../shared/blockpile/ent.ts";
-import { pageBytes, pageHead, type PageIO } from "../shared/blockpile/pager.ts";
-import { PageSeal } from "../shared/blockpile/pageseal.ts";
-import { metaGenOff, TreeDB } from "../shared/blockpile/treedb.ts";
+import { readU32 } from "../shared/blockpile/btree/bytes.ts";
+import { type Ent } from "../shared/blockpile/dbs/ent.ts";
+import {
+  pageBytes,
+  pageHead,
+  type PageIO,
+} from "../shared/blockpile/btree/pager.ts";
+import { PageSeal } from "../shared/blockpile/btree/pageseal.ts";
+import { Ents, metaGenOff } from "../shared/blockpile/dbs/ents.ts";
 import { type IEntRecord } from "../shared/codecs/ent.ts";
 import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";
@@ -34,14 +38,14 @@ import {
   typesChanged,
 } from "./entdb";
 
-// TreeEntDB reads ents from a TreeDB. open loads that tree from a page store.
+// TreeEntDB reads ents from an Ents. open loads that tree from a page store.
 export class TreeEntDB implements IEntDB {
   // pages are the ids committed by the last successful write.
   #pages: number[] = [];
 
   // constructor wraps an open tree. io loads pages. store saves them.
   constructor(
-    private trees: TreeDB,
+    private trees: Ents,
     private seal: PageSeal,
     private io?: StoreIO,
     private store?: PageStore,
@@ -197,7 +201,7 @@ export class TreeEntDB implements IEntDB {
       return this.#clearMemory();
     }
     const io = new StoreIO(store);
-    const [trees, st] = await TreeDB.create(io, this.seal);
+    const [trees, st] = await Ents.create(io, this.seal);
     if (st !== Status.Success) return st;
     if (trees === undefined) return Status.DatabaseError;
     const fst = await trees.flush();
@@ -268,7 +272,7 @@ export class TreeEntDB implements IEntDB {
 
   // clearMemory swaps in an empty tree. A page store uses clear.
   async #clearMemory(): Promise<Status> {
-    const [trees, st] = await TreeDB.create(new BufIO(undefined), this.seal);
+    const [trees, st] = await Ents.create(new BufIO(undefined), this.seal);
     if (st !== Status.Success) return st;
     if (trees === undefined) return Status.DatabaseError;
     const fst = await trees.flush();
@@ -412,7 +416,7 @@ export class TreeEntDB implements IEntDB {
     const io = this.io;
     if (io === undefined) return Status.Success;
     io.rollback();
-    const [trees, st] = await TreeDB.open(io, this.seal);
+    const [trees, st] = await Ents.open(io, this.seal);
     if (st !== Status.Success) return st;
     if (trees === undefined) return Status.DatabaseError;
     this.trees.close();
@@ -490,7 +494,7 @@ function bounds(
 
 // headerGen reads page 0's commit count. Absent means that page is missing.
 function headerGen(
-  trees: TreeDB,
+  trees: Ents,
   pages: ReadonlyArray<readonly [number, Uint8Array]>,
 ): ValStat<number | undefined> {
   for (const [id, page] of pages) {
@@ -506,12 +510,12 @@ function headerGen(
 async function openStore(
   io: StoreIO,
   seal: PageSeal,
-): Promise<ValStat<TreeDB>> {
+): Promise<ValStat<Ents>> {
   const [page, st] = await io.read(0, pageBytes);
-  if (st === Status.NotFound) return TreeDB.create(io, seal);
+  if (st === Status.NotFound) return Ents.create(io, seal);
   if (st !== Status.Success) return err(st);
   if (page === undefined) return err(Status.InvalidMessage);
-  return TreeDB.open(io, seal);
+  return Ents.open(io, seal);
 }
 
 // recordOf packs a live ent or a tombstone. A non-byte body is undefined.

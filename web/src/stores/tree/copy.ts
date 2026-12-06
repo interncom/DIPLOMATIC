@@ -4,8 +4,8 @@ import { b64tob, bytesEqual, htob } from "../../shared/binary";
 import { Decoder } from "../../shared/codec";
 import { eidCodec, makeEID } from "../../shared/codecs/eid";
 import type { IKDM } from "../../shared/codecs/kdm";
-import type { HostRow } from "../../shared/blockpile/hostrow";
-import type { RealmRow } from "../../shared/blockpile/realmrow";
+import type { HostRow } from "../../shared/blockpile/dbs/hostrow";
+import type { RealmRow } from "../../shared/blockpile/dbs/realmrow";
 import { hashBytes, Status } from "../../shared/consts";
 import type {
   EntityID,

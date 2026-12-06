@@ -2,8 +2,8 @@
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
-import { readU16, readU32 } from "../../shared/blockpile/bytes.ts";
-import { Btree } from "../../shared/blockpile/btree.ts";
+import { readU16, readU32 } from "../../shared/blockpile/btree/bytes.ts";
+import { Btree } from "../../shared/blockpile/btree/btree.ts";
 import {
   childAt,
   cmp,
@@ -14,10 +14,14 @@ import {
   prevOf,
   sideOf,
   valAt,
-} from "../../shared/blockpile/btreenode.ts";
-import { pageBytes, PageIO, Pager } from "../../shared/blockpile/pager.ts";
-import { PageSeal } from "../../shared/blockpile/pageseal.ts";
-import { metaGenOff, TreeDB } from "../../shared/blockpile/treedb.ts";
+} from "../../shared/blockpile/btree/btreenode.ts";
+import {
+  pageBytes,
+  PageIO,
+  Pager,
+} from "../../shared/blockpile/btree/pager.ts";
+import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { Ents, metaGenOff } from "../../shared/blockpile/dbs/ents.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
@@ -232,9 +236,9 @@ Deno.test("btree remove leaves neighbors and a bump appends", async () => {
   assertEquals(ids.includes(10), false);
 });
 
-Deno.test("treedb bump moves the ent to the end of its type", async () => {
+Deno.test("ents bump moves the ent to the end of its type", async () => {
   const io = new MemIO();
-  const [db, dst] = await TreeDB.create(io, plain);
+  const [db, dst] = await Ents.create(io, plain);
   if (dst !== Status.Success) throw new Error("tree");
   for (const n of [1, 2, 3]) {
     const [eid, est] = makeEID({ id: Uint8Array.of(n), ts: new Date(0) });
@@ -272,7 +276,7 @@ Deno.test("treedb bump moves the ent to the end of its type", async () => {
   assertEquals(await db.flush(), Status.Success);
   db.close();
 
-  const [again, againSt] = await TreeDB.open(io, plain);
+  const [again, againSt] = await Ents.open(io, plain);
   if (againSt !== Status.Success) {
     throw new Error("open");
   }
@@ -282,8 +286,8 @@ Deno.test("treedb bump moves the ent to the end of its type", async () => {
   again.close();
 });
 
-Deno.test("treedb reads two types at the same time", async () => {
-  const [db, dst] = await TreeDB.create(new MemIO(), plain);
+Deno.test("ents reads two types at the same time", async () => {
+  const [db, dst] = await Ents.create(new MemIO(), plain);
   if (dst !== Status.Success || db === undefined) throw new Error("tree");
   const n = 40;
   for (let i = 0; i < n; i++) {
@@ -433,15 +437,15 @@ Deno.test("pager flush retries a page after sync fails", async () => {
   re.close();
 });
 
-Deno.test("treedb open rejects a header that was never flushed", async () => {
-  const [db, dst] = await TreeDB.open(new MemIO(), plain);
+Deno.test("ents open rejects a header that was never flushed", async () => {
+  const [db, dst] = await Ents.open(new MemIO(), plain);
   assertEquals(dst, Status.InvalidMessage);
   assertEquals(db, undefined);
 });
 
-Deno.test("treedb rejects an order key before it writes the row", async () => {
+Deno.test("ents rejects an order key before it writes the row", async () => {
   const io = new MemIO();
-  const [db, dst] = await TreeDB.create(io, plain);
+  const [db, dst] = await Ents.create(io, plain);
   if (dst !== Status.Success) throw new Error("tree");
   const [eid, est] = makeEID({ id: Uint8Array.of(1), ts: new Date(0) });
   if (est !== Status.Success) throw new Error("eid");

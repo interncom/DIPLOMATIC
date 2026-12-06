@@ -1,9 +1,9 @@
 // Msgs is the message archive. Its four trees share one pager, separate from the other tables.
 
-import { hashBytes, Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { putBE, putU32, readBE, readU32 } from "./bytes.ts";
-import { Btree } from "./btree.ts";
+import { hashBytes, Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { putBE, putU32, readBE, readU32 } from "../btree/bytes.ts";
+import { Btree } from "../btree/btree.ts";
 import { emptyVal } from "./indexes.ts";
 import {
   apldError,
@@ -20,15 +20,15 @@ import {
   type MsgRow,
   stripBody,
 } from "./msgrow.ts";
-import { openDb, type PageIO, Pager } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
+import { openDb, type PageIO, Pager } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
 import {
   spillChained,
   spillDrop,
   spillFold,
   spillPut,
   spillTake,
-} from "./spill.ts";
+} from "../btree/spill.ts";
 import { eidMaxLen } from "./tabkey.ts";
 
 // nTrees is the row tree plus the hash, eid, and apld indexes.

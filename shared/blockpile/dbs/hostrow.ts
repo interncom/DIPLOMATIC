@@ -1,10 +1,10 @@
 // hostrow encodes one linked host. The label is the key, not a field.
 
-import { Decoder, Encoder } from "../codec.ts";
-import { usageQuotaCodec } from "../codecs/usageQuota.ts";
-import { Status } from "../consts.ts";
-import type { ISubscriptionMetadata } from "../types.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Decoder, Encoder } from "../../codec.ts";
+import { usageQuotaCodec } from "../../codecs/usageQuota.ts";
+import { Status } from "../../consts.ts";
+import type { ISubscriptionMetadata } from "../../types.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { numMaxLen, safe, u32ok } from "./tabkey.ts";
 
 // handleMaxLen is the longest host handle, in bytes.

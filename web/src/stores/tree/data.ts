@@ -1,28 +1,28 @@
 // Protocol tables for one account. Each pager is an object store in data-<acct>-tree.
 
 import { bytesEqual } from "../../shared/binary";
-import { fileGenOff } from "../../shared/blockpile/btreefile";
+import { fileGenOff } from "../../shared/blockpile/btree/btreefile";
 import { Decoder } from "../../shared/codec";
 import { eidCodec, makeEID } from "../../shared/codecs/eid";
 import type { IKDM } from "../../shared/codecs/kdm";
-import { Dns } from "../../shared/blockpile/dns";
-import type { DnRow } from "../../shared/blockpile/dnrow";
-import { Hosts } from "../../shared/blockpile/hosts";
-import type { HostRow } from "../../shared/blockpile/hostrow";
-import { msgGenOff } from "../../shared/blockpile/msgs";
-import { Msgs } from "../../shared/blockpile/msgs";
+import { Dns } from "../../shared/blockpile/dbs/dns";
+import type { DnRow } from "../../shared/blockpile/dbs/dnrow";
+import { Hosts } from "../../shared/blockpile/dbs/hosts";
+import type { HostRow } from "../../shared/blockpile/dbs/hostrow";
+import { msgGenOff } from "../../shared/blockpile/dbs/msgs";
+import { Msgs } from "../../shared/blockpile/dbs/msgs";
 import {
   apldApplied,
   apldError,
   type MsgHit,
   type MsgRow,
-} from "../../shared/blockpile/msgrow";
-import { PageSeal } from "../../shared/blockpile/pageseal";
-import { Realms } from "../../shared/blockpile/realms";
-import type { RealmRow } from "../../shared/blockpile/realmrow";
-import { Seqs } from "../../shared/blockpile/seqs";
-import type { SeqRow } from "../../shared/blockpile/tabkey";
-import { Ups } from "../../shared/blockpile/ups";
+} from "../../shared/blockpile/dbs/msgrow";
+import { PageSeal } from "../../shared/blockpile/btree/pageseal";
+import { Realms } from "../../shared/blockpile/dbs/realms";
+import type { RealmRow } from "../../shared/blockpile/dbs/realmrow";
+import { Seqs } from "../../shared/blockpile/dbs/seqs";
+import type { SeqRow } from "../../shared/blockpile/dbs/tabkey";
+import { Ups } from "../../shared/blockpile/dbs/ups";
 import { hashBytes, Status } from "../../shared/consts";
 import { nullKDM } from "../../shared/crypto/derivation";
 import type {

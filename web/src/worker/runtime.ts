@@ -4,7 +4,7 @@
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
-import { PageSeal } from "../shared/blockpile/pageseal";
+import { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { TreeEntDB } from "../entdb/tree";
 import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";

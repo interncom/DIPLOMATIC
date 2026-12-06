@@ -1,10 +1,11 @@
-# TreeDB
+# Ents
 
-`TreeDB` stores each ent as one `entRowCodec` record in a paged B+ tree, plus an
+`Ents` stores each ent as one `entRowCodec` record in a paged B+ tree, plus an
 eid index and type and tag order indexes. The four trees share one `Pager` file
-(`shared/blockpile/pager.ts`, `btree.ts`, `btreenode.ts`, `treedb.ts`). A point
-read and a top-N read both return the whole ent, so the row value is the record
-and the order indexes store no ent bytes.
+(`shared/blockpile/btree/pager.ts`, `btree/btree.ts`, `btree/btreenode.ts`). The
+ent store is `shared/blockpile/dbs/ents.ts`. A point read and a top-N read both
+return the whole ent, so the row value is the record and the order indexes store
+no ent bytes.
 
 ## Pager
 
@@ -22,8 +23,8 @@ appends a zero page and stores the new count in that header. `flush` writes each
 dirty page and syncs. Those ids stay dirty until the sync succeeds. A page id is
 its index. Page 0 is the header, so it is never a tree node.
 
-`TreeDB.flush` writes six little-endian u32s at the start of the meta region,
-then flushes:
+`Ents.flush` writes six little-endian u32s at the start of the meta region, then
+flushes:
 
 ```
 u32 row root
@@ -39,7 +40,7 @@ count, or a next row id below 1, is `InvalidMessage`.
 
 ## Node
 
-`btreenode.ts` is the layout of one tree page. The header is 16 bytes:
+`btree/btreenode.ts` is the layout of one tree page. The header is 16 bytes:
 
 ```
 u8  kind          1 leaf, 2 branch
@@ -100,7 +101,7 @@ new root is a branch whose first child is the old root.
 
 The row id, the time, and the child page id are big-endian so a smaller number
 sorts first. The type and tag text is one length byte plus at most 255 bytes of
-UTF-8. `TreeDB` remembers that prefix for the next put of the same string.
+UTF-8. `Ents` remembers that prefix for the next put of the same string.
 
 | Tree | Key                                                        | Value                    | `edge`       |
 | ---- | ---------------------------------------------------------- | ------------------------ | ------------ |
@@ -146,8 +147,8 @@ pages.
 4096-byte page per id. Upgrade deletes a `log` store left by an older schema.
 `open` reads page 0. A point lookup reads the pages on its path. A list reads
 the file in one cursor pass, walks it from memory, then drops those pages.
-Between calls only page 0 stays.
-The page keys are the contiguous ids `0, 1, …`, and each value is `pageBytes`.
+Between calls only page 0 stays. The page keys are the contiguous ids `0, 1, …`,
+and each value is `pageBytes`.
 
 The worker opens with `openEntDB({ cache: false })` and applies the message
 archive. That archive is the op log: main inserts each msg as `APLD_PENDING`,
@@ -159,7 +160,7 @@ Main's `CachedEntDB` is opened with `persist` false. `apply` patches mem and
 returns. `clear` drops mem. A client with no worker passes `persist: true` and
 is the only writer of its file.
 
-`TreeDB.flush` dirties page 0 on every call, so the page count, the roots, and
+`Ents.flush` dirties page 0 on every call, so the page count, the roots, and
 `gen` travel with the commit, plus any tree page the B+ trees rewrote. `taken`
 returns those page ids once. The worker posts them with `gen`. `dirty` carries
 the eids, those ids, and `gen`. Main unions commits that arrive before the read.
@@ -170,9 +171,9 @@ carries the ids `clear` wrote.
 page 0's `gen` is newer than the message, the id list is an older commit and
 `pull` reopens at page 0. Later lookups read the pages they need. `Pager.place`
 replaces the cache slot and leaves it clean. Page 0 is placed first: it sets the
-count and drops cached pages past that count. `TreeDB.place` then reopens the
-four roots from the meta. Each `Btree` holds its root id, so new page bytes
-alone miss a root split.
+count and drops cached pages past that count. `Ents.place` then reopens the four
+roots from the meta. Each `Btree` holds its root id, so new page bytes alone
+miss a root split.
 
 `checksum` walks that in-memory tree, live ents and tombstones. It matches the
 file after the dirty pages are installed. A warmed type's count and list come

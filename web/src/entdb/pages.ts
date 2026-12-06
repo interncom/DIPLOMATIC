@@ -1,7 +1,7 @@
 // PageIDB stores one pager page per IndexedDB row.
 
-import { readU32 } from "../shared/blockpile/bytes.ts";
-import { pageBytes } from "../shared/blockpile/pager.ts";
+import { readU32 } from "../shared/blockpile/btree/bytes.ts";
+import { pageBytes } from "../shared/blockpile/btree/pager.ts";
 import { Status } from "../shared/consts";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";

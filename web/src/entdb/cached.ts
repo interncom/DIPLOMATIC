@@ -68,7 +68,7 @@ import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
 import { treeEntsName } from "../stores/idb/names";
 import { EntDBMemory } from "./memory";
-import { PageSeal } from "../shared/blockpile/pageseal";
+import { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
 
@@ -138,7 +138,7 @@ export type CachedEntDBOptions = {
 
 /**
  * Open EntDB for the app (or worker). Single entry point.
- * Durable storage is TreeDB pages in IndexedDB, named `${ents}-tree`.
+ * Durable storage is Ents pages in IndexedDB, named `${ents}-tree`.
  * Default: cached with mem indexes and optimistic notify.
  * Pass `{ cache: false }` for durable-only (the sync worker).
  * Pass `{ persist: true }` when this thread is the only writer.
@@ -152,7 +152,7 @@ export async function openEntDB(opts: OpenEntDBOptions): Promise<IEntDB> {
   const name = opts?.name ?? await entsNameFor(opts?.label ?? "");
   const [durable, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
   if (st !== Status.Success) {
-    throw new Error(`[DIPLOMATIC] TreeDB open failed (${st})`);
+    throw new Error(`[DIPLOMATIC] Ents open failed (${st})`);
   }
   if (opts?.cache === false) {
     return durable;

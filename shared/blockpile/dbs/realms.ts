@@ -1,34 +1,34 @@
-// Hosts stores linked hosts, one pager of its own.
+// Realms stores realm counters, one pager of its own.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
-import { BtreeFile, getCell, putCell } from "./btreefile.ts";
-import { decodeHost, encodeHost, type HostRow } from "./hostrow.ts";
-import { openDb, type PageIO, Pager } from "./pager.ts";
-import { PageSeal } from "./pageseal.ts";
-import { spillTake } from "./spill.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
+import { BtreeFile, getCell, putCell } from "../btree/btreefile.ts";
+import { openDb, type PageIO, Pager } from "../btree/pager.ts";
+import { PageSeal } from "../btree/pageseal.ts";
+import { decodeRealm, encodeRealm, type RealmRow } from "./realmrow.ts";
+import { spillTake } from "../btree/spill.ts";
 import { labelKey, readLabel } from "./tabkey.ts";
 
-// Hosts maps a host label to its row.
-export class Hosts {
+// Realms maps a realm label to its index and older indexes.
+export class Realms {
   // constructor wraps the tree file.
   private constructor(private file: BtreeFile, private pager: Pager) {}
 
-  // create allocates an empty host tree.
-  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Hosts>> {
+  // create allocates an empty realm tree.
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Realms>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Hosts(file, pager));
+      return ok(new Realms(file, pager));
     });
   }
 
   // open returns the tree flush stored.
-  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Hosts>> {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Realms>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Hosts(file, pager));
+      return ok(new Realms(file, pager));
     });
   }
 
@@ -47,35 +47,28 @@ export class Hosts {
     this.file.close();
   }
 
-  // put stores row under its label.
-  async put(row: HostRow): Promise<Status> {
+  // put stores the counter for label.
+  async put(row: RealmRow): Promise<Status> {
     const [key, kst] = labelKey(row.label);
     if (kst !== Status.Success) return kst;
-    const [raw, rst] = encodeHost(row);
+    const [raw, rst] = encodeRealm(row);
     if (rst !== Status.Success) return rst;
     return await putCell(this.pager, this.file.btree(), key, raw);
   }
 
-  // get returns the host, or undefined when the label is absent.
-  async get(label: string): Promise<ValStat<HostRow | undefined>> {
+  // get returns the realm, or undefined when the label is absent.
+  async get(label: string): Promise<ValStat<RealmRow | undefined>> {
     const [key, kst] = labelKey(label);
     if (kst !== Status.Success) return err(kst);
     const [raw, st] = await getCell(this.pager, this.file.btree(), key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
-    return decodeHost(label, raw);
+    return decodeRealm(label, raw);
   }
 
-  // del removes the host. Cursors and queues live in their own pagers.
-  async del(label: string): Promise<Status> {
-    const [key, kst] = labelKey(label);
-    if (kst !== Status.Success) return kst;
-    return await this.file.btree().remove(key);
-  }
-
-  // list returns every host row.
-  async list(): Promise<ValStat<HostRow[]>> {
-    const out: HostRow[] = [];
+  // list returns every realm row.
+  async list(): Promise<ValStat<RealmRow[]>> {
+    const out: RealmRow[] = [];
     let fail = Status.Success;
     const st = await this.file.btree().scan(
       new Uint8Array(0),
@@ -90,7 +83,7 @@ export class Hosts {
           fail = rst;
           return false;
         }
-        const [row, dst] = decodeHost(label, raw);
+        const [row, dst] = decodeRealm(label, raw);
         if (dst !== Status.Success) {
           fail = dst;
           return false;
@@ -104,7 +97,7 @@ export class Hosts {
     return ok(out);
   }
 
-  // wipe drops every host.
+  // wipe drops every realm row.
   async wipe(): Promise<Status> {
     return await this.file.wipe();
   }

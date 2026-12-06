@@ -1,7 +1,7 @@
 // Btree is a B+ tree of byte keys stored in pager pages.
 
-import { Status } from "../consts.ts";
-import { err, ok, ValStat } from "../valstat.ts";
+import { Status } from "../../consts.ts";
+import { err, ok, ValStat } from "../../valstat.ts";
 import { putU32 } from "./bytes.ts";
 import {
   childAt,

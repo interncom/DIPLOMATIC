@@ -59,7 +59,7 @@ import { openAt } from "../idb/idbutil";
 import { nextCursor, projectCursors, type RealmCursor } from "../cursor";
 import { type IRealm, type IRealmStore, realmLabel } from "../realm";
 import { advanceRealm } from "../realm";
-import { Held, Slot, txn } from "./file";
+import { Held, PageSlot, Slot, txn } from "./file";
 
 const dataTreeVersion = 1;
 
@@ -78,7 +78,7 @@ export class DataTree {
   readonly downloads: IDownloadQueue;
   readonly messages: IMessageStore;
   readonly realms: IRealmStore;
-  readonly msgs: Slot<Msgs>;
+  readonly msgs: PageSlot<Msgs>;
   readonly hostRows: Slot<Hosts>;
   readonly seqs: Slot<Seqs>;
   readonly ups: Slot<Ups>;
@@ -92,7 +92,7 @@ export class DataTree {
     private seal: PageSeal,
   ) {
     this.name = db.name;
-    this.msgs = new Slot(
+    this.msgs = new PageSlot(
       storeMsgs,
       msgGenOff,
       (io, seal) => Msgs.create(io, seal),
@@ -142,20 +142,26 @@ export class DataTree {
   }
 
   // read runs body on the latest images. It does not flush.
-  read<T>(slots: readonly Held[], body: () => ValStat<T>): Promise<ValStat<T>> {
+  read<T>(
+    slots: readonly Held[],
+    body: () => Promise<ValStat<T>>,
+  ): Promise<ValStat<T>> {
     return txn(this.db, slots, "readonly", this.seal, false, body);
   }
 
   // write runs body and flushes those pagers in one transaction.
-  async write(slots: readonly Held[], body: () => Status): Promise<Status> {
+  async write(
+    slots: readonly Held[],
+    body: () => Promise<Status>,
+  ): Promise<Status> {
     const [, st] = await txn(
       this.db,
       slots,
       "readwrite",
       this.seal,
       true,
-      () => {
-        const mst = body();
+      async () => {
+        const mst = await body();
         if (mst !== Status.Success) return err(mst);
         return ok(0);
       },
@@ -241,22 +247,22 @@ class TreeHosts implements IHostStore<URL> {
     let kept = false;
     const st = await this.data.write(
       [this.data.hostRows, this.data.seqs],
-      () => {
+      async () => {
         const hosts = this.data.hostRows.tree;
         const seqs = this.data.seqs.tree;
         if (hosts === undefined || seqs === undefined) {
           return Status.DatabaseError;
         }
-        const [prev, pst] = hosts.get(info.label);
+        const [prev, pst] = await hosts.get(info.label);
         if (pst !== Status.Success) return pst;
         kept = prev !== undefined &&
           prev.handle === info.handle.href &&
           (prev.idx ?? 0) === (info.idx ?? 0);
         const row = hostWrite(info, kept ? prev : undefined);
-        const wst = hosts.put(row);
+        const wst = await hosts.put(row);
         if (wst !== Status.Success) return wst;
         if (kept) return Status.Success;
-        return seqs.drop(info.label);
+        return await seqs.drop(info.label);
       },
     );
     if (st !== Status.Success) die(st);
@@ -267,7 +273,7 @@ class TreeHosts implements IHostStore<URL> {
   async get(label: string): Promise<IHostRow<URL> | undefined> {
     const [row, st] = await this.data.read(
       [this.data.hostRows, this.data.seqs],
-      (): ValStat<IHostRow<URL> | undefined> => this.#one(label),
+      () => this.#one(label),
     );
     if (st !== Status.Success) die(st);
     return row;
@@ -277,15 +283,15 @@ class TreeHosts implements IHostStore<URL> {
   async del(label: string): Promise<void> {
     const st = await this.data.write(
       [this.data.hostRows, this.data.seqs],
-      () => {
+      async () => {
         const hosts = this.data.hostRows.tree;
         const seqs = this.data.seqs.tree;
         if (hosts === undefined || seqs === undefined) {
           return Status.DatabaseError;
         }
-        const dst = hosts.del(label);
+        const dst = await hosts.del(label);
         if (dst !== Status.Success) return dst;
-        return seqs.drop(label);
+        return await seqs.drop(label);
       },
     );
     if (st !== Status.Success) die(st);
@@ -293,17 +299,17 @@ class TreeHosts implements IHostStore<URL> {
 
   // set writes clock offset and subscription. Cursors stay.
   async set(label: string, meta: IHostMetadata): Promise<Status> {
-    return this.data.write([this.data.hostRows], () => {
+    return this.data.write([this.data.hostRows], async () => {
       const hosts = this.data.hostRows.tree;
       if (hosts === undefined) return Status.DatabaseError;
-      const [prev, st] = hosts.get(label);
+      const [prev, st] = await hosts.get(label);
       if (st !== Status.Success) return st;
       if (prev === undefined) return Status.NotFound;
       const row: HostRow = { label: prev.label, handle: prev.handle };
       if (prev.idx !== undefined) row.idx = prev.idx;
       row.clockOffset = meta.clockOffset;
       row.sub = meta.subscription;
-      return hosts.put(row);
+      return await hosts.put(row);
     });
   }
 
@@ -311,18 +317,18 @@ class TreeHosts implements IHostStore<URL> {
   async list(): Promise<IHostRow<URL>[]> {
     const [rows, st] = await this.data.read(
       [this.data.hostRows, this.data.seqs],
-      (): ValStat<IHostRow<URL>[]> => {
+      async (): Promise<ValStat<IHostRow<URL>[]>> => {
         const hosts = this.data.hostRows.tree;
         const seqs = this.data.seqs.tree;
         if (hosts === undefined || seqs === undefined) {
           return err(Status.DatabaseError);
         }
-        const [all, hst] = hosts.list();
+        const [all, hst] = await hosts.list();
         if (hst !== Status.Success) return err(hst);
         if (all === undefined) return err(Status.DatabaseError);
         const out: IHostRow<URL>[] = [];
         for (const row of all) {
-          const [curs, cst] = seqs.list(row.label);
+          const [curs, cst] = await seqs.list(row.label);
           if (cst !== Status.Success) return err(cst);
           if (curs === undefined) return err(Status.DatabaseError);
           const host = project(row, curs);
@@ -340,15 +346,15 @@ class TreeHosts implements IHostStore<URL> {
   async wipe(): Promise<void> {
     const st = await this.data.write(
       [this.data.hostRows, this.data.seqs],
-      () => {
+      async () => {
         const hosts = this.data.hostRows.tree;
         const seqs = this.data.seqs.tree;
         if (hosts === undefined || seqs === undefined) {
           return Status.DatabaseError;
         }
-        const hst = hosts.wipe();
+        const hst = await hosts.wipe();
         if (hst !== Status.Success) return hst;
-        return seqs.wipe();
+        return await seqs.wipe();
       },
     );
     if (st !== Status.Success) die(st);
@@ -368,20 +374,20 @@ class TreeHosts implements IHostStore<URL> {
     const r = realm ?? nullKDM;
     const st = await this.data.write(
       [this.data.hostRows, this.data.seqs],
-      () => {
+      async () => {
         const hosts = this.data.hostRows.tree;
         const seqs = this.data.seqs.tree;
         if (hosts === undefined || seqs === undefined) {
           return Status.DatabaseError;
         }
-        const [host, hst] = hosts.get(label);
+        const [host, hst] = await hosts.get(label);
         if (hst !== Status.Success) return hst;
         if (host === undefined) return Status.Success;
-        const [cur, cst] = seqs.get(label, r.label, r.index);
+        const [cur, cst] = await seqs.get(label, r.label, r.index);
         if (cst !== Status.Success) return cst;
         const next = nextCursor(cur ?? 0, u);
         if (next === undefined) return Status.Success;
-        return seqs.put(label, r.label, r.index, next);
+        return await seqs.put(label, r.label, r.index, next);
       },
     );
     if (st !== Status.Success) die(st);
@@ -391,10 +397,10 @@ class TreeHosts implements IHostStore<URL> {
   async hasSeqs(label: string): Promise<boolean> {
     const [yes, st] = await this.data.read(
       [this.data.seqs],
-      (): ValStat<boolean> => {
+      async (): Promise<ValStat<boolean>> => {
         const seqs = this.data.seqs.tree;
         if (seqs === undefined) return err(Status.DatabaseError);
-        return seqs.has(label);
+        return await seqs.has(label);
       },
     );
     if (st !== Status.Success || yes === undefined) die(st);
@@ -402,16 +408,16 @@ class TreeHosts implements IHostStore<URL> {
   }
 
   // one reads a host and its cursors.
-  #one(label: string): ValStat<IHostRow<URL> | undefined> {
+  async #one(label: string): Promise<ValStat<IHostRow<URL> | undefined>> {
     const hosts = this.data.hostRows.tree;
     const seqs = this.data.seqs.tree;
     if (hosts === undefined || seqs === undefined) {
       return err(Status.DatabaseError);
     }
-    const [row, st] = hosts.get(label);
+    const [row, st] = await hosts.get(label);
     if (st !== Status.Success) return err(st);
     if (row === undefined) return ok(undefined);
-    const [curs, cst] = seqs.list(label);
+    const [curs, cst] = await seqs.list(label);
     if (cst !== Status.Success) return err(cst);
     if (curs === undefined) return err(Status.DatabaseError);
     return ok(project(row, curs));
@@ -470,20 +476,20 @@ class TreeUps implements IUploadQueue {
 
   async enq(host: string, hshs: Iterable<Hash>): Promise<void> {
     const hashes = [...hshs];
-    const st = await this.data.write([this.data.ups], () => {
+    const st = await this.data.write([this.data.ups], async () => {
       const ups = this.data.ups.tree;
       if (ups === undefined) return Status.DatabaseError;
-      return ups.enq(host, hashes);
+      return await ups.enq(host, hashes);
     });
     if (st !== Status.Success) die(st);
   }
 
   async deq(host: string, hshs: Iterable<Hash>): Promise<void> {
     const hashes = [...hshs];
-    const st = await this.data.write([this.data.ups], () => {
+    const st = await this.data.write([this.data.ups], async () => {
       const ups = this.data.ups.tree;
       if (ups === undefined) return Status.DatabaseError;
-      return ups.deq(host, hashes);
+      return await ups.deq(host, hashes);
     });
     if (st !== Status.Success) die(st);
   }
@@ -491,10 +497,10 @@ class TreeUps implements IUploadQueue {
   async list(host: string): Promise<Hash[]> {
     const [raw, st] = await this.data.read(
       [this.data.ups],
-      (): ValStat<Uint8Array[]> => {
+      async (): Promise<ValStat<Uint8Array[]>> => {
         const ups = this.data.ups.tree;
         if (ups === undefined) return err(Status.DatabaseError);
-        return ups.list(host);
+        return await ups.list(host);
       },
     );
     if (st !== Status.Success || raw === undefined) die(st);
@@ -510,10 +516,10 @@ class TreeUps implements IUploadQueue {
   async count(): Promise<number> {
     const [n, st] = await this.data.read(
       [this.data.ups],
-      (): ValStat<number> => {
+      async (): Promise<ValStat<number>> => {
         const ups = this.data.ups.tree;
         if (ups === undefined) return err(Status.DatabaseError);
-        return ups.count();
+        return await ups.count();
       },
     );
     if (st !== Status.Success || n === undefined) die(st);
@@ -521,10 +527,10 @@ class TreeUps implements IUploadQueue {
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.ups], () => {
+    const st = await this.data.write([this.data.ups], async () => {
       const ups = this.data.ups.tree;
       if (ups === undefined) return Status.DatabaseError;
-      return ups.wipe();
+      return await ups.wipe();
     });
     if (st !== Status.Success) die(st);
   }
@@ -541,11 +547,11 @@ class TreeDns implements IDownloadQueue {
       if (row === undefined) die(Status.InvalidParam);
       rows.push(row);
     }
-    const st = await this.data.write([this.data.dns], () => {
+    const st = await this.data.write([this.data.dns], async () => {
       const dns = this.data.dns.tree;
       if (dns === undefined) return Status.DatabaseError;
       for (const row of rows) {
-        const pst = dns.put(row);
+        const pst = await dns.put(row);
         if (pst !== Status.Success) return pst;
       }
       return Status.Success;
@@ -557,10 +563,10 @@ class TreeDns implements IDownloadQueue {
     const list = [...seqs];
     const label = realm === undefined || realm.label === "" ? "" : realm.label;
     const index = realm === undefined ? 0 : realm.index;
-    const st = await this.data.write([this.data.dns], () => {
+    const st = await this.data.write([this.data.dns], async () => {
       const dns = this.data.dns.tree;
       if (dns === undefined) return Status.DatabaseError;
-      return dns.del(host, list, label, index);
+      return await dns.del(host, list, label, index);
     });
     if (st !== Status.Success) die(st);
   }
@@ -568,10 +574,10 @@ class TreeDns implements IDownloadQueue {
   async list(): Promise<IDownloadMessage[]> {
     const [rows, st] = await this.data.read(
       [this.data.dns],
-      (): ValStat<DnRow[]> => {
+      async (): Promise<ValStat<DnRow[]>> => {
         const dns = this.data.dns.tree;
         if (dns === undefined) return err(Status.DatabaseError);
-        return dns.list();
+        return await dns.list();
       },
     );
     if (st !== Status.Success || rows === undefined) die(st);
@@ -587,10 +593,10 @@ class TreeDns implements IDownloadQueue {
   async count(): Promise<number> {
     const [n, st] = await this.data.read(
       [this.data.dns],
-      (): ValStat<number> => {
+      async (): Promise<ValStat<number>> => {
         const dns = this.data.dns.tree;
         if (dns === undefined) return err(Status.DatabaseError);
-        return dns.count();
+        return await dns.count();
       },
     );
     if (st !== Status.Success || n === undefined) die(st);
@@ -598,10 +604,10 @@ class TreeDns implements IDownloadQueue {
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.dns], () => {
+    const st = await this.data.write([this.data.dns], async () => {
       const dns = this.data.dns.tree;
       if (dns === undefined) return Status.DatabaseError;
-      return dns.wipe();
+      return await dns.wipe();
     });
     if (st !== Status.Success) die(st);
   }
@@ -671,7 +677,8 @@ class TreeMsgs implements IMessageStore {
 
   async add(messages: IStorableMessage[]): Promise<Status[]> {
     const results: Status[] = [];
-    const st = await this.data.write([this.data.msgs], () => {
+    const st = await this.data.write([this.data.msgs], async () => {
+      results.length = 0;
       const msgs = this.data.msgs.tree;
       if (msgs === undefined) return Status.DatabaseError;
       for (const item of messages) {
@@ -680,7 +687,7 @@ class TreeMsgs implements IMessageStore {
           results.push(Status.InvalidParam);
           continue;
         }
-        results.push(msgs.put(item.key, row));
+        results.push(await msgs.put(item.key, row));
       }
       return Status.Success;
     });
@@ -691,10 +698,10 @@ class TreeMsgs implements IMessageStore {
   async get(key: Hash): Promise<IStoredMessage | undefined> {
     const [row, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<MsgRow | undefined> => {
+      async (): Promise<ValStat<MsgRow | undefined>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.get(key);
+        return await msgs.get(key);
       },
     );
     if (st !== Status.Success) die(st);
@@ -705,10 +712,10 @@ class TreeMsgs implements IMessageStore {
   async has(key: Hash): Promise<boolean> {
     const [yes, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<boolean> => {
+      async (): Promise<ValStat<boolean>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.has(key);
+        return await msgs.has(key);
       },
     );
     if (st !== Status.Success || yes === undefined) die(st);
@@ -717,10 +724,10 @@ class TreeMsgs implements IMessageStore {
 
   async del(keys: Iterable<Hash>): Promise<void> {
     const hashes = [...keys];
-    const st = await this.data.write([this.data.msgs], () => {
+    const st = await this.data.write([this.data.msgs], async () => {
       const msgs = this.data.msgs.tree;
       if (msgs === undefined) return Status.DatabaseError;
-      return msgs.del(hashes);
+      return await msgs.del(hashes);
     });
     if (st !== Status.Success) die(st);
   }
@@ -732,10 +739,10 @@ class TreeMsgs implements IMessageStore {
       : opts.apld.charCodeAt(0);
     const [hits, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<MsgHit[]> => {
+      async (): Promise<ValStat<MsgHit[]>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.list({ apld: letter, body });
+        return await msgs.list({ apld: letter, body });
       },
     );
     if (st !== Status.Success || hits === undefined) die(st);
@@ -752,10 +759,10 @@ class TreeMsgs implements IMessageStore {
     const letter = apld === undefined ? undefined : apld.charCodeAt(0);
     const [n, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<number> => {
+      async (): Promise<ValStat<number>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.count(letter);
+        return await msgs.count(letter);
       },
     );
     if (st !== Status.Success || n === undefined) die(st);
@@ -765,10 +772,10 @@ class TreeMsgs implements IMessageStore {
   async listKeys(): Promise<Hash[]> {
     const [raw, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<Uint8Array[]> => {
+      async (): Promise<ValStat<Uint8Array[]>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.keys();
+        return await msgs.keys();
       },
     );
     if (st !== Status.Success || raw === undefined) die(st);
@@ -784,10 +791,10 @@ class TreeMsgs implements IMessageStore {
   async last(eid: EntityID): Promise<IStoredMessage | undefined> {
     const [hit, st] = await this.data.read(
       [this.data.msgs],
-      (): ValStat<MsgHit | undefined> => {
+      async (): Promise<ValStat<MsgHit | undefined>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return msgs.last(eid);
+        return await msgs.last(eid);
       },
     );
     if (st !== Status.Success) die(st);
@@ -797,10 +804,10 @@ class TreeMsgs implements IMessageStore {
 
   async markApplied(keys: Iterable<Hash>): Promise<void> {
     const hashes = [...keys];
-    const st = await this.data.write([this.data.msgs], () => {
+    const st = await this.data.write([this.data.msgs], async () => {
       const msgs = this.data.msgs.tree;
       if (msgs === undefined) return Status.DatabaseError;
-      return msgs.mark(hashes, apldApplied);
+      return await msgs.mark(hashes, apldApplied);
     });
     if (st !== Status.Success) die(st);
   }
@@ -809,11 +816,11 @@ class TreeMsgs implements IMessageStore {
     entries: Iterable<{ key: Hash; err: Status }>,
   ): Promise<void> {
     const rows = [...entries];
-    const st = await this.data.write([this.data.msgs], () => {
+    const st = await this.data.write([this.data.msgs], async () => {
       const msgs = this.data.msgs.tree;
       if (msgs === undefined) return Status.DatabaseError;
       for (const row of rows) {
-        const mst = msgs.mark([row.key], apldError, row.err);
+        const mst = await msgs.mark([row.key], apldError, row.err);
         if (mst !== Status.Success) return mst;
       }
       return Status.Success;
@@ -822,10 +829,10 @@ class TreeMsgs implements IMessageStore {
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.msgs], () => {
+    const st = await this.data.write([this.data.msgs], async () => {
       const msgs = this.data.msgs.tree;
       if (msgs === undefined) return Status.DatabaseError;
-      return msgs.wipe();
+      return await msgs.wipe();
     });
     if (st !== Status.Success) die(st);
   }
@@ -867,7 +874,7 @@ async function hitMsg(
   if (hit.row.err !== undefined) data.err = hit.row.err;
   const rlm = realmLabel(hit.row.rlm);
   if (rlm !== undefined) data.rlm = rlm;
-  return toStoredMessage(hash, data, crypto, { body });
+  return toStoredMessage(hash, data, crypto, { body, len: hit.row.len });
 }
 
 // apldOf maps a stored letter onto the three archive states.
@@ -905,7 +912,7 @@ class TreeRealms implements IRealmStore {
   async list(): Promise<IRealm[]> {
     const [rows, st] = await this.data.read(
       [this.data.realmRows],
-      (): ValStat<IRealm[]> => {
+      async (): Promise<ValStat<IRealm[]>> => {
         const realms = this.data.realmRows.tree;
         if (realms === undefined) return err(Status.DatabaseError);
         return realms.list();
@@ -918,7 +925,7 @@ class TreeRealms implements IRealmStore {
   async get(label: string): Promise<IRealm | undefined> {
     const [row, st] = await this.data.read(
       [this.data.realmRows],
-      (): ValStat<IRealm | undefined> => {
+      async (): Promise<ValStat<IRealm | undefined>> => {
         const realms = this.data.realmRows.tree;
         if (realms === undefined) return err(Status.DatabaseError);
         return realms.get(label);
@@ -929,22 +936,22 @@ class TreeRealms implements IRealmStore {
   }
 
   async put(label: string, index: number): Promise<Status> {
-    return this.data.write([this.data.realmRows], () => {
+    return this.data.write([this.data.realmRows], async () => {
       const realms = this.data.realmRows.tree;
       if (realms === undefined) return Status.DatabaseError;
-      const [prev, gst] = realms.get(label);
+      const [prev, gst] = await realms.get(label);
       if (gst !== Status.Success) return gst;
       const [next, st] = advanceRealm(label, prev, index);
       if (st !== Status.Success) return st;
       if (next === undefined) return Status.DatabaseError;
       const row: RealmRow = { label: next.label, index: next.index };
       if (next.prior !== undefined) row.prior = next.prior;
-      return realms.put(row);
+      return await realms.put(row);
     });
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.realmRows], () => {
+    const st = await this.data.write([this.data.realmRows], async () => {
       const realms = this.data.realmRows.tree;
       if (realms === undefined) return Status.DatabaseError;
       return realms.wipe();

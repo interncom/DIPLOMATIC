@@ -22,9 +22,10 @@ export class BtreeFile {
   ) {}
 
   // create allocates an empty tree.
-  static create(pager: Pager): ValStat<BtreeFile> {
-    const [tree, st] = Btree.create(pager);
+  static async create(pager: Pager): Promise<ValStat<BtreeFile>> {
+    const [tree, st] = await Btree.create(pager);
     if (st !== Status.Success) return err(st);
+    if (tree === undefined) return err(Status.DatabaseError);
     return ok(new BtreeFile(pager, tree, 0));
   }
 
@@ -52,7 +53,7 @@ export class BtreeFile {
   }
 
   // flush writes the root and the commit count, then syncs.
-  flush(): Status {
+  async flush(): Promise<Status> {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
     const gen = this.commit + 1;
@@ -60,7 +61,7 @@ export class BtreeFile {
     putU32(meta, rootOff, this.tree.root);
     putU32(meta, fileGenOff, gen);
     this.pager.dirty(0);
-    const st = this.pager.flush();
+    const st = await this.pager.flush();
     if (st !== Status.Success) return st;
     this.commit = gen;
     return Status.Success;
@@ -72,57 +73,62 @@ export class BtreeFile {
   }
 
   // wipe replaces the tree with an empty one. Old pages stay allocated.
-  wipe(): Status {
-    const [tree, st] = Btree.create(this.pager);
+  async wipe(): Promise<Status> {
+    const [tree, st] = await Btree.create(this.pager);
     if (st !== Status.Success) return st;
+    if (tree === undefined) return Status.DatabaseError;
     this.tree = tree;
     return Status.Success;
   }
 }
 
 // putCell writes raw as a spill cell under key.
-export function putCell(
+export async function putCell(
   pager: Pager,
   tree: Btree,
   key: Uint8Array,
   raw: Uint8Array,
-): Status {
-  const [cell, st] = spillPut(pager, raw, key.byteLength);
+): Promise<Status> {
+  const [cell, st] = await spillPut(pager, raw, key.byteLength);
   if (st !== Status.Success) return st;
+  if (cell === undefined) return Status.DatabaseError;
   return tree.put(key, cell);
 }
 
 // getCell reads a spill cell. Undefined means the key is absent.
-export function getCell(
+export async function getCell(
   pager: Pager,
   tree: Btree,
   key: Uint8Array,
-): ValStat<Uint8Array | undefined> {
-  const [cell, st] = tree.get(key);
+): Promise<ValStat<Uint8Array | undefined>> {
+  const [cell, st] = await tree.get(key);
   if (st !== Status.Success) return err(st);
   if (cell === undefined) return ok(undefined);
   return spillTake(pager, cell);
 }
 
 // dropPre removes every key that starts with pre.
-export function dropPre(tree: Btree, pre: Uint8Array): Status {
+export async function dropPre(
+  tree: Btree,
+  pre: Uint8Array,
+): Promise<Status> {
   const keys: Uint8Array[] = [];
-  const st = tree.scan(pre, (key) => {
+  const st = await tree.scan(pre, (key) => {
     keys.push(key.slice());
     return true;
   });
   if (st !== Status.Success) return st;
   for (const key of keys) {
-    const rst = tree.remove(key);
+    const rst = await tree.remove(key);
     if (rst !== Status.Success) return rst;
   }
   return Status.Success;
 }
 
 // countAll counts every key in tree.
-export function countAll(tree: Btree): ValStat<number> {
+export async function countAll(tree: Btree): Promise<ValStat<number>> {
   let n = 0;
-  const st = tree.scan(new Uint8Array(0), () => {
+  const st = await tree.scan(new Uint8Array(0), () => {
     n++;
     return true;
   });

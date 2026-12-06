@@ -107,17 +107,17 @@ export class Accounts {
   ) {}
 
   // create allocates an empty accounts tree.
-  static create(io: PageIO, seal: PageSeal): ValStat<Accounts> {
-    return openDb(io, seal, (pager) => {
-      const [tree, st] = Btree.create(pager);
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Accounts>> {
+    return openDb(io, seal, async (pager) => {
+      const [tree, st] = await Btree.create(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Accounts(pager, tree, 0));
     });
   }
 
   // open returns the tree flush stored. A root of 0 is InvalidMessage.
-  static open(io: PageIO, seal: PageSeal): ValStat<Accounts> {
-    return openDb(io, seal, (pager) => {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Accounts>> {
+    return openDb(io, seal, async (pager) => {
       const meta = pager.meta();
       if (meta === undefined || meta.byteLength < acctGenOff + 4) {
         return err(Status.InvalidMessage);
@@ -135,21 +135,21 @@ export class Accounts {
   }
 
   // put stores row under its label.
-  put(row: AcctRow): Status {
+  async put(row: AcctRow): Promise<Status> {
     const [key, kst] = labelKey(row.label);
     if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeAcct(row);
     if (rst !== Status.Success) return rst;
-    const [cell, cst] = spillPut(this.pager, raw, key.byteLength);
+    const [cell, cst] = await spillPut(this.pager, raw, key.byteLength);
     if (cst !== Status.Success) return cst;
-    return this.tree.put(key, cell);
+    return await this.tree.put(key, cell);
   }
 
   // get returns the row for label, or undefined when it is absent.
-  get(label: string): ValStat<AcctRow | undefined> {
+  async get(label: string): Promise<ValStat<AcctRow | undefined>> {
     const [key, kst] = labelKey(label);
     if (kst !== Status.Success) return err(kst);
-    const [raw, st] = this.#load(key);
+    const [raw, st] = await this.#load(key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
     const [row, rst] = decodeAcct(label, raw);
@@ -158,11 +158,11 @@ export class Accounts {
   }
 
   // list returns every account row.
-  list(): ValStat<AcctRow[]> {
+  async list(): Promise<ValStat<AcctRow[]>> {
     const out: AcctRow[] = [];
     let fail = Status.Success;
-    const st = this.tree.scan(new Uint8Array(0), (key, cell) => {
-      const [raw, rst] = spillTake(this.pager, cell);
+    const st = await this.tree.scan(new Uint8Array(0), async (key, cell) => {
+      const [raw, rst] = await spillTake(this.pager, cell);
       if (rst !== Status.Success) {
         fail = rst;
         return false;
@@ -186,22 +186,22 @@ export class Accounts {
   }
 
   // del removes label. A missing label is success.
-  del(label: string): Status {
+  async del(label: string): Promise<Status> {
     const [key, kst] = labelKey(label);
     if (kst !== Status.Success) return kst;
-    return this.tree.remove(key);
+    return await this.tree.remove(key);
   }
 
   // wipe drops every account. Old pages stay allocated.
-  wipe(): Status {
-    const [tree, st] = Btree.create(this.pager);
+  async wipe(): Promise<Status> {
+    const [tree, st] = await Btree.create(this.pager);
     if (st !== Status.Success) return st;
     this.tree = tree;
     return Status.Success;
   }
 
   // flush writes the root and the commit count, then syncs.
-  flush(): Status {
+  async flush(): Promise<Status> {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
     const gen = this.commit + 1;
@@ -209,7 +209,7 @@ export class Accounts {
     putU32(meta, acctRootOff, this.tree.root);
     putU32(meta, acctGenOff, gen);
     this.pager.dirty(0);
-    const st = this.pager.flush();
+    const st = await this.pager.flush();
     if (st !== Status.Success) return st;
     this.commit = gen;
     return Status.Success;
@@ -221,11 +221,11 @@ export class Accounts {
   }
 
   // load reads one spilled value.
-  #load(key: Uint8Array): ValStat<Uint8Array | undefined> {
-    const [cell, st] = this.tree.get(key);
+  async #load(key: Uint8Array): Promise<ValStat<Uint8Array | undefined>> {
+    const [cell, st] = await this.tree.get(key);
     if (st !== Status.Success) return err(st);
     if (cell === undefined) return ok(undefined);
-    return spillTake(this.pager, cell);
+    return await spillTake(this.pager, cell);
   }
 }
 

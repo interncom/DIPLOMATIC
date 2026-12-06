@@ -1,4 +1,4 @@
-// Page file for a Pager. Reads and writes are synchronous.
+// Page file for a Pager. Reads wait, so a walk can pause on this file.
 
 import { Status } from "../../../shared/consts.ts";
 import { PageIO } from "../../../shared/blockpile/pager.ts";
@@ -13,7 +13,7 @@ export function openPageFile(path: string): ValStat<PageIO> {
     return err(Status.StorageError);
   }
   const io: PageIO = {
-    read(off, len) {
+    async read(off, len) {
       try {
         fh.seekSync(off, Deno.SeekMode.Start);
         const buf = new Uint8Array(len);

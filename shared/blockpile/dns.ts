@@ -15,18 +15,18 @@ export class Dns {
   private constructor(private file: BtreeFile, private pager: Pager) {}
 
   // create allocates an empty download tree.
-  static create(io: PageIO, seal: PageSeal): ValStat<Dns> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.create(pager);
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Dns>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Dns(file, pager));
     });
   }
 
   // open returns the tree flush stored.
-  static open(io: PageIO, seal: PageSeal): ValStat<Dns> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.open(pager);
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Dns>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Dns(file, pager));
     });
@@ -38,8 +38,8 @@ export class Dns {
   }
 
   // flush writes the root and the commit count, then syncs.
-  flush(): Status {
-    return this.file.flush();
+  async flush(): Promise<Status> {
+    return await this.file.flush();
   }
 
   // close releases the pager file.
@@ -48,69 +48,77 @@ export class Dns {
   }
 
   // put stores one download under host, realm, and seq.
-  put(row: DnRow): Status {
+  async put(row: DnRow): Promise<Status> {
     const label = row.label ?? "";
     const index = row.index ?? 0;
     const [key, kst] = dnKey(row.host, label, index, row.seq);
     if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeDn(row);
     if (rst !== Status.Success) return rst;
-    return putCell(this.pager, this.file.btree(), key, raw);
+    return await putCell(this.pager, this.file.btree(), key, raw);
   }
 
   // del drops seqs for host and realm. Omit label and index for the default realm.
-  del(host: string, seqs: Iterable<number>, label = "", index = 0): Status {
+  async del(
+    host: string,
+    seqs: Iterable<number>,
+    label = "",
+    index = 0,
+  ): Promise<Status> {
     for (const seq of seqs) {
       const [key, kst] = dnKey(host, label, index, seq);
       if (kst !== Status.Success) return kst;
-      const st = this.file.btree().remove(key);
+      const st = await this.file.btree().remove(key);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // list returns every queued download.
-  list(): ValStat<DnRow[]> {
+  async list(): Promise<ValStat<DnRow[]>> {
     const out: DnRow[] = [];
     let fail = Status.Success;
-    const st = this.file.btree().scan(new Uint8Array(0), (key, cell) => {
-      const parsed = readDnKey(key);
-      if (parsed === undefined) {
-        fail = Status.InvalidMessage;
-        return false;
-      }
-      const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success) {
-        fail = rst;
-        return false;
-      }
-      const [row, dst] = decodeDn(parsed, raw);
-      if (dst !== Status.Success) {
-        fail = dst;
-        return false;
-      }
-      out.push(row);
-      return true;
-    });
+    const st = await this.file.btree().scan(
+      new Uint8Array(0),
+      async (key, cell) => {
+        const parsed = readDnKey(key);
+        if (parsed === undefined) {
+          fail = Status.InvalidMessage;
+          return false;
+        }
+        const [raw, rst] = await spillTake(this.pager, cell);
+        if (rst !== Status.Success) {
+          fail = rst;
+          return false;
+        }
+        const [row, dst] = decodeDn(parsed, raw);
+        if (dst !== Status.Success) {
+          fail = dst;
+          return false;
+        }
+        out.push(row);
+        return true;
+      },
+    );
     if (st !== Status.Success) return err(st);
     if (fail !== Status.Success) return err(fail);
     return ok(out);
   }
 
   // count counts every queued download.
-  count(): ValStat<number> {
-    return countAll(this.file.btree());
+  async count(): Promise<ValStat<number>> {
+    return await countAll(this.file.btree());
   }
 
   // drop removes every download for host.
-  drop(host: string): Status {
+  async drop(host: string): Promise<Status> {
     const [pre, pst] = labelKey(host);
     if (pst !== Status.Success) return pst;
-    return dropPre(this.file.btree(), pre);
+    return await dropPre(this.file.btree(), pre);
   }
 
   // wipe drops every queued download.
-  wipe(): Status {
-    return this.file.wipe();
+  async wipe(): Promise<Status> {
+    return await this.file.wipe();
   }
 }

@@ -8,17 +8,19 @@ and the order indexes store no ent bytes.
 
 ## Pager
 
-`Pager` caches fixed 4096-byte pages and keeps every page it has read. The cache
-is plaintext. Bytes in `PageIO` are the at-rest image. `PageSeal` is the only
+`Pager` caches fixed 4096-byte pages. `release` drops a clean page other than
+page 0. A file that never releases keeps every page it has read. The cache is
+plaintext. Bytes in `PageIO` are the at-rest image. `PageSeal` is the only
 conversion between them: `flush` seals each dirty page before `write`, and
 `open`, `page`, and `place` unseal on the way into the cache. Every database
 `create` and `open` takes a `PageSeal` and passes it to the pager. The caller
-chooses it. This class copies each page unchanged. Page 0 is the file header:
-little-endian magic `0x72676170` (`pagr`), a u32 page count, then 4088 bytes of
-caller meta. `alloc` appends a zero page and stores the new count in that
-header. `flush` writes each dirty page and syncs. Those ids stay dirty until the
-sync succeeds. A page id is its index. Page 0 is the header, so it is never a
-tree node.
+chooses it. The plaintext seal returns the buffer it was given. A cipher returns
+a new one. A read that is a view of the image becomes the cache slot, so that
+page is not copied again. Page 0 is the file header: little-endian magic
+`0x72676170` (`pagr`), a u32 page count, then 4088 bytes of caller meta. `alloc`
+appends a zero page and stores the new count in that header. `flush` writes each
+dirty page and syncs. Those ids stay dirty until the sync succeeds. A page id is
+its index. Page 0 is the header, so it is never a tree node.
 
 `TreeDB.flush` writes six little-endian u32s at the start of the meta region,
 then flushes:
@@ -142,8 +144,10 @@ pages.
 `PageIDB` (`web/src/entdb/pages.ts`) is the file. The database is
 `treeEntsName`, `${ents}-tree`. Schema version 3. Store `pages` holds one
 4096-byte page per id. Upgrade deletes a `log` store left by an older schema.
-`open` cursors every page once into a private `BufIO`. The page keys are the
-contiguous ids `0, 1, …`, and each value is `pageBytes`.
+`open` reads page 0. A point lookup reads the pages on its path. A list reads
+the file in one cursor pass, walks it from memory, then drops those pages.
+Between calls only page 0 stays.
+The page keys are the contiguous ids `0, 1, …`, and each value is `pageBytes`.
 
 The worker opens with `openEntDB({ cache: false })` and applies the message
 archive. That archive is the op log: main inserts each msg as `APLD_PENDING`,
@@ -164,12 +168,11 @@ carries the ids `clear` wrote.
 
 `TreeEntDB.pull` loads those ids with one `get` each and installs them. When
 page 0's `gen` is newer than the message, the id list is an older commit and
-`pull` loads the whole file instead. `BufIO.place` copies them into the existing
-image and resizes the buffer to `count * pageBytes`. `Pager.place` replaces the
-cache slot and leaves it clean. Page 0 is placed first: it sets the count and
-drops cached pages past that count. `TreeDB.place` then reopens the four roots
-from the meta. Each `Btree` holds its root id, so new page bytes alone miss a
-root split.
+`pull` reopens at page 0. Later lookups read the pages they need. `Pager.place`
+replaces the cache slot and leaves it clean. Page 0 is placed first: it sets the
+count and drops cached pages past that count. `TreeDB.place` then reopens the
+four roots from the meta. Each `Btree` holds its root id, so new page bytes
+alone miss a root split.
 
 `checksum` walks that in-memory tree, live ents and tombstones. It matches the
 file after the dirty pages are installed. A warmed type's count and list come
@@ -190,11 +193,16 @@ IndexedDB. `treeDataName` is `${data}-tree`: one database, one object store per
 table (`msgs`, `hosts`, `seqs`, `ups`, `dns`, `realms`). `treeMetaName` is
 `meta-tree`, the catalog pager. A commit reads page 0, reloads the file when its
 commit count moved, mutates, and writes the dirty pages in that same
-transaction, so the main thread and the worker do not tear a pager. The first
-open copies rows out of `data-<acct>` and `meta` when the tree file is still
-empty. The message indexes share a pager because they name rows of that one
-table. Hosts, cursors, uploads, downloads, and realms are one tree each. A small
-file's meta is the root, then the commit count. The message file is:
+transaction, so the main thread and the worker do not tear a pager. The message
+slot is not a resident image. A walk waits for a page when it needs it and drops
+that page when the walk moves on. Between calls only page 0 stays. A list
+without bodies skips overflow body bytes and drops the chain. Drain and replay
+list heads, then read each batch. Hosts, cursors, uploads, downloads, realms,
+and the catalog stay one image. The first open copies rows out of `data-<acct>`
+and `meta` when the tree file is still empty. The message indexes share a pager
+because they name rows of that one table. Hosts, cursors, uploads, downloads,
+and realms are one tree each. A small file's meta is the root, then the commit
+count. The message file is:
 
 ```
 u32 row root

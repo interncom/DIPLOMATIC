@@ -15,18 +15,18 @@ export class Realms {
   private constructor(private file: BtreeFile, private pager: Pager) {}
 
   // create allocates an empty realm tree.
-  static create(io: PageIO, seal: PageSeal): ValStat<Realms> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.create(pager);
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Realms>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Realms(file, pager));
     });
   }
 
   // open returns the tree flush stored.
-  static open(io: PageIO, seal: PageSeal): ValStat<Realms> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.open(pager);
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Realms>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Realms(file, pager));
     });
@@ -38,8 +38,8 @@ export class Realms {
   }
 
   // flush writes the root and the commit count, then syncs.
-  flush(): Status {
-    return this.file.flush();
+  async flush(): Promise<Status> {
+    return await this.file.flush();
   }
 
   // close releases the pager file.
@@ -48,54 +48,57 @@ export class Realms {
   }
 
   // put stores the counter for label.
-  put(row: RealmRow): Status {
+  async put(row: RealmRow): Promise<Status> {
     const [key, kst] = labelKey(row.label);
     if (kst !== Status.Success) return kst;
     const [raw, rst] = encodeRealm(row);
     if (rst !== Status.Success) return rst;
-    return putCell(this.pager, this.file.btree(), key, raw);
+    return await putCell(this.pager, this.file.btree(), key, raw);
   }
 
   // get returns the realm, or undefined when the label is absent.
-  get(label: string): ValStat<RealmRow | undefined> {
+  async get(label: string): Promise<ValStat<RealmRow | undefined>> {
     const [key, kst] = labelKey(label);
     if (kst !== Status.Success) return err(kst);
-    const [raw, st] = getCell(this.pager, this.file.btree(), key);
+    const [raw, st] = await getCell(this.pager, this.file.btree(), key);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
     return decodeRealm(label, raw);
   }
 
   // list returns every realm row.
-  list(): ValStat<RealmRow[]> {
+  async list(): Promise<ValStat<RealmRow[]>> {
     const out: RealmRow[] = [];
     let fail = Status.Success;
-    const st = this.file.btree().scan(new Uint8Array(0), (key, cell) => {
-      const label = readLabel(key);
-      if (label === undefined) {
-        fail = Status.InvalidMessage;
-        return false;
-      }
-      const [raw, rst] = spillTake(this.pager, cell);
-      if (rst !== Status.Success) {
-        fail = rst;
-        return false;
-      }
-      const [row, dst] = decodeRealm(label, raw);
-      if (dst !== Status.Success) {
-        fail = dst;
-        return false;
-      }
-      out.push(row);
-      return true;
-    });
+    const st = await this.file.btree().scan(
+      new Uint8Array(0),
+      async (key, cell) => {
+        const label = readLabel(key);
+        if (label === undefined) {
+          fail = Status.InvalidMessage;
+          return false;
+        }
+        const [raw, rst] = await spillTake(this.pager, cell);
+        if (rst !== Status.Success) {
+          fail = rst;
+          return false;
+        }
+        const [row, dst] = decodeRealm(label, raw);
+        if (dst !== Status.Success) {
+          fail = dst;
+          return false;
+        }
+        out.push(row);
+        return true;
+      },
+    );
     if (st !== Status.Success) return err(st);
     if (fail !== Status.Success) return err(fail);
     return ok(out);
   }
 
   // wipe drops every realm row.
-  wipe(): Status {
-    return this.file.wipe();
+  async wipe(): Promise<Status> {
+    return await this.file.wipe();
   }
 }

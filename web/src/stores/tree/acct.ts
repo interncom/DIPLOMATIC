@@ -83,7 +83,7 @@ class TreeAcctIO implements AcctIO {
 
   // get returns the account, or undefined when the label is absent.
   async get(label: string): Promise<Account | undefined> {
-    const [row, st] = await this.#read((accts) => accts.get(label));
+    const [row, st] = await this.#read(async (accts) => accts.get(label));
     if (st !== Status.Success) die(st);
     if (row === undefined) return undefined;
     const [acct, ast] = fromAcct(row);
@@ -94,7 +94,7 @@ class TreeAcctIO implements AcctIO {
 
   // list returns every account row.
   async list(): Promise<Account[]> {
-    const [rows, st] = await this.#read((accts) => accts.list());
+    const [rows, st] = await this.#read(async (accts) => accts.list());
     if (st !== Status.Success) die(st);
     if (rows === undefined) die(Status.DatabaseError);
     const out: Account[] = [];
@@ -112,25 +112,27 @@ class TreeAcctIO implements AcctIO {
     const [acct, st] = toAcct(row);
     if (st !== Status.Success) die(st);
     if (acct === undefined) die(Status.DatabaseError);
-    const wst = await this.#write((accts) => accts.put(acct));
+    const wst = await this.#write(async (accts) => accts.put(acct));
     if (wst !== Status.Success) die(wst);
   }
 
   // del removes the label. A missing label is success.
   async del(label: string): Promise<void> {
-    const st = await this.#write((accts) => accts.del(label));
+    const st = await this.#write(async (accts) => accts.del(label));
     if (st !== Status.Success) die(st);
   }
 
   // clear drops every account.
   async clear(): Promise<void> {
-    const st = await this.#write((accts) => accts.wipe());
+    const st = await this.#write(async (accts) => accts.wipe());
     if (st !== Status.Success) die(st);
   }
 
   // read runs body on the latest catalog. It does not flush.
-  #read<T>(body: (accts: Accounts) => ValStat<T>): Promise<ValStat<T>> {
-    return txn(this.db, [this.slot], "readonly", this.seal, false, () => {
+  #read<T>(
+    body: (accts: Accounts) => Promise<ValStat<T>>,
+  ): Promise<ValStat<T>> {
+    return txn(this.db, [this.slot], "readonly", this.seal, false, async () => {
       const accts = this.slot.tree;
       if (accts === undefined) return err(Status.DatabaseError);
       return body(accts);
@@ -138,17 +140,17 @@ class TreeAcctIO implements AcctIO {
   }
 
   // write runs body and flushes the catalog in one transaction.
-  async #write(body: (accts: Accounts) => Status): Promise<Status> {
+  async #write(body: (accts: Accounts) => Promise<Status>): Promise<Status> {
     const [, st] = await txn(
       this.db,
       [this.slot],
       "readwrite",
       this.seal,
       true,
-      () => {
+      async () => {
         const accts = this.slot.tree;
         if (accts === undefined) return err(Status.DatabaseError);
-        const mst = body(accts);
+        const mst = await body(accts);
         if (mst !== Status.Success) return err(mst);
         return ok(0);
       },

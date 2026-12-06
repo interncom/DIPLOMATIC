@@ -1,4 +1,4 @@
-// TreeEntDB is IEntDB over a TreeDB. A PageStore holds the pager pages.
+// TreeEntDB is IEntDB over a TreeDB. A walk reads the pages it needs.
 
 import { bytesEqual } from "../shared/binary";
 import { readU32 } from "../shared/blockpile/bytes.ts";
@@ -39,24 +39,24 @@ export class TreeEntDB implements IEntDB {
   // pages are the ids committed by the last successful write.
   #pages: number[] = [];
 
-  // constructor wraps an open tree. io is the image flush writes. store saves it.
+  // constructor wraps an open tree. io loads pages. store saves them.
   constructor(
     private trees: TreeDB,
     private seal: PageSeal,
-    private io?: BufIO,
+    private io?: StoreIO,
     private store?: PageStore,
   ) {}
 
-  // open reads every page from store. An empty store creates a tree.
+  // open reads page 0. Later reads load the pages a lookup names.
   static async open(
     store: PageStore,
     seal: PageSeal,
   ): Promise<ValStat<TreeEntDB>> {
-    const [buf, bst] = await store.read();
-    if (bst !== Status.Success) return err(bst);
-    const [opened, st] = openImage(buf, seal);
+    const io = new StoreIO(store);
+    const [trees, st] = await openStore(io, seal);
     if (st !== Status.Success) return err(st);
-    return ok(new TreeEntDB(opened.trees, seal, opened.io, store));
+    if (trees === undefined) return err(Status.DatabaseError);
+    return ok(new TreeEntDB(trees, seal, io, store));
   }
 
   // close releases the tree and the page store.
@@ -69,7 +69,11 @@ export class TreeEntDB implements IEntDB {
   async getRow<T>(
     eid: EntityID,
   ): Promise<ValStat<IEntRow<T> | undefined>> {
-    return this.#row(eid);
+    return this.#span(async () => {
+      const got = await this.#row<T>(eid);
+      this.#release();
+      return got;
+    });
   }
 
   // getEnt returns the live ent. A tombstone and a missing eid are both absent.
@@ -87,27 +91,60 @@ export class TreeEntDB implements IEntDB {
   async getEntities<T>(
     query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    const [ents, st] = this.#ofQuery(query);
-    if (st !== Status.Success) return err(st);
+    return this.#span(() => this.#list(query));
+  }
+
+  // list is getEntities inside one read transaction.
+  async #list<T>(query: EntitiesQuery): Promise<ValStat<IEntity<T>[]>> {
+    if (!("tag" in query) && !("updatedAt" in query)) {
+      const pst = await this.#prime();
+      if (pst !== Status.Success) {
+        this.#release();
+        return err(pst);
+      }
+    }
+    const [ents, st] = await this.#ofQuery(query);
+    if (st !== Status.Success) {
+      this.#release();
+      return err(st);
+    }
     const out: IEntity<T>[] = [];
     for (const ent of ents ?? []) {
       if (ent.type.length === 0) continue;
       const body = byteBody<T>(ent.body);
-      if (body === undefined) return err(Status.InvalidMessage);
+      if (body === undefined) {
+        this.#release();
+        return err(Status.InvalidMessage);
+      }
       out.push(liveEnt(ent, body));
     }
+    this.#release();
     return ok(out);
   }
 
   // countEntities counts live ents of one type. Tombstones are not indexed.
   async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
-    return this.trees.countType(type);
+    return this.#span(async () => {
+      const got = await this.trees.countType(type);
+      this.#release();
+      return got;
+    });
   }
 
   // checksum covers live ents and tombstones. Order does not matter.
   async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
+    return this.#span(() => this.#sum(crypto));
+  }
+
+  // sum is checksum inside one read transaction.
+  async #sum(crypto: ICrypto): Promise<ValStat<Hash>> {
+    const pst = await this.#prime();
+    if (pst !== Status.Success) {
+      this.#release();
+      return err(pst);
+    }
     const revs: IEntRev[] = [];
-    const st = this.trees.each((ent) => {
+    const st = await this.trees.each((ent) => {
       revs.push({
         eid: ent.eid,
         updatedAt: ent.updatedAt,
@@ -115,6 +152,7 @@ export class TreeEntDB implements IEntDB {
       });
       return true;
     });
+    this.#release();
     if (st !== Status.Success) return err(st);
     return checksumEntRevs(revs, crypto);
   }
@@ -125,7 +163,7 @@ export class TreeEntDB implements IEntDB {
   }
 
   // pull installs the named pages. An empty list is a no-op.
-  // gen is the commit those ids belong to. A newer page 0 loads the whole file.
+  // gen is the commit those ids belong to. A newer page 0 reopens at page 0.
   async pull(ids: readonly number[], gen?: number): Promise<Status> {
     const store = this.store;
     const io = this.io;
@@ -136,7 +174,7 @@ export class TreeEntDB implements IEntDB {
     if (st !== Status.Success) return st;
     const [have, hst] = headerGen(this.trees, pages);
     if (hst !== Status.Success) return hst;
-    if (gen !== undefined && have !== gen) return this.#loadAll();
+    if (gen !== undefined && have !== gen) return this.#reopen();
     return this.#install(io, pages);
   }
 
@@ -158,68 +196,100 @@ export class TreeEntDB implements IEntDB {
     if (store === undefined || this.io === undefined) {
       return this.#clearMemory();
     }
-    const [opened, st] = openImage(undefined, this.seal);
+    const io = new StoreIO(store);
+    const [trees, st] = await TreeDB.create(io, this.seal);
     if (st !== Status.Success) return st;
-    const fst = opened.trees.flush();
+    if (trees === undefined) return Status.DatabaseError;
+    const fst = await trees.flush();
     if (fst !== Status.Success) {
-      opened.trees.close();
+      trees.close();
       return fst;
     }
-    const ids = opened.io.dirtyIds();
-    const cst = await commitPages(store, opened.io);
+    const ids = io.dirtyIds();
+    const cst = await store.write(io.num(), io.takeDirty());
     if (cst !== Status.Success) {
-      opened.trees.close();
+      trees.close();
       return cst;
     }
     this.trees.close();
-    this.trees = opened.trees;
-    this.io = opened.io;
+    this.trees = trees;
+    this.io = io;
     this.#pages = ids;
+    this.#release();
     return Status.Success;
   }
 
-  // applyMemory mutates this image. There is no peer to catch up with.
+  // prime loads every page once so a list does not get them one by one.
+  async #prime(): Promise<Status> {
+    const io = this.io;
+    if (io === undefined) return Status.Success;
+    const [pages, st] = await io.prime();
+    if (st !== Status.Success) return st;
+    if (pages === undefined) return Status.Success;
+    return this.trees.plant(pages);
+  }
+
+  // release drops cached pages when this is the last walk using them.
+  #release(): void {
+    const io = this.io;
+    if (io !== undefined && io.walks() > 1) return;
+    this.trees.keep();
+    io?.cool();
+  }
+
+  // span holds the loaded pages until fn returns, then drops that hold.
+  #span<T>(fn: () => Promise<T>): Promise<T> {
+    this.io?.begin();
+    return fn().finally(() => {
+      this.io?.end();
+    });
+  }
+
+  // applyMemory mutates this tree. A failed commit reopens at page 0.
   async #applyMemory(ops: IOp[]) {
-    const prior = this.io?.buf.slice();
-    const result = this.#mutate(ops);
+    const result = await this.#span(() => this.#mutate(ops));
     if (!result.changed) {
+      this.#release();
       return { stats: result.stats, types: result.types, eids: result.eids };
     }
     const fst = await this.#persist();
     if (fst !== Status.Success) {
-      this.#restore(prior);
+      if (this.io !== undefined) await this.#rollback();
+      else this.#release();
       return {
         stats: result.stats.map((s) => s === Status.Success ? fst : s),
         types: new Set<string>(),
         eids: [],
       };
     }
+    this.#release();
     return { stats: result.stats, types: result.types, eids: result.eids };
   }
 
-  // clearMemory swaps in an empty image. A page store uses clear.
+  // clearMemory swaps in an empty tree. A page store uses clear.
   async #clearMemory(): Promise<Status> {
-    const [opened, st] = openImage(undefined, this.seal);
+    const [trees, st] = await TreeDB.create(new BufIO(undefined), this.seal);
     if (st !== Status.Success) return st;
-    const fst = opened.trees.flush();
+    if (trees === undefined) return Status.DatabaseError;
+    const fst = await trees.flush();
     if (fst !== Status.Success) {
-      opened.trees.close();
+      trees.close();
       return fst;
     }
     this.trees.close();
-    this.trees = opened.trees;
-    this.io = opened.io;
+    this.trees = trees;
+    this.io = undefined;
     return Status.Success;
   }
 
   // mutate applies ops to the open tree. It does not flush.
-  #mutate(ops: IOp[]): Mutated {
+  async #mutate(ops: IOp[]): Promise<Mutated> {
     const types = new Set<string>();
     const eids: EntityID[] = [];
     const stats: Status[] = [];
     let changed = false;
     for (const op of ops) {
-      const [curr, cst] = this.#row<Uint8Array>(op.eid);
+      const [curr, cst] = await this.#row<Uint8Array>(op.eid);
       if (cst !== Status.Success) {
         stats.push(cst);
         continue;
@@ -240,7 +310,7 @@ export class TreeEntDB implements IEntDB {
         stats.push(Status.InvalidParam);
         continue;
       }
-      const pst = this.trees.put(rec);
+      const pst = await this.trees.put(rec);
       if (pst !== Status.Success) {
         stats.push(pst);
         continue;
@@ -254,13 +324,27 @@ export class TreeEntDB implements IEntDB {
   }
 
   // ofQuery selects ents of query.type. pid and tag filter that scan.
-  #ofQuery(query: EntitiesQuery): ValStat<Ent[]> {
+  async #ofQuery(query: EntitiesQuery): Promise<ValStat<Ent[]>> {
     // updatedAt is a bound on the type index.
     if ("updatedAt" in query) {
       const [win, bst] = bounds(query);
       if (bst !== Status.Success) return err(bst);
       if (win === undefined) return ok([]);
-      return this.trees.ofType(query.type, win.lo, win.hi);
+      return await this.trees.ofType(query.type, win.lo, win.hi);
+    }
+
+    // An exact tag is its own index. Other tag specs still scan the type.
+    if ("tag" in query && typeof query.tag === "string") {
+      const [may, tst] = tagSpecMayMatch(query.tag);
+      if (tst !== Status.Success) return err(tst);
+      if (!may) return ok([]);
+      const [ents, st] = await this.trees.ofTag(query.tag);
+      if (st !== Status.Success) return err(st);
+      const out: Ent[] = [];
+      for (const ent of ents ?? []) {
+        if (ent.type === query.type) out.push(ent);
+      }
+      return ok(out);
     }
 
     // A tag spec that cannot match skips the scan.
@@ -270,7 +354,7 @@ export class TreeEntDB implements IEntDB {
       if (!may) return ok([]);
     }
 
-    const [ents, st] = this.trees.ofType(query.type);
+    const [ents, st] = await this.trees.ofType(query.type);
     if (st !== Status.Success) return err(st);
     const rows = ents ?? [];
     if ("pid" in query) return ok(withPid(rows, query.pid));
@@ -279,8 +363,8 @@ export class TreeEntDB implements IEntDB {
   }
 
   // row reads eid once. An empty type is a tombstone, so getEnt can drop it.
-  #row<T>(eid: EntityID): ValStat<IEntRow<T> | undefined> {
-    const [ent, st] = this.trees.get(eid);
+  async #row<T>(eid: EntityID): Promise<ValStat<IEntRow<T> | undefined>> {
+    const [ent, st] = await this.trees.get(eid);
     if (st !== Status.Success) return err(st);
     if (ent === undefined) return ok(undefined);
     if (ent.type.length === 0) {
@@ -297,60 +381,57 @@ export class TreeEntDB implements IEntDB {
 
   // persist flushes the tree, then commits the dirty pages.
   async #persist(): Promise<Status> {
-    const st = this.trees.flush();
+    const st = await this.trees.flush();
     if (st !== Status.Success) return st;
-    if (this.io === undefined) return Status.Success;
-    return this.#commit(this.io);
-  }
-
-  // commit writes io's dirty pages and remembers their ids.
-  async #commit(io: BufIO): Promise<Status> {
-    if (this.store === undefined) return Status.Success;
-    const ids = io.dirtyIds();
-    const st = await commitPages(this.store, io);
-    if (st === Status.Success) this.#pages = ids;
-    return st;
-  }
-
-  // install copies pages into the open image and reopens the roots.
-  #install(
-    io: BufIO,
-    pages: ReadonlyArray<readonly [number, Uint8Array]>,
-  ): Status {
-    let count = io.buf.byteLength / pageBytes;
-    for (const [id, page] of pages) {
-      if (id !== 0) continue;
-      const [plain, st] = this.trees.pagePlain(0, page);
-      if (st !== Status.Success) return st;
-      count = readU32(plain, 4);
-    }
-    const pst = io.place(count, pages);
-    if (pst !== Status.Success) return pst;
-    return this.trees.place(pages);
-  }
-
-  // loadAll replaces the image with every page in the store.
-  async #loadAll(): Promise<Status> {
+    const io = this.io;
     const store = this.store;
-    if (store === undefined) return Status.DatabaseError;
-    const [buf, st] = await store.read();
-    if (st !== Status.Success) return st;
-    const [opened, ost] = openImage(buf, this.seal);
-    if (ost !== Status.Success) return ost;
-    this.trees.close();
-    this.trees = opened.trees;
-    this.io = opened.io;
+    if (io === undefined || store === undefined) return Status.Success;
+    const ids = io.dirtyIds();
+    const wst = await store.write(io.num(), io.copyDirty());
+    if (wst !== Status.Success) return wst;
+    io.dropDirty();
+    this.#pages = ids;
     return Status.Success;
   }
 
-  // restore reopens a flushed image after a failed persist.
-  #restore(buf: Uint8Array | undefined): void {
-    if (buf === undefined) return;
-    const [opened, st] = openImage(buf, this.seal);
-    if (st !== Status.Success) return;
+  // install copies pages into the map and reopens the roots.
+  async #install(
+    io: StoreIO,
+    pages: ReadonlyArray<readonly [number, Uint8Array]>,
+  ): Promise<Status> {
+    const ordered = pages.slice().sort((a, b) => a[0] - b[0]);
+    for (const [id, page] of ordered) {
+      const st = io.install(id, page);
+      if (st !== Status.Success) return st;
+    }
+    return await this.trees.place(pages);
+  }
+
+  // rollback puts back pages this commit replaced, then reopens the roots.
+  async #rollback(): Promise<Status> {
+    const io = this.io;
+    if (io === undefined) return Status.Success;
+    io.rollback();
+    const [trees, st] = await TreeDB.open(io, this.seal);
+    if (st !== Status.Success) return st;
+    if (trees === undefined) return Status.DatabaseError;
     this.trees.close();
-    this.trees = opened.trees;
-    this.io = opened.io;
+    this.trees = trees;
+    return Status.Success;
+  }
+
+  // reopen drops the cached pages and reads page 0 again.
+  async #reopen(): Promise<Status> {
+    const store = this.store;
+    if (store === undefined) return Status.DatabaseError;
+    const io = new StoreIO(store);
+    const [trees, st] = await openStore(io, this.seal);
+    if (st !== Status.Success) return st;
+    if (trees === undefined) return Status.DatabaseError;
+    this.trees.close();
+    this.trees = trees;
+    this.io = io;
+    return Status.Success;
   }
 }
 
@@ -421,16 +502,16 @@ function headerGen(
   return ok(undefined);
 }
 
-// openImage opens buf, or creates a tree when buf is missing or empty.
-function openImage(
-  buf: Uint8Array | undefined,
+// openStore reads page 0, or creates a tree when that page is missing.
+async function openStore(
+  io: StoreIO,
   seal: PageSeal,
-): ValStat<{ trees: TreeDB; io: BufIO }> {
-  const empty = buf === undefined || buf.byteLength === 0;
-  const io = new BufIO(empty ? undefined : buf);
-  const [trees, tst] = empty ? TreeDB.create(io, seal) : TreeDB.open(io, seal);
-  if (tst !== Status.Success) return err(tst);
-  return ok({ trees, io });
+): Promise<ValStat<TreeDB>> {
+  const [page, st] = await io.read(0, pageBytes);
+  if (st === Status.NotFound) return TreeDB.create(io, seal);
+  if (st !== Status.Success) return err(st);
+  if (page === undefined) return err(Status.InvalidMessage);
+  return TreeDB.open(io, seal);
 }
 
 // recordOf packs a live ent or a tombstone. A non-byte body is undefined.
@@ -461,13 +542,6 @@ function recordOf(row: IEntRow): IEntRecord | undefined {
   const rlm = realmLabel(row.rlm);
   if (rlm !== undefined) rec.rlm = rlm;
   return rec;
-}
-
-// commitPages writes io's dirty pages. A failed commit leaves the store as it was.
-function commitPages(store: PageStore, io: BufIO): Promise<Status> {
-  const count = io.buf.byteLength / pageBytes;
-  if (!Number.isInteger(count)) return Promise.resolve(Status.DatabaseError);
-  return store.write(count, io.takeDirty());
 }
 
 // openTreeEntDB opens a new page database and loads its tree.
@@ -510,62 +584,21 @@ function isByteBody<T>(body: Uint8Array): body is Uint8Array & T {
   return body instanceof Uint8Array;
 }
 
-// BufIO is the pager file image. Reads copy so the cache can outlive the source.
+// BufIO is an in-memory pager file for a tree that has no page store.
 class BufIO implements PageIO {
   buf: Uint8Array;
-  #dirty = new Set<number>();
 
   constructor(buf: Uint8Array | undefined) {
     this.buf = buf ?? new Uint8Array(0);
   }
 
-  // dirtyIds lists pages a commit will write.
-  dirtyIds(): number[] {
-    return [...this.#dirty];
-  }
-
-  // place copies pages into a file of count pages. It does not mark them dirty.
-  place(
-    count: number,
-    pages: ReadonlyArray<readonly [number, Uint8Array]>,
-  ): Status {
-    if (!Number.isInteger(count) || count < 1) return Status.StorageError;
-    const bytes = count * pageBytes;
-    if (this.buf.byteLength !== bytes) {
-      const next = new Uint8Array(bytes);
-      next.set(this.buf.subarray(0, Math.min(this.buf.byteLength, bytes)));
-      this.buf = next;
-    }
-    for (const [id, page] of pages) {
-      if (
-        !Number.isInteger(id) || id < 0 || id >= count ||
-        page.byteLength !== pageBytes
-      ) {
-        return Status.StorageError;
-      }
-      this.buf.set(page, id * pageBytes);
-    }
-    return Status.Success;
-  }
-
-  // takeDirty copies the dirty pages and clears the set.
-  takeDirty(): Array<readonly [number, Uint8Array]> {
-    const out: Array<readonly [number, Uint8Array]> = [];
-    for (const id of this.#dirty) {
-      const off = id * pageBytes;
-      out.push([id, this.buf.slice(off, off + pageBytes)]);
-    }
-    this.#dirty.clear();
-    return out;
-  }
-
-  // read copies len bytes at off. An empty file is NotFound.
-  read(off: number, len: number): ValStat<Uint8Array> {
+  // read returns a view at off. An empty file is NotFound.
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
     if (this.buf.byteLength === 0 && off === 0) return err(Status.NotFound);
     if (off < 0 || len < 0 || off + len > this.buf.byteLength) {
       return err(Status.StorageError);
     }
-    return ok(this.buf.slice(off, off + len));
+    return ok(this.buf.subarray(off, off + len));
   }
 
   // write copies one page at off. off is a page boundary.
@@ -580,15 +613,242 @@ class BufIO implements PageIO {
       this.buf = next;
     }
     this.buf.set(bytes, off);
-    this.#dirty.add(off / pageBytes);
     return Status.Success;
   }
 
-  // sync keeps the buffer. The page store is written by a later commit.
+  // sync keeps the buffer.
   sync(): Status {
     return Status.Success;
   }
 
-  // close drops nothing. The buffer stays for a reopen.
+  // close drops nothing. The buffer stays with the tree.
+  close(): void {}
+}
+
+// StoreIO keeps one buffer per page. A missing page is read from the store.
+class StoreIO implements PageIO {
+  #pages = new Map<number, Uint8Array>();
+  #dirty = new Set<number>();
+  #undo = new Map<number, Uint8Array | undefined>();
+  #count = 0;
+  #known = false;
+  #walk = 0;
+  #image: Uint8Array | undefined;
+  #priming:
+    | Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>>
+    | undefined;
+
+  constructor(private store: PageStore) {}
+
+  // begin shares one read transaction across the pages a walk asks for.
+  begin(): void {
+    this.#walk++;
+  }
+
+  // end drops that transaction after the walk's gets have settled.
+  end(): void {
+    this.#walk--;
+  }
+
+  // walks is how many reads are using this file right now.
+  walks(): number {
+    return this.#walk;
+  }
+
+  // prime reads the whole file once. Later lookups use that image.
+  prime(): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
+    if (!this.#known || this.#pages.size >= this.#count) {
+      return Promise.resolve(ok(undefined));
+    }
+    const inflight = this.#priming;
+    if (inflight !== undefined) return inflight;
+    const job = this.#imageOf();
+    this.#priming = job;
+    return job;
+  }
+
+  // cool drops the full image. Page 0 stays.
+  cool(): void {
+    if (this.#walk > 1 || this.#dirty.size > 0) return;
+    const head = this.#pages.get(0);
+    this.#pages.clear();
+    this.#image = undefined;
+    if (head === undefined) return;
+    const kept = head.buffer.byteLength === head.byteLength
+      ? head
+      : head.slice();
+    this.#pages.set(0, kept);
+  }
+
+  // imageOf cursors every page into one buffer and splits out views.
+  async #imageOf(): Promise<
+    ValStat<Array<readonly [number, Uint8Array]> | undefined>
+  > {
+    const [buf, st] = await this.store.read();
+    this.#priming = undefined;
+    if (st !== Status.Success) return err(st);
+    if (buf === undefined || buf.byteLength === 0) {
+      return ok(undefined);
+    }
+    if (buf.byteLength % pageBytes !== 0) return err(Status.InvalidMessage);
+    const n = buf.byteLength / pageBytes;
+    const head = buf.slice(0, pageBytes);
+    this.#pages.set(0, head);
+    this.#count = n;
+    this.#known = true;
+    this.#image = buf;
+    const pages: Array<readonly [number, Uint8Array]> = [[0, head]];
+    for (let id = 1; id < n; id++) {
+      const view = buf.subarray(id * pageBytes, (id + 1) * pageBytes);
+      this.#pages.set(id, view);
+      pages.push([id, view]);
+    }
+    return ok(pages);
+  }
+
+  // num is how many pages the file holds, including page 0.
+  num(): number {
+    return this.#count;
+  }
+
+  // dirtyIds lists pages a commit will write.
+  dirtyIds(): number[] {
+    return [...this.#dirty];
+  }
+
+  // install copies one peer page in. Page 0 sets the file length.
+  install(id: number, page: Uint8Array): Status {
+    if (!Number.isInteger(id) || id < 0 || page.byteLength !== pageBytes) {
+      return Status.InvalidMessage;
+    }
+    const copy = new Uint8Array(pageBytes);
+    copy.set(page);
+    if (id === 0) {
+      const n = readU32(copy, 4);
+      if (n < 1) return Status.InvalidMessage;
+      this.#count = n;
+      this.#known = true;
+      this.#remember(0, copy);
+      this.#pages.set(0, copy);
+      this.#dirty.delete(0);
+      return Status.Success;
+    }
+    if (id >= this.#count) return Status.OutOfBounds;
+    this.#remember(id, copy);
+    this.#pages.set(id, copy);
+    this.#dirty.delete(id);
+    return Status.Success;
+  }
+
+  // copyDirty copies the dirty pages. The undo set stays until the commit lands.
+  copyDirty(): Array<readonly [number, Uint8Array]> {
+    const out: Array<readonly [number, Uint8Array]> = [];
+    for (const id of this.#dirty) {
+      const page = this.#pages.get(id);
+      if (page === undefined) continue;
+      out.push([id, page.slice()]);
+    }
+    return out;
+  }
+
+  // dropDirty forgets the commit. Call it after the store write succeeds.
+  dropDirty(): void {
+    this.#dirty.clear();
+    this.#undo.clear();
+    for (const [id, page] of this.#pages) this.#remember(id, page);
+  }
+
+  // takeDirty copies the dirty pages and clears the set.
+  takeDirty(): Array<readonly [number, Uint8Array]> {
+    const out = this.copyDirty();
+    this.dropDirty();
+    return out;
+  }
+
+  // rollback puts back the pages this commit replaced.
+  rollback(): void {
+    for (const id of this.#dirty) {
+      const prev = this.#undo.get(id);
+      if (prev === undefined) this.#pages.delete(id);
+      else this.#pages.set(id, prev);
+    }
+    this.#undo.clear();
+    this.#dirty.clear();
+    const head = this.#pages.get(0);
+    if (head !== undefined) {
+      const n = readU32(head, 4);
+      if (n >= 1) this.#count = n;
+    }
+  }
+
+  // read returns the loaded page at off. A missing page is read first.
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
+    if (off % pageBytes !== 0 || len !== pageBytes) {
+      return err(Status.StorageError);
+    }
+    const id = off / pageBytes;
+    const hit = this.#pages.get(id);
+    if (hit !== undefined) return ok(hit);
+    const [page, st] = await this.#fetch(id);
+    if (st !== Status.Success) return err(st);
+    if (page === undefined) {
+      if (id === 0 && !this.#known) return err(Status.NotFound);
+      return err(Status.InvalidMessage);
+    }
+    return ok(this.#hold(id, page));
+  }
+
+  // remember keeps the bytes from before this commit mutates page.
+  #remember(id: number, page: Uint8Array): void {
+    if (!this.#undo.has(id)) this.#undo.set(id, page.slice());
+  }
+
+  // fetch reads one page. Each read has its own transaction.
+  #fetch(id: number): Promise<ValStat<Uint8Array | undefined>> {
+    return this.store.readPage(id);
+  }
+
+  // hold keeps page. Page 0 records the file length.
+  #hold(id: number, page: Uint8Array): Uint8Array {
+    this.#remember(id, page);
+    this.#pages.set(id, page);
+    if (id === 0) {
+      this.#known = true;
+      const n = readU32(page, 4);
+      if (n >= 1) this.#count = n;
+    }
+    return page;
+  }
+
+  // write keeps bytes as page id.
+  write(off: number, bytes: Uint8Array): Status {
+    if (off % pageBytes !== 0 || bytes.byteLength !== pageBytes) {
+      return Status.StorageError;
+    }
+    const id = off / pageBytes;
+    this.#pages.set(id, bytes);
+    if (id === 0) {
+      this.#known = true;
+      const n = readU32(bytes, 4);
+      if (n >= 1) this.#count = n;
+    }
+    if (id >= this.#count) this.#count = id + 1;
+    this.#dirty.add(id);
+    return Status.Success;
+  }
+
+  // release drops a clean page that is not page 0.
+  release(id: number): void {
+    if (!Number.isInteger(id) || id <= 0 || this.#dirty.has(id)) return;
+    this.#pages.delete(id);
+    this.#undo.delete(id);
+  }
+
+  // sync keeps the buffers. The page store is written by the commit.
+  sync(): Status {
+    return Status.Success;
+  }
+
+  // close drops nothing. The loaded pages stay until keep.
   close(): void {}
 }

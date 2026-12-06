@@ -14,18 +14,18 @@ export class Ups {
   private constructor(private file: BtreeFile) {}
 
   // create allocates an empty upload tree.
-  static create(io: PageIO, seal: PageSeal): ValStat<Ups> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.create(pager);
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Ups>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Ups(file));
     });
   }
 
   // open returns the tree flush stored.
-  static open(io: PageIO, seal: PageSeal): ValStat<Ups> {
-    return openDb(io, seal, (pager) => {
-      const [file, st] = BtreeFile.open(pager);
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Ups>> {
+    return openDb(io, seal, async (pager) => {
+      const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
       return ok(new Ups(file));
     });
@@ -37,8 +37,8 @@ export class Ups {
   }
 
   // flush writes the root and the commit count, then syncs.
-  flush(): Status {
-    return this.file.flush();
+  async flush(): Promise<Status> {
+    return await this.file.flush();
   }
 
   // close releases the pager file.
@@ -47,34 +47,34 @@ export class Ups {
   }
 
   // enq queues each hash for host.
-  enq(host: string, hashes: Iterable<Uint8Array>): Status {
+  async enq(host: string, hashes: Iterable<Uint8Array>): Promise<Status> {
     for (const hash of hashes) {
       const [key, kst] = upKey(host, hash);
       if (kst !== Status.Success) return kst;
-      const st = this.file.btree().put(key, emptyVal);
+      const st = await this.file.btree().put(key, emptyVal);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // deq drops each hash for host. A missing hash is success.
-  deq(host: string, hashes: Iterable<Uint8Array>): Status {
+  async deq(host: string, hashes: Iterable<Uint8Array>): Promise<Status> {
     for (const hash of hashes) {
       const [key, kst] = upKey(host, hash);
       if (kst !== Status.Success) return kst;
-      const st = this.file.btree().remove(key);
+      const st = await this.file.btree().remove(key);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // list returns the hashes queued for host.
-  list(host: string): ValStat<Uint8Array[]> {
+  async list(host: string): Promise<ValStat<Uint8Array[]>> {
     const [pre, pst] = labelKey(host);
     if (pst !== Status.Success) return err(pst);
     const out: Uint8Array[] = [];
     let fail = Status.Success;
-    const st = this.file.btree().scan(pre, (key) => {
+    const st = await this.file.btree().scan(pre, async (key) => {
       if (key.byteLength !== pre.byteLength + hashBytes) {
         fail = Status.InvalidMessage;
         return false;
@@ -88,19 +88,19 @@ export class Ups {
   }
 
   // count counts every queued upload.
-  count(): ValStat<number> {
-    return countAll(this.file.btree());
+  async count(): Promise<ValStat<number>> {
+    return await countAll(this.file.btree());
   }
 
   // drop removes every upload for host.
-  drop(host: string): Status {
+  async drop(host: string): Promise<Status> {
     const [pre, pst] = labelKey(host);
     if (pst !== Status.Success) return pst;
-    return dropPre(this.file.btree(), pre);
+    return await dropPre(this.file.btree(), pre);
   }
 
   // wipe drops every queued upload.
-  wipe(): Status {
-    return this.file.wipe();
+  async wipe(): Promise<Status> {
+    return await this.file.wipe();
   }
 }

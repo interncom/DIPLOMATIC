@@ -8,6 +8,7 @@ import { emptyVal } from "./indexes.ts";
 import {
   apldError,
   apldKey,
+  decodeHead,
   decodeMsg,
   eidEnd,
   eidKey,
@@ -21,7 +22,13 @@ import {
 } from "./msgrow.ts";
 import { openDb, type PageIO, Pager } from "./pager.ts";
 import { PageSeal } from "./pageseal.ts";
-import { spillPut, spillTake } from "./spill.ts";
+import {
+  spillChained,
+  spillDrop,
+  spillFold,
+  spillPut,
+  spillTake,
+} from "./spill.ts";
 import { eidMaxLen } from "./tabkey.ts";
 
 // nTrees is the row tree plus the hash, eid, and apld indexes.
@@ -33,8 +40,12 @@ const nextOff = nTrees * 4;
 // msgGenOff is the commit count in the message meta, after the next row id.
 export const msgGenOff = nextOff + 4;
 
-// idKey is the shared 4-byte row id. Callers copy it out before the next write.
-const idKey = new Uint8Array(4);
+// idKey is a row-id key owned by one call. A shared buffer changes during an await.
+function idKey(rowId: number): Uint8Array {
+  const key = new Uint8Array(4);
+  putBE(key, 0, rowId);
+  return key;
+}
 
 // Msgs appends archive rows under an autoint and indexes them by hash, eid, and apld.
 export class Msgs {
@@ -51,33 +62,39 @@ export class Msgs {
   ) {}
 
   // create allocates the four trees. The first row id is 1.
-  static create(io: PageIO, seal: PageSeal): ValStat<Msgs> {
-    return openDb(io, seal, (pager) => {
-      const [row, rs] = Btree.create(pager);
+  static create(io: PageIO, seal: PageSeal): Promise<ValStat<Msgs>> {
+    return openDb(io, seal, async (pager) => {
+      const [row, rs] = await Btree.create(pager);
       if (rs !== Status.Success) return err(rs);
-      const [hash, hs] = Btree.create(pager);
+      if (row === undefined) return err(Status.DatabaseError);
+      const [hash, hs] = await Btree.create(pager);
       if (hs !== Status.Success) return err(hs);
-      const [eid, es] = Btree.create(pager);
+      if (hash === undefined) return err(Status.DatabaseError);
+      const [eid, es] = await Btree.create(pager);
       if (es !== Status.Success) return err(es);
-      const [apld, als] = Btree.create(pager);
+      if (eid === undefined) return err(Status.DatabaseError);
+      const [apld, als] = await Btree.create(pager);
       if (als !== Status.Success) return err(als);
+      if (apld === undefined) return err(Status.DatabaseError);
       return ok(new Msgs(pager, row, hash, eid, apld, 0, 1));
     });
   }
 
   // open returns the trees flush stored. A root of 0, or a next below 1, is InvalidMessage.
-  static open(io: PageIO, seal: PageSeal): ValStat<Msgs> {
+  static open(io: PageIO, seal: PageSeal): Promise<ValStat<Msgs>> {
     return openDb(io, seal, (pager) => {
       const meta = pager.meta();
       if (meta === undefined || meta.byteLength < msgGenOff + 4) {
-        return err(Status.InvalidMessage);
+        return Promise.resolve(err(Status.InvalidMessage));
       }
       const next = readU32(meta, nextOff);
-      if (next < 1) return err(Status.InvalidMessage);
+      if (next < 1) return Promise.resolve(err(Status.InvalidMessage));
       const ids: number[] = [];
       for (let i = 0; i < nTrees; i++) {
         const id = readU32(meta, i * 4);
-        if (id === 0 || id >= pager.count) return err(Status.InvalidMessage);
+        if (id === 0 || id >= pager.count) {
+          return Promise.resolve(err(Status.InvalidMessage));
+        }
         ids.push(id);
       }
       const row = ids[0];
@@ -88,9 +105,9 @@ export class Msgs {
         row === undefined || hash === undefined || eid === undefined ||
         apld === undefined
       ) {
-        return err(Status.InvalidMessage);
+        return Promise.resolve(err(Status.InvalidMessage));
       }
-      return ok(
+      return Promise.resolve(ok(
         new Msgs(
           pager,
           Btree.open(pager, row),
@@ -100,7 +117,7 @@ export class Msgs {
           readU32(meta, msgGenOff),
           next,
         ),
-      );
+      ));
     });
   }
 
@@ -110,7 +127,7 @@ export class Msgs {
   }
 
   // flush writes the four roots, the next row id, and the commit count, then syncs.
-  flush(): Status {
+  async flush(): Promise<Status> {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
     const gen = this.commit + 1;
@@ -122,7 +139,7 @@ export class Msgs {
     putU32(meta, nextOff, this.next);
     putU32(meta, msgGenOff, gen);
     this.pager.dirty(0);
-    const st = this.pager.flush();
+    const st = await this.pager.flush();
     if (st !== Status.Success) return st;
     this.commit = gen;
     return Status.Success;
@@ -133,32 +150,35 @@ export class Msgs {
     this.pager.close();
   }
 
+  // keep drops every cached page except page 0.
+  keep(): void {
+    this.pager.keep();
+  }
+
   // put appends row under the next row id and indexes hash.
   // A hash already stored is left as it is.
-  put(hash: Uint8Array, row: MsgRow): Status {
+  async put(hash: Uint8Array, row: MsgRow): Promise<Status> {
     if (hash.byteLength !== hashBytes) return Status.InvalidParam;
-    const [have, gst] = this.hash.get(hash);
+    const [have, gst] = await this.hash.get(hash);
     if (gst !== Status.Success) return gst;
     if (have !== undefined) return Status.Success;
     const rowId = this.next;
     if (rowId > 0xffffffff) return Status.DatabaseError;
 
     // The row id advances only after the hash, eid, and apld keys match.
-    const pst = this.#putRow(rowId, hash, row, true);
+    const pst = await this.#putRow(rowId, hash, row, true);
     if (pst !== Status.Success) return pst;
-    putBE(idKey, 0, rowId);
-    const ist = this.hash.put(hash, idKey);
+    const key = idKey(rowId);
+    const ist = await this.hash.put(hash, key);
     if (ist !== Status.Success) {
-      putBE(idKey, 0, rowId);
-      this.row.remove(idKey);
+      await this.row.remove(key);
       return ist;
     }
-    const xst = this.#index(rowId, row);
+    const xst = await this.#index(rowId, row);
     if (xst !== Status.Success) {
-      this.#unindex(rowId, row);
-      this.hash.remove(hash);
-      putBE(idKey, 0, rowId);
-      this.row.remove(idKey);
+      await this.#unindex(rowId, row);
+      await this.hash.remove(hash);
+      await this.row.remove(key);
       return xst;
     }
     this.next = rowId + 1;
@@ -166,33 +186,33 @@ export class Msgs {
   }
 
   // get returns the row for hash, or undefined when it is absent.
-  get(hash: Uint8Array): ValStat<MsgRow | undefined> {
-    const [id, st] = this.#idOf(hash);
+  async get(hash: Uint8Array): Promise<ValStat<MsgRow | undefined>> {
+    const [id, st] = await this.#idOf(hash);
     if (st !== Status.Success) return err(st);
     if (id === undefined) return ok(undefined);
-    const [hit, hst] = this.#at(id);
+    const [hit, hst] = await this.#at(id);
     if (hst !== Status.Success) return err(hst);
     return ok(hit?.row);
   }
 
   // has reports whether hash is stored. It does not read the body.
-  has(hash: Uint8Array): ValStat<boolean> {
-    const [id, st] = this.#idOf(hash);
+  async has(hash: Uint8Array): Promise<ValStat<boolean>> {
+    const [id, st] = await this.#idOf(hash);
     if (st !== Status.Success) return err(st);
     return ok(id !== undefined);
   }
 
   // del removes each hash. A missing hash is success.
-  del(hashes: Iterable<Uint8Array>): Status {
+  async del(hashes: Iterable<Uint8Array>): Promise<Status> {
     for (const hash of hashes) {
-      const st = this.#del(hash);
+      const st = await this.#del(hash);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // list returns archive rows. apld filters by that letter. body defaults to true.
-  list(opts?: ListMsgsOpts): ValStat<MsgHit[]> {
+  async list(opts?: ListMsgsOpts): Promise<ValStat<MsgHit[]>> {
     const apld = opts?.apld;
     if (apld !== undefined && !isApld(apld)) return err(Status.InvalidParam);
     const body = opts?.body !== false;
@@ -201,12 +221,12 @@ export class Msgs {
   }
 
   // count counts rows, or only those with apld.
-  count(apld?: number): ValStat<number> {
+  async count(apld?: number): Promise<ValStat<number>> {
     if (apld !== undefined && !isApld(apld)) return err(Status.InvalidParam);
+    let n = 0;
     const tree = apld === undefined ? this.row : this.apld;
     const pre = apld === undefined ? new Uint8Array(0) : Uint8Array.of(apld);
-    let n = 0;
-    const st = tree.scan(pre, () => {
+    const st = await tree.scan(pre, async () => {
       n++;
       return true;
     });
@@ -215,10 +235,10 @@ export class Msgs {
   }
 
   // keys returns every hash. The bodies stay unread.
-  keys(): ValStat<Uint8Array[]> {
+  async keys(): Promise<ValStat<Uint8Array[]>> {
     const out: Uint8Array[] = [];
     let fail = Status.Success;
-    const st = this.hash.scan(new Uint8Array(0), (key) => {
+    const st = await this.hash.scan(new Uint8Array(0), async (key) => {
       if (key.byteLength !== hashBytes) {
         fail = Status.InvalidMessage;
         return false;
@@ -232,14 +252,14 @@ export class Msgs {
   }
 
   // last returns the row for eid with the greatest ctr, then the greatest off.
-  last(eid: Uint8Array): ValStat<MsgHit | undefined> {
+  async last(eid: Uint8Array): Promise<ValStat<MsgHit | undefined>> {
     if (eid.byteLength < 1 || eid.byteLength > eidMaxLen) {
       return err(Status.InvalidParam);
     }
     const pre = eidPre(eid);
     const end = eidEnd(pre);
     let found: Uint8Array | undefined;
-    const st = this.eid.rscan(pre, end, (key) => {
+    const st = await this.eid.rscan(pre, end, async (key) => {
       found = key.slice();
       return false;
     });
@@ -248,17 +268,21 @@ export class Msgs {
     if (found.byteLength !== pre.byteLength + 20) {
       return err(Status.InvalidMessage);
     }
-    const [hit, rst] = this.#at(readBE(found, found.byteLength - 4));
+    const [hit, rst] = await this.#at(readBE(found, found.byteLength - 4));
     if (rst !== Status.Success) return err(rst);
     if (hit === undefined) return err(Status.DatabaseError);
     return ok(hit);
   }
 
   // mark sets apld on each hash. A missing hash is skipped. err is kept only for an error.
-  mark(hashes: Iterable<Uint8Array>, apld: number, code?: number): Status {
+  async mark(
+    hashes: Iterable<Uint8Array>,
+    apld: number,
+    code?: number,
+  ): Promise<Status> {
     if (!isApld(apld)) return Status.InvalidParam;
     for (const hash of hashes) {
-      const [row, st] = this.get(hash);
+      const [row, st] = await this.get(hash);
       if (st !== Status.Success) return st;
       if (row === undefined) continue;
       const next: MsgRow = {
@@ -271,23 +295,23 @@ export class Msgs {
       if (row.body !== undefined) next.body = row.body;
       if (row.rlm !== undefined) next.rlm = row.rlm;
       if (apld === apldError && code !== undefined) next.err = code;
-      const [id, ist] = this.#idOf(hash);
+      const [id, ist] = await this.#idOf(hash);
       if (ist !== Status.Success) return ist;
       if (id === undefined) continue;
 
       // The row id stays. Only the apld letter moves.
-      const ust = this.#unindex(id, row);
+      const ust = await this.#unindex(id, row);
       if (ust !== Status.Success) return ust;
-      const pst = this.#putRow(id, hash, next, false);
+      const pst = await this.#putRow(id, hash, next, false);
       if (pst !== Status.Success) {
-        this.#index(id, row);
+        await this.#index(id, row);
         return pst;
       }
-      const xst = this.#index(id, next);
+      const xst = await this.#index(id, next);
       if (xst !== Status.Success) {
-        this.#unindex(id, next);
-        this.#putRow(id, hash, row, false);
-        this.#index(id, row);
+        await this.#unindex(id, next);
+        await this.#putRow(id, hash, row, false);
+        await this.#index(id, row);
         return xst;
       }
     }
@@ -295,15 +319,19 @@ export class Msgs {
   }
 
   // wipe drops every message. The next row id returns to 1.
-  wipe(): Status {
-    const [row, rs] = Btree.create(this.pager);
+  async wipe(): Promise<Status> {
+    const [row, rs] = await Btree.create(this.pager);
     if (rs !== Status.Success) return rs;
-    const [hash, hs] = Btree.create(this.pager);
+    if (row === undefined) return Status.DatabaseError;
+    const [hash, hs] = await Btree.create(this.pager);
     if (hs !== Status.Success) return hs;
-    const [eid, es] = Btree.create(this.pager);
+    if (hash === undefined) return Status.DatabaseError;
+    const [eid, es] = await Btree.create(this.pager);
     if (es !== Status.Success) return es;
-    const [apld, as] = Btree.create(this.pager);
+    if (eid === undefined) return Status.DatabaseError;
+    const [apld, as] = await Btree.create(this.pager);
     if (as !== Status.Success) return as;
+    if (apld === undefined) return Status.DatabaseError;
     this.row = row;
     this.hash = hash;
     this.eid = eid;
@@ -313,106 +341,145 @@ export class Msgs {
   }
 
   // putRow writes hash and row at rowId. edge is set when the id is new.
-  #putRow(rowId: number, hash: Uint8Array, row: MsgRow, edge: boolean): Status {
+  async #putRow(
+    rowId: number,
+    hash: Uint8Array,
+    row: MsgRow,
+    edge: boolean,
+  ): Promise<Status> {
     const [raw, rst] = encodeMsg(row);
     if (rst !== Status.Success) return rst;
+    if (raw === undefined) return Status.DatabaseError;
     const bytes = new Uint8Array(hashBytes + raw.byteLength);
     bytes.set(hash, 0);
     bytes.set(raw, hashBytes);
-    const [cell, cst] = spillPut(this.pager, bytes, 4);
+    const [cell, cst] = await spillPut(this.pager, bytes, 4);
     if (cst !== Status.Success) return cst;
-    putBE(idKey, 0, rowId);
-    return this.row.put(idKey, cell, edge);
+    if (cell === undefined) return Status.DatabaseError;
+    return this.row.put(idKey(rowId), cell, edge);
   }
 
   // idOf returns the row id for hash, or undefined when the hash is absent.
-  #idOf(hash: Uint8Array): ValStat<number | undefined> {
+  async #idOf(hash: Uint8Array): Promise<ValStat<number | undefined>> {
     if (hash.byteLength !== hashBytes) return err(Status.InvalidParam);
-    const [raw, st] = this.hash.get(hash);
+    const [raw, st] = await this.hash.get(hash);
     if (st !== Status.Success) return err(st);
     if (raw === undefined) return ok(undefined);
     if (raw.byteLength !== 4) return err(Status.InvalidMessage);
     return ok(readBE(raw, 0));
   }
 
-  // at reads the message stored at rowId.
-  #at(rowId: number): ValStat<MsgHit | undefined> {
-    putBE(idKey, 0, rowId);
-    const [cell, st] = this.row.get(idKey);
+  // at reads the message stored at rowId. body false skips the payload.
+  async #at(
+    rowId: number,
+    body = true,
+  ): Promise<ValStat<MsgHit | undefined>> {
+    const [cell, st] = await this.row.get(idKey(rowId));
     if (st !== Status.Success) return err(st);
     if (cell === undefined) return ok(undefined);
-    return this.#hit(cell);
+    return this.#hit(cell, body);
   }
 
   // hit reads a message cell. The hash is the first 32 bytes.
-  #hit(cell: Uint8Array): ValStat<MsgHit> {
-    const [raw, st] = spillTake(this.pager, cell);
-    if (st !== Status.Success) return err(st);
+  // body false skips overflow bytes and records their length.
+  async #hit(cell: Uint8Array, body: boolean): Promise<ValStat<MsgHit>> {
+    if (!body && spillChained(cell)) return this.#head(cell);
+    const [raw, st] = await spillTake(this.pager, cell);
+    if (st !== Status.Success || raw === undefined) return err(st);
+    const dst = await spillDrop(this.pager, cell);
+    if (dst !== Status.Success) return err(dst);
     if (raw.byteLength < hashBytes) return err(Status.InvalidMessage);
     const [row, rst] = decodeMsg(raw.subarray(hashBytes));
-    if (rst !== Status.Success) return err(rst);
-    return ok({ hash: raw.subarray(0, hashBytes).slice(), row });
+    if (rst !== Status.Success || row === undefined) return err(rst);
+    const hash = raw.subarray(0, hashBytes).slice();
+    if (body) return ok({ hash, row });
+    return ok({ hash, row: stripBody(row) });
+  }
+
+  // head reads a spilled message without copying its body.
+  async #head(cell: Uint8Array): Promise<ValStat<MsgHit>> {
+    let hash: Uint8Array | undefined;
+    let row: MsgRow | undefined;
+    const [, st] = await spillFold(this.pager, cell, async (pull) => {
+      const [got, hs] = await pull.take(hashBytes);
+      if (hs !== Status.Success || got === undefined) return err(hs);
+      hash = got;
+      const [decoded, rs] = await decodeHead(pull);
+      if (rs !== Status.Success || decoded === undefined) return err(rs);
+      row = decoded;
+      return ok(0);
+    });
+    if (st !== Status.Success) return err(st);
+    if (hash === undefined || row === undefined) {
+      return err(Status.DatabaseError);
+    }
+    return ok({ hash, row });
   }
 
   // del removes one hash, its row, and its index keys. A missing hash is success.
-  #del(hash: Uint8Array): Status {
-    const [id, ist] = this.#idOf(hash);
+  async #del(hash: Uint8Array): Promise<Status> {
+    const [id, ist] = await this.#idOf(hash);
     if (ist !== Status.Success) return ist;
     if (id === undefined) return Status.Success;
-    const [hit, hst] = this.#at(id);
+    const [hit, hst] = await this.#at(id);
     if (hst !== Status.Success) return hst;
     if (hit === undefined) return Status.DatabaseError;
-    const ust = this.#unindex(id, hit.row);
+    const ust = await this.#unindex(id, hit.row);
     if (ust !== Status.Success) return ust;
-    const hdel = this.hash.remove(hash);
+    const hdel = await this.hash.remove(hash);
     if (hdel !== Status.Success) {
-      this.#index(id, hit.row);
+      await this.#index(id, hit.row);
       return hdel;
     }
-    putBE(idKey, 0, id);
-    const rdel = this.row.remove(idKey);
+    const key = idKey(id);
+    const rdel = await this.row.remove(key);
     if (rdel !== Status.Success) {
-      putBE(idKey, 0, id);
-      this.hash.put(hash, idKey.slice());
-      this.#index(id, hit.row);
+      await this.hash.put(hash, key);
+      await this.#index(id, hit.row);
       return rdel;
     }
     return Status.Success;
   }
 
   // index inserts the eid and apld keys for rowId.
-  #index(rowId: number, row: MsgRow): Status {
+  async #index(rowId: number, row: MsgRow): Promise<Status> {
     const [key, st] = eidKey(row, rowId);
     if (st !== Status.Success) return st;
-    const est = this.eid.put(key, emptyVal, true);
+    if (key === undefined) return Status.DatabaseError;
+    const est = await this.eid.put(key, emptyVal, true);
     if (est !== Status.Success) return est;
     return this.apld.put(apldKey(row.apld, rowId), emptyVal, true);
   }
 
   // unindex drops the eid and apld keys. A missing key is success.
-  #unindex(rowId: number, row: MsgRow): Status {
+  async #unindex(rowId: number, row: MsgRow): Promise<Status> {
     const [key, st] = eidKey(row, rowId);
     if (st !== Status.Success) return st;
-    const est = this.eid.remove(key);
+    if (key === undefined) return Status.DatabaseError;
+    const est = await this.eid.remove(key);
     if (est !== Status.Success) return est;
     return this.apld.remove(apldKey(row.apld, rowId));
   }
 
   // listAll returns every message in row-id order, optionally without the body.
-  #listAll(body: boolean): ValStat<MsgHit[]> {
+  async #listAll(body: boolean): Promise<ValStat<MsgHit[]>> {
     const out: MsgHit[] = [];
     let fail = Status.Success;
-    const st = this.row.scan(new Uint8Array(0), (key, cell) => {
+    const st = await this.row.scan(new Uint8Array(0), async (key, cell) => {
       if (key.byteLength !== 4) {
         fail = Status.InvalidMessage;
         return false;
       }
-      const [hit, rst] = this.#hit(cell);
+      const [hit, rst] = await this.#hit(cell, body);
       if (rst !== Status.Success) {
         fail = rst;
         return false;
       }
-      out.push(body ? hit : { hash: hit.hash, row: stripBody(hit.row) });
+      if (hit === undefined) {
+        fail = Status.DatabaseError;
+        return false;
+      }
+      out.push(hit);
       return true;
     });
     if (st !== Status.Success) return err(st);
@@ -421,20 +488,24 @@ export class Msgs {
   }
 
   // listApld returns messages whose apld letter is apld.
-  #listApld(apld: number, body: boolean): ValStat<MsgHit[]> {
+  async #listApld(apld: number, body: boolean): Promise<ValStat<MsgHit[]>> {
     const out: MsgHit[] = [];
     let fail = Status.Success;
-    const st = this.apld.scan(Uint8Array.of(apld), (key) => {
+    const st = await this.apld.scan(Uint8Array.of(apld), async (key) => {
       if (key.byteLength !== 5) {
         fail = Status.InvalidMessage;
         return false;
       }
-      const [hit, rst] = this.#at(readBE(key, 1));
-      if (rst !== Status.Success || hit === undefined) {
-        fail = rst === Status.Success ? Status.DatabaseError : rst;
+      const [hit, rst] = await this.#at(readBE(key, 1), body);
+      if (rst !== Status.Success) {
+        fail = rst;
         return false;
       }
-      out.push(body ? hit : { hash: hit.hash, row: stripBody(hit.row) });
+      if (hit === undefined) {
+        fail = Status.DatabaseError;
+        return false;
+      }
+      out.push(hit);
       return true;
     });
     if (st !== Status.Success) return err(st);

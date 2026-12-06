@@ -60,6 +60,7 @@ import {
   IEntity,
   IEntRow,
   IOp,
+  TagSpec,
 } from "../shared/types";
 import { objEq } from "../objEq";
 import { err, ok, ValStat } from "../shared/valstat";
@@ -175,6 +176,10 @@ export class CachedEntDB implements IEntDB {
   private inflight = 0;
   /** In-flight warmType per type (not on the persist/ingest chain). */
   private warmP = new Map<string, Promise<Status>>();
+  /** In-flight index queries. A repeated tag list waits on the first one. */
+  private qP = new Map<string, Promise<ValStat<IEntity[]>>>();
+  /** Index queries whose rows are all in mem. A full type uses warmed. */
+  private filled = new Set<string>();
 
   constructor(
     durable: IEntDB,
@@ -325,6 +330,7 @@ export class CachedEntDB implements IEntDB {
       }
       await this.mem.clear();
       this.warmed.clear();
+      this.filled.clear();
       return Status.Success;
     });
   }
@@ -337,6 +343,7 @@ export class CachedEntDB implements IEntDB {
       if (st !== Status.Success) return st;
       await this.mem.clear();
       this.warmed.clear();
+      this.filled.clear();
       return Status.Success;
     });
   }
@@ -484,19 +491,13 @@ export class CachedEntDB implements IEntDB {
     eid: EntityID,
   ): Promise<ValStat<IEntRow<T> | undefined>> {
     const key = btob64(eid);
-    if (this.mem.ents.has(key)) {
-      return this.mem.getRow<T>(eid);
-    }
+    if (this.mem.ents.has(key)) return this.mem.getRow<T>(eid);
     // Off the persist/ingest chain — same reason as first getEntities.
     const [row, st] = await this.durable.getRow<T>(eid);
-    if (st !== Status.Success) {
-      return err(st);
-    }
+    if (st !== Status.Success) return err(st);
     if (row) {
       const curr = this.mem.ents.get(key);
-      if (!curr || rowWins(row, curr)) {
-        this.mem.put(row);
-      }
+      if (!curr || rowWins(row, curr)) this.mem.put(row);
     }
     return this.mem.getRow<T>(eid);
   }
@@ -505,59 +506,96 @@ export class CachedEntDB implements IEntDB {
     eid: EntityID,
   ): Promise<ValStat<IEntity<T> | undefined>> {
     const [row, st] = await this.getRow<T>(eid);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    if (row === undefined || !isLiveEnt(row)) {
-      return ok(undefined);
-    }
+    if (st !== Status.Success) return err(st);
+    if (row === undefined || !isLiveEnt(row)) return ok(undefined);
     return ok(row);
   }
 
   async getEntities<T>(
     query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    // Warm: mem only.
-    // In-flight local write: serve mem now (optimistic row); warm in background.
-    // Cold: load this type from durable *off* the persist/ingest chain so a
-    // worker dirty-eid ingest cannot block first UI hydration.
-    if (this.warmed.has(query.type)) {
-      dipLog("getEntities mem", { type: query.type });
-      return this.mem.getEntities<T>(query);
+    // A full type list warms mem. A tag or time query reads that index only
+    // and keeps the ents those pages held.
+    if (this.warmed.has(query.type)) return this.mem.getEntities<T>(query);
+    if (!fullType(query)) {
+      const key = JSON.stringify(queryOf(query));
+      if (this.filled.has(key)) return this.mem.getEntities<T>(query);
+      return this.#query<T>(query, key);
     }
     if (this.inflight > 0) {
-      dipLog("getEntities inflight-mem", { type: query.type });
       this.ensureWarm(query.type);
       return this.mem.getEntities<T>(query);
     }
-    dipLog("getEntities beginWarm", { type: query.type });
     const st = await this.beginWarm(query.type);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    dipLog("getEntities afterWarm", { type: query.type });
+    if (st !== Status.Success) return err(st);
     return this.mem.getEntities<T>(query);
   }
 
+  // query reads one index and keeps those ents. It does not warm the type.
+  #query<T>(
+    query: EntitiesQuery,
+    key: string,
+  ): Promise<ValStat<IEntity<T>[]>> {
+    const hit = this.qP.get(key);
+    if (hit !== undefined) {
+      return hit.then((got) => {
+        if (got[1] !== Status.Success) return err(got[1]);
+        return this.mem.getEntities<T>(query);
+      });
+    }
+    const p = this.#readQuery(query, key);
+    this.qP.set(key, p);
+    void p.finally(() => {
+      this.qP.delete(key);
+    });
+    return p.then((got) => {
+      if (got[1] !== Status.Success) return err(got[1]);
+      return this.mem.getEntities<T>(query);
+    });
+  }
+
+  // readQuery loads one index query and stores each ent in mem.
+  async #readQuery(
+    query: EntitiesQuery,
+    key: string,
+  ): Promise<ValStat<IEntity[]>> {
+    const [ents, st] = await this.durable.getEntities(query);
+    if (st !== Status.Success) return err(st);
+    const rows = ents ?? [];
+    for (const ent of rows) this.mem.put(ent);
+    this.filled.add(key);
+    return ok(rows);
+  }
+
   async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
-    if (this.warmed.has(type)) {
-      return this.mem.countEntities({ type });
-    }
-    if (this.inflight > 0) {
-      this.ensureWarm(type);
-      return this.mem.countEntities({ type });
-    }
-    const st = await this.beginWarm(type);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    return this.mem.countEntities({ type });
+    if (this.warmed.has(type)) return this.mem.countEntities({ type });
+    return this.durable.countEntities({ type });
   }
 
   /** Durable authority — mem may be only partially warm. */
   async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
     return this.durable.checksum(crypto);
   }
+}
+
+// fullType is a list of every ent of that type.
+function fullType(q: EntitiesQuery): boolean {
+  return !("pid" in q) && !("tag" in q) && !("updatedAt" in q);
+}
+
+// queryOf names which index the list asked for.
+function queryOf(q: EntitiesQuery): Record<string, string> {
+  if ("pid" in q) return { type: q.type, by: "pid" };
+  if ("tag" in q) return { type: q.type, by: "tag", spec: tagText(q.tag) };
+  if ("updatedAt" in q) return { type: q.type, by: "updatedAt" };
+  return { type: q.type, by: "type" };
+}
+
+// tagText is a short form of a tag query.
+function tagText(tag: TagSpec): string {
+  if (typeof tag === "string") return tag;
+  if ("prefix" in tag) return "prefix " + tag.prefix;
+  return tag.range.start + ".." + tag.range.end;
 }
 
 // peerPull installs a peer commit's pages. Other durables read through.

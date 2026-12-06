@@ -1,11 +1,11 @@
 // msgrow encodes an archived message and the keys that point at its row id.
 
-import { Decoder, Encoder } from "../codec.ts";
+import { Decoder, decodeVarInt, Encoder } from "../codec.ts";
 import { Status } from "../consts.ts";
 import { err, ok, ValStat } from "../valstat.ts";
 import { putBE } from "./bytes.ts";
 import { prefixEnd } from "./indexes.ts";
-import { spillMaxLen } from "./spill.ts";
+import { spillMaxLen, type SpillPull } from "./spill.ts";
 import {
   be32,
   be64,
@@ -41,6 +41,8 @@ export type MsgRow = {
   ctr: number;
   typ: string;
   body?: Uint8Array;
+  // len is the body size when body was not copied.
+  len?: number;
   apld: number;
   err?: number;
   rlm?: string;
@@ -105,6 +107,8 @@ export function stripBody(row: MsgRow): MsgRow {
   };
   if (row.err !== undefined) next.err = row.err;
   if (row.rlm !== undefined) next.rlm = row.rlm;
+  const len = row.body?.byteLength ?? row.len;
+  if (len !== undefined && len > 0) next.len = len;
   return next;
 }
 
@@ -197,4 +201,101 @@ export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
   }
   if (!dec.done()) return err(Status.InvalidMessage);
   return ok(row);
+}
+
+// decodeHead reads a message and skips its body bytes. len is that size.
+export async function decodeHead(pull: SpillPull): Promise<ValStat<MsgRow>> {
+  const [head, hst] = await pull.take(2);
+  if (hst !== Status.Success || head === undefined) {
+    return err(bad(hst));
+  }
+  const apld = head[0] ?? 0;
+  const flags = head[1] ?? 0;
+  if (!isApld(apld) || (flags & ~msgFlags) !== 0) {
+    return err(Status.InvalidMessage);
+  }
+  const [eid, est] = await pullBytes(pull, eidMaxLen);
+  if (est !== Status.Success || eid === undefined) return err(bad(est));
+  if (eid.byteLength < 1) return err(Status.InvalidMessage);
+  const [off, ost] = await pullVar(pull, numMaxLen);
+  if (ost !== Status.Success || !safe(off)) return err(bad(ost));
+  const [ctr, cst] = await pullVar(pull, numMaxLen);
+  if (cst !== Status.Success || !safe(ctr)) return err(bad(cst));
+  const row: MsgRow = { eid, off, ctr, typ: "", apld };
+  if ((flags & flagTyp) !== 0) {
+    const [typ, st] = await pullText(pull, typMaxLen);
+    if (st !== Status.Success || typ === undefined) return err(bad(st));
+    row.typ = typ;
+  }
+  if ((flags & flagBody) !== 0) {
+    const [len, st] = await pullVar(pull, numMaxLen);
+    if (st !== Status.Success || !safe(len)) return err(bad(st));
+    if (len > spillMaxLen) return err(Status.VarLimitExceeded);
+    const skipped = await pull.skip(len);
+    if (skipped !== Status.Success) return err(skipped);
+    if (len > 0) row.len = len;
+  }
+  if ((flags & flagErr) !== 0) {
+    const [code, st] = await pullVar(pull, errMaxLen);
+    if (st !== Status.Success || !safe(code)) return err(bad(st));
+    row.err = code;
+  }
+  if ((flags & flagRlm) !== 0) {
+    const [rlm, st] = await pullText(pull, rlmMaxLen);
+    if (st !== Status.Success || rlm === undefined) return err(bad(st));
+    row.rlm = rlm;
+  }
+  return ok(row);
+}
+
+// bad turns a success-with-no-value into InvalidMessage.
+function bad(st: Status): Exclude<Status, Status.Success> {
+  if (st === Status.Success) return Status.InvalidMessage;
+  return st;
+}
+
+// pullVar reads one varint of at most maxLen bytes.
+async function pullVar(
+  pull: SpillPull,
+  maxLen: number,
+): Promise<ValStat<number>> {
+  const buf = new Uint8Array(maxLen);
+  let n = 0;
+  for (;;) {
+    if (n >= maxLen) return err(Status.VarLimitExceeded);
+    const [b, st] = await pull.take(1);
+    if (st !== Status.Success || b === undefined) return err(bad(st));
+    const byte = b[0];
+    if (byte === undefined) return err(Status.InvalidMessage);
+    buf[n] = byte;
+    n++;
+    if ((byte & 0x80) === 0) break;
+  }
+  const [res, st] = decodeVarInt(buf.subarray(0, n));
+  if (st !== Status.Success || res === undefined) return err(bad(st));
+  const val = res.value;
+  const num = typeof val === "bigint" ? Number(val) : val;
+  if (!Number.isSafeInteger(num)) return err(Status.InvalidMessage);
+  return ok(num);
+}
+
+// pullBytes reads a length prefix and that many bytes.
+async function pullBytes(
+  pull: SpillPull,
+  maxLen: number,
+): Promise<ValStat<Uint8Array>> {
+  const [len, st] = await pullVar(pull, numMaxLen);
+  if (st !== Status.Success || len === undefined) return err(bad(st));
+  if (len > maxLen) return err(Status.VarLimitExceeded);
+  return pull.take(len);
+}
+
+// pullText reads a length-prefixed UTF-8 string.
+async function pullText(
+  pull: SpillPull,
+  maxLen: number,
+): Promise<ValStat<string>> {
+  const [bytes, st] = await pullBytes(pull, maxLen);
+  if (st !== Status.Success || bytes === undefined) return err(bad(st));
+  return ok(new TextDecoder().decode(bytes));
 }

@@ -189,24 +189,24 @@ function buildSql(): void {
 }
 
 // createTree creates an empty TreeDB.
-function createTree(): TreeDB {
+async function createTree(): Promise<TreeDB> {
   const io = take(openPageFile(treePath), "tree");
-  return take(TreeDB.create(io, new PageSeal()), "tree");
+  return take(await TreeDB.create(io, new PageSeal()), "tree");
 }
 
 // openTree opens the TreeDB written by buildTree.
-function openTree(): TreeDB {
+async function openTree(): Promise<TreeDB> {
   const io = take(openPageFile(treePath), "tree");
-  return take(TreeDB.open(io, new PageSeal()), "tree");
+  return take(await TreeDB.open(io, new PageSeal()), "tree");
 }
 
 // buildTree writes the fixture, including the tombstone at index 2.
-function buildTree(): void {
-  const db = createTree();
+async function buildTree(): Promise<void> {
+  const db = await createTree();
   for (let i = 0; i < listN; i++) {
     const live = i !== tombAt;
     const hot = live && i % hotStep === 0;
-    const st = db.put({
+    const st = await db.put({
       eid: eidAt(1_000 + i),
       crd: createdMs,
       upd: createdMs + (i === tombAt ? listN : i),
@@ -218,14 +218,14 @@ function buildTree(): void {
     });
     if (st !== Status.Success) throw new Error("put");
   }
-  if (db.flush() !== Status.Success) throw new Error("flush");
+  if (await db.flush() !== Status.Success) throw new Error("flush");
   db.close();
 }
 
 // checkTree reads back insert n.
-function checkTree(trees: TreeDB, n: number): void {
+async function checkTree(trees: TreeDB, n: number): Promise<void> {
   const row = rowAt(n);
-  const [ent, st] = trees.get(row.eid);
+  const [ent, st] = await trees.get(row.eid);
   if (st !== Status.Success || ent === undefined) throw new Error("get");
   if (ent.type !== "note") throw new Error("typ");
   if (ent.updatedAt.getTime() !== row.upd) throw new Error("upd");
@@ -235,36 +235,36 @@ function checkTree(trees: TreeDB, n: number): void {
 }
 
 // treePut times put and flush of insert n. The caller checks it afterward.
-function treePut(trees: TreeDB, n: number): number {
+async function treePut(trees: TreeDB, n: number): Promise<number> {
   const t0 = performance.now();
-  if (trees.put(rowAt(n)) !== Status.Success) throw new Error("put");
-  if (trees.flush() !== Status.Success) throw new Error("flush");
+  if (await trees.put(rowAt(n)) !== Status.Success) throw new Error("put");
+  if (await trees.flush() !== Status.Success) throw new Error("flush");
   return performance.now() - t0;
 }
 
 // treeSamples times cold reopens, then warm inserts on one pager.
-function treeSamples(): { cold: number[]; warm: number[] } {
+async function treeSamples(): Promise<{ cold: number[]; warm: number[] }> {
   const cold: number[] = [];
-  let trees = openTree();
+  let trees = await openTree();
   for (let i = 0; i < coldN; i++) {
     trees.close();
     dropCache(treePath);
-    trees = openTree();
-    cold.push(treePut(trees, i));
-    checkTree(trees, i);
+    trees = await openTree();
+    cold.push(await treePut(trees, i));
+    await checkTree(trees, i);
   }
   trees.close();
 
   // Warm the leaves the append touches, then time the next inserts.
-  trees = openTree();
+  trees = await openTree();
   const warmAt = coldN;
-  treePut(trees, warmAt);
-  checkTree(trees, warmAt);
+  await treePut(trees, warmAt);
+  await checkTree(trees, warmAt);
   const warm: number[] = [];
   for (let i = 0; i < warmN; i++) {
     const n = warmAt + 1 + i;
-    warm.push(treePut(trees, n));
-    checkTree(trees, n);
+    warm.push(await treePut(trees, n));
+    await checkTree(trees, n);
   }
   trees.close();
   return { cold, warm };
@@ -358,13 +358,13 @@ buildSql();
 console.log(`sqlite build ${(performance.now() - builtSql).toFixed(0)} ms`);
 console.log("building tree");
 const builtTree = performance.now();
-buildTree();
+await buildTree();
 console.log(`tree build ${(performance.now() - builtTree).toFixed(0)} ms`);
 const sqlBytes = (await Deno.stat(sqlPath)).size;
 const treeBytes = (await Deno.stat(treePath)).size;
 console.log(`sqlite ${sqlBytes} tree ${treeBytes}`);
 
-const tree = treeSamples();
+const tree = await treeSamples();
 const sql = sqlSamples();
 report("tree insert cold", tree.cold);
 report("tree insert warm", tree.warm);

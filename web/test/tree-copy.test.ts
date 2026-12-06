@@ -109,13 +109,21 @@ function pageDB(name: string): IDBDatabase {
           };
         },
       };
-      queueMicrotask(() => {
-        while (ops.length > 0) {
-          const op = ops.shift();
-          if (op !== undefined) op();
-        }
-        tx.oncomplete?.();
-      });
+      // Commit after the walk's awaits. A pending request keeps it open.
+      const pump = () => {
+        setTimeout(() => {
+          if (ops.length === 0) {
+            tx.oncomplete?.();
+            return;
+          }
+          while (ops.length > 0) {
+            const op = ops.shift();
+            if (op !== undefined) op();
+          }
+          pump();
+        }, 0);
+      };
+      pump();
       return tx;
     },
   };

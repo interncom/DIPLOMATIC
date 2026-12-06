@@ -7,22 +7,18 @@ import { pageBytes } from "./pager.ts";
 
 // PageSeal is the at-rest boundary for one pager file.
 export class PageSeal {
-  // seal returns a new buffer holding the at-rest bytes of plain.
-  // id is the page index. A cipher binds the page to it. plain is left unchanged.
+  // seal returns plain. A cipher overrides this and returns a new buffer.
+  // id is the page index. plain is left unchanged.
   seal(id: number, plain: Uint8Array): ValStat<Uint8Array> {
     if (!Number.isInteger(id) || id < 0) return err(Status.InvalidParam);
     if (plain.byteLength !== pageBytes) return err(Status.InvalidMessage);
-    const out = new Uint8Array(pageBytes);
-    out.set(plain);
-    return ok(out);
+    return ok(plain);
   }
 
-  // open returns a new buffer holding the plaintext of an at-rest page.
+  // open returns stored. A cipher overrides this and returns a new buffer.
   open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
     if (!Number.isInteger(id) || id < 0) return err(Status.InvalidParam);
     if (stored.byteLength !== pageBytes) return err(Status.InvalidMessage);
-    const out = new Uint8Array(pageBytes);
-    out.set(stored);
-    return ok(out);
+    return ok(stored);
   }
 }

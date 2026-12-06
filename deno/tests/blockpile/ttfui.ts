@@ -337,8 +337,8 @@ function checkEids(ents: Ent[], idxs: number[]): void {
 }
 
 // buildTree writes the fixture into a TreeDB file.
-function buildTree(): void {
-  const db = createTree();
+async function buildTree(): Promise<void> {
+  const db = await createTree();
   let parent: EntityID | undefined;
   for (let i = 0; i < listN; i++) {
     const id = eidAt(1_000 + i);
@@ -348,7 +348,7 @@ function buildTree(): void {
     const name = i % taskStep === 0 ? "task" : "note";
     const hot = live && i % hotStep === 0;
     const pid = live && i % 32 === 1 ? parent : undefined;
-    const st = db.put({
+    const st = await db.put({
       eid: id,
       crd: createdMs,
       upd,
@@ -360,20 +360,20 @@ function buildTree(): void {
     });
     if (st !== Status.Success) throw new Error("put");
   }
-  if (db.flush() !== Status.Success) throw new Error("flush");
+  if (await db.flush() !== Status.Success) throw new Error("flush");
   db.close();
 }
 
 // createTree creates an empty TreeDB on treePath.
-function createTree(): TreeDB {
+async function createTree(): Promise<TreeDB> {
   const io = take(openPageFile(treePath), "tree");
-  return take(TreeDB.create(io, new PageSeal()), "tree");
+  return take(await TreeDB.create(io, new PageSeal()), "tree");
 }
 
 // openTree opens the TreeDB written by buildTree.
-function openTree(): TreeDB {
+async function openTree(): Promise<TreeDB> {
   const io = take(openPageFile(treePath), "tree");
-  return take(TreeDB.open(io, new PageSeal()), "tree");
+  return take(await TreeDB.open(io, new PageSeal()), "tree");
 }
 
 await Deno.remove(root, { recursive: true }).catch(() => undefined);
@@ -383,7 +383,7 @@ buildSql();
 console.log(`sqlite build ${(performance.now() - builtSql).toFixed(0)} ms`);
 console.log("building tree");
 const builtTree = performance.now();
-buildTree();
+await buildTree();
 console.log(`tree build ${(performance.now() - builtTree).toFixed(0)} ms`);
 const sqlBytes = (await Deno.stat(sqlPath)).size;
 const treeBytes = (await Deno.stat(treePath)).size;
@@ -416,13 +416,17 @@ check(sqlFrame(byTag, "hot"), hotIdxs, "hot");
 checkEids(sqlFrame(byTag, "hot"), hotIdxs);
 check(sqlFrame(byEid, oneEid), [oneIdx], "one");
 checkEids(sqlFrame(byEid, oneEid), [oneIdx]);
-let trees = openTree();
-check(take(trees.byType("task", frameN), "task"), taskIdxs, "task");
-checkEids(take(trees.byType("task", frameN), "task"), taskIdxs);
-check(take(trees.byTag("hot", frameN), "hot"), hotIdxs, "hot");
-checkEids(take(trees.byTag("hot", frameN), "hot"), hotIdxs);
-check(treeOne(trees, oneEid).ents, [oneIdx], "one");
-checkEids(treeOne(trees, oneEid).ents, [oneIdx]);
+let trees = await openTree();
+await check(take(await trees.byType("task", frameN), "task"), taskIdxs, "task");
+await checkEids(
+  take(await trees.byType("task", frameN), "task"),
+  taskIdxs,
+);
+await check(take(await trees.byTag("hot", frameN), "hot"), hotIdxs, "hot");
+await checkEids(take(await trees.byTag("hot", frameN), "hot"), hotIdxs);
+const one = await treeOne(trees, oneEid);
+check(one.ents, [oneIdx], "one");
+checkEids(one.ents, [oneIdx]);
 console.log("checked");
 
 // sqlSamples times kind. Cold reopens the database after dropping its cache.
@@ -453,16 +457,19 @@ function sqlSamples(kind: "task" | "hot", cold: boolean): Sample[] {
 }
 
 // treeOne times one ent from the eid tree.
-function treeOne(trees: TreeDB, eid: Uint8Array): Frame {
+async function treeOne(trees: TreeDB, eid: Uint8Array): Promise<Frame> {
   const t0 = performance.now();
-  const [ent, st] = trees.get(eid);
+  const [ent, st] = await trees.get(eid);
   if (st !== Status.Success || ent === undefined) throw new Error("ent");
   const ms = performance.now() - t0;
   return { ents: [ent], head: ms, ms };
 }
 
 // treeSamples times kind on the order index. Cold reopens the pager after dropping its cache.
-function treeSamples(kind: "task" | "hot", cold: boolean): Sample[] {
+async function treeSamples(
+  kind: "task" | "hot",
+  cold: boolean,
+): Promise<Sample[]> {
   const rows: Sample[] = [];
   const n = cold ? 5 : 10;
   const idxs = kind === "task" ? taskIdxs : hotIdxs;
@@ -470,12 +477,12 @@ function treeSamples(kind: "task" | "hot", cold: boolean): Sample[] {
     if (cold) {
       trees.close();
       dropCache(treePath);
-      trees = openTree();
+      trees = await openTree();
     }
     const t0 = performance.now();
     const ents = kind === "task"
-      ? take(trees.byType("task", frameN), "task")
-      : take(trees.byTag("hot", frameN), "hot");
+      ? take(await trees.byType("task", frameN), "task")
+      : take(await trees.byTag("hot", frameN), "hot");
     const ms = performance.now() - t0;
     check(ents, idxs, kind);
     checkEids(ents, idxs);
@@ -485,16 +492,16 @@ function treeSamples(kind: "task" | "hot", cold: boolean): Sample[] {
 }
 
 // treeOneSamples times one ent. Cold reopens the pager after dropping its cache.
-function treeOneSamples(cold: boolean): Sample[] {
+async function treeOneSamples(cold: boolean): Promise<Sample[]> {
   const rows: Sample[] = [];
   const n = cold ? 5 : 10;
   for (let i = 0; i < n; i++) {
     if (cold) {
       trees.close();
       dropCache(treePath);
-      trees = openTree();
+      trees = await openTree();
     }
-    const frame = treeOne(trees, oneEid);
+    const frame = await treeOne(trees, oneEid);
     check(frame.ents, [oneIdx], "one");
     checkEids(frame.ents, [oneIdx]);
     rows.push({ ms: frame.ms, head: frame.head });
@@ -543,12 +550,12 @@ const sqlHotCold = sqlSamples("hot", true);
 const sqlHotWarm = sqlSamples("hot", false);
 const sqlOneCold = sqlOneSamples(true);
 const sqlOneWarm = sqlOneSamples(false);
-const treeTaskCold = treeSamples("task", true);
-const treeTaskWarm = treeSamples("task", false);
-const treeHotCold = treeSamples("hot", true);
-const treeHotWarm = treeSamples("hot", false);
-const treeOneCold = treeOneSamples(true);
-const treeOneWarm = treeOneSamples(false);
+const treeTaskCold = await treeSamples("task", true);
+const treeTaskWarm = await treeSamples("task", false);
+const treeHotCold = await treeSamples("hot", true);
+const treeHotWarm = await treeSamples("hot", false);
+const treeOneCold = await treeOneSamples(true);
+const treeOneWarm = await treeOneSamples(false);
 report("sqlite type cold", sqlTaskCold);
 report("sqlite type warm", sqlTaskWarm);
 report("sqlite tag cold", sqlHotCold);

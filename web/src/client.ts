@@ -83,6 +83,25 @@ import {
   WipeOpts,
 } from "./types";
 
+// batchEnd is the index after this archive batch. A batch is 100 messages or 100KB.
+function batchEnd(ordered: readonly IStoredMessage[], from: number): number {
+  let totalBytes = 0;
+  let count = 0;
+  let end = from;
+  for (
+    let i = from;
+    i < ordered.length && count < 100 && totalBytes < 100 * 1024;
+    i++
+  ) {
+    const row = ordered[i];
+    if (row === undefined) break;
+    totalBytes += row.head.len;
+    count++;
+    end = i + 1;
+  }
+  return end;
+}
+
 /** IMessage views of local write parts. */
 function msgsFromParts(parts: IMsgParts[]): IMessage[] {
   return parts.map(({ head, body }) => ({
@@ -392,24 +411,56 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     return this.enqueueApplyJob(() => this.doDrainApplyQueue());
   }
 
+  // bodies loads each head. A missing row is undefined.
+  private async bodies(
+    heads: readonly IStoredMessage[],
+  ): Promise<IStoredMessage[] | undefined> {
+    const out: IStoredMessage[] = [];
+    for (const head of heads) {
+      const row = await this.store.messages.get(head.hash);
+      if (row === undefined) return undefined;
+      out.push(row);
+    }
+    return out;
+  }
+
   private async doDrainApplyQueue(): Promise<Status[]> {
-    const pending = await this.store.messages.list({ apld: APLD_PENDING });
+    const pending = await this.store.messages.list({
+      apld: APLD_PENDING,
+      body: false,
+    });
     if (pending.length < 1) {
       return [];
     }
     // Newest HLC first: final ent state appears early; obsolete ops still
     // no-op in EntDB. (IDB list order by apld index is not HLC order.)
     const ordered = sortByHlcDesc(pending, (m) => m.head);
-    const stats = await this.applyStored(ordered);
+    const stats: Status[] = [];
+    const toUpload: Hash[] = [];
+    let from = 0;
+    while (from < ordered.length) {
+      const end = batchEnd(ordered, from);
+      const part = ordered.slice(from, end);
+      const loaded = await this.bodies(part);
+      if (loaded === undefined) {
+        while (stats.length < ordered.length) {
+          stats.push(Status.DatabaseError);
+        }
+        break;
+      }
+      const partStats = await this.applyStored(loaded);
+      for (let i = 0; i < part.length; i++) {
+        const st = partStats[i] ?? Status.InternalError;
+        stats.push(st);
+        if (st === Status.Success || st === Status.NoChange) {
+          const row = part[i];
+          if (row !== undefined) toUpload.push(row.hash);
+        }
+      }
+      from = end;
+    }
 
     // Fan out applied inbound msgs. noteHave already names hosts that have them.
-    const toUpload: Hash[] = [];
-    for (let i = 0; i < ordered.length; i++) {
-      const st = stats[i];
-      if (st === Status.Success || st === Status.NoChange) {
-        toUpload.push(ordered[i].hash);
-      }
-    }
     if (toUpload.length > 0) await this.enqUploads(toUpload);
     return stats;
   }
@@ -511,10 +562,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    * Success/NoChange → APLD_APPLIED; terminal failures → APLD_ERROR;
    * transient stay APLD_PENDING.
    *
-   * TODO: may need to chunk large batches (memory / IDB / UI). Also test edge
-   * cases: state.apply returning stats.length !== msgs.length (short/long
-   * array, holes) — mark paths currently index stats[i] against stored[i]
-   * without validating length alignment.
+   * Drain and replay pass one batch of at most 100 messages or 100KB.
    */
   private async applyStored(stored: IStoredMessage[]): Promise<Status[]> {
     if (stored.length < 1) {
@@ -1112,8 +1160,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return clearStat;
     }
 
-    // TODO: could message store just maintain these in sorted order so we don't have to sort manually?
-    const all = await this.store.messages.list();
+    const all = await this.store.messages.list({ body: false });
     const ordered = sortByHlcDesc(all, (m) => m.head);
     const total = ordered.length;
     if (total < 1) {
@@ -1123,20 +1170,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
     let processed = 0;
     while (processed < ordered.length) {
-      let totalBytes = 0;
-      let count = 0;
-      let end = processed;
-      for (
-        let i = processed;
-        i < ordered.length && count < 100 && totalBytes < 100 * 1024;
-        i++
-      ) {
-        totalBytes += ordered[i].head.len;
-        count++;
-        end = i + 1;
-      }
+      const end = batchEnd(ordered, processed);
       const batch = ordered.slice(processed, end);
-      await this.applyStored(batch);
+      const loaded = await this.bodies(batch);
+      if (loaded === undefined) {
+        this.emitProgress({ phase: "idle" });
+        return Status.DatabaseError;
+      }
+      await this.applyStored(loaded);
       this.emitProgress({
         phase: "exec",
         done: end,

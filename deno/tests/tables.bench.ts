@@ -13,7 +13,7 @@ const MiB = 1024 * 1024;
 class MemIO implements PageIO {
   buf = new Uint8Array(0);
 
-  read(off: number, len: number): ValStat<Uint8Array> {
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
     if (this.buf.byteLength === 0 && off === 0) return err(Status.NotFound);
     if (off < 0 || len < 0 || off + len > this.buf.byteLength) {
       return err(Status.StorageError);
@@ -70,8 +70,8 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 }
 
 // fresh opens an empty protocol pager.
-function fresh(): Msgs {
-  const [msgs, st] = Msgs.create(new MemIO(), new PageSeal());
+async function fresh(): Promise<Msgs> {
+  const [msgs, st] = await Msgs.create(new MemIO(), new PageSeal());
   if (st !== Status.Success) throw new Error("msgs");
   return msgs;
 }
@@ -92,15 +92,15 @@ const live: Array<[string, Uint8Array]> = [
   ["1KiB", small.bytes],
 ];
 for (const [label, bytes] of live) {
-  const msgs = fresh();
+  const msgs = await fresh();
   let i = 0;
   Deno.bench(`put ${label} into a live archive`, {
     group: "archive",
     n: 32,
     warmup: 4,
-  }, () => {
+  }, async () => {
     i += 1;
-    const st = msgs.put(hash(i), msg(i, bytes));
+    const st = await msgs.put(hash(i), msg(i, bytes));
     if (st !== Status.Success) throw new Error("put");
   });
 }
@@ -110,10 +110,15 @@ const puts: Array<[string, MsgRow]> = [
   ["10MiB", big.row],
 ];
 for (const [label, row] of puts) {
-  Deno.bench(`put ${label}`, { group: "archive", n: 2, warmup: 1 }, () => {
-    const st = fresh().put(hash(1), row);
-    if (st !== Status.Success) throw new Error("put");
-  });
+  Deno.bench(
+    `put ${label}`,
+    { group: "archive", n: 2, warmup: 1 },
+    async () => {
+      const opened = await fresh();
+      const st = await opened.put(hash(1), row);
+      if (st !== Status.Success) throw new Error("put");
+    },
+  );
 }
 
 const gets: Array<[string, MsgRow, number]> = [
@@ -123,15 +128,19 @@ const gets: Array<[string, MsgRow, number]> = [
   ["10MiB", big.row, 2],
 ];
 for (const [label, row, times] of gets) {
-  const msgs = fresh();
-  if (msgs.put(hash(1), row) !== Status.Success) throw new Error("seed");
+  const msgs = await fresh();
+  if (await msgs.put(hash(1), row) !== Status.Success) throw new Error("seed");
   let n = 0;
-  Deno.bench(`get ${label}`, { group: "archive", n: times, warmup: 1 }, () => {
-    const [got, st] = msgs.get(hash(1));
-    if (st !== Status.Success || got?.body === undefined) {
-      throw new Error("get");
-    }
-    n += got.body[0] ?? 0;
-  });
+  Deno.bench(
+    `get ${label}`,
+    { group: "archive", n: times, warmup: 1 },
+    async () => {
+      const [got, st] = await msgs.get(hash(1));
+      if (st !== Status.Success || got?.body === undefined) {
+        throw new Error("get");
+      }
+      n += got.body[0] ?? 0;
+    },
+  );
   if (n < 0) throw new Error("sink");
 }

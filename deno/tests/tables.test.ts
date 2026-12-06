@@ -30,7 +30,7 @@ class MemIO implements PageIO {
   buf = new Uint8Array(0);
 
   // read copies len bytes at off. An empty file is NotFound.
-  read(off: number, len: number): ValStat<Uint8Array> {
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
     if (this.buf.byteLength === 0 && off === 0) return err(Status.NotFound);
     if (off < 0 || len < 0 || off + len > this.buf.byteLength) {
       return err(Status.StorageError);
@@ -85,146 +85,146 @@ function msg(n: number, ctr: number, off = 0): MsgRow {
 }
 
 // openMsgs creates a message pager.
-function openMsgs(io: PageIO = new MemIO()): { io: MemIO; msgs: Msgs } {
+async function openMsgs(io: PageIO = new MemIO()) {
   const mem = io instanceof MemIO ? io : new MemIO();
-  const [msgs, st] = Msgs.create(mem, plain);
+  const [msgs, st] = await Msgs.create(mem, plain);
   if (st !== Status.Success) throw new Error("msgs");
   return { io: mem, msgs };
 }
 
 // reopenMsgs opens io as a message pager.
-function reopenMsgs(io: MemIO): Msgs {
-  const [msgs, st] = Msgs.open(io, plain);
+async function reopenMsgs(io: MemIO) {
+  const [msgs, st] = await Msgs.open(io, plain);
   if (st !== Status.Success) throw new Error("open");
   return msgs;
 }
 
 // openOne creates pager and runs create.
-function openOne<T>(
-  create: (io: PageIO, seal: PageSeal) => ValStat<T>,
-): T {
-  const [db, st] = create(new MemIO(), plain);
+async function openOne<T>(
+  create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
+) {
+  const [db, st] = await create(new MemIO(), plain);
   if (st !== Status.Success || db === undefined) throw new Error("create");
   return db;
 }
 
-Deno.test("messages are stored and loaded by hash", () => {
-  const { msgs } = openMsgs();
+Deno.test("messages are stored and loaded by hash", async () => {
+  const { msgs } = await openMsgs();
   const key = hash(1);
-  assertEquals(msgs.put(key, msg(1, 2)), Status.Success);
-  const [got, st] = msgs.get(key);
+  assertEquals(await msgs.put(key, msg(1, 2)), Status.Success);
+  const [got, st] = await msgs.get(key);
   if (st !== Status.Success || got === undefined) throw new Error("get");
   assertEquals(got.ctr, 2);
   assertEquals(got.typ, "note");
   assertEquals(got.body, Uint8Array.of(1, 2));
   assertEquals(got.rlm, "home");
   assertEquals(got.apld, apldPending);
-  const [has, hst] = msgs.has(key);
+  const [has, hst] = await msgs.has(key);
   assertEquals(hst, Status.Success);
   assertEquals(has, true);
-  const [miss, mst] = msgs.get(hash(9));
+  const [miss, mst] = await msgs.get(hash(9));
   assertEquals(mst, Status.Success);
   assertEquals(miss, undefined);
   assertEquals(
-    msgs.put(Uint8Array.of(1), msg(1, 1)),
+    await msgs.put(Uint8Array.of(1), msg(1, 1)),
     Status.InvalidParam,
   );
-  assertEquals(msgs.put(key, msg(1, 9)), Status.Success);
-  const [again, ast] = msgs.get(key);
+  assertEquals(await msgs.put(key, msg(1, 9)), Status.Success);
+  const [again, ast] = await msgs.get(key);
   if (ast !== Status.Success || again === undefined) throw new Error("again");
   assertEquals(again.ctr, 2);
-  const [n, nst] = msgs.count();
+  const [n, nst] = await msgs.count();
   assertEquals(nst, Status.Success);
   assertEquals(n, 1);
 });
 
-Deno.test("last returns the greatest ctr, then the greatest off", () => {
-  const { msgs } = openMsgs();
-  assertEquals(msgs.put(hash(1), msg(4, 1, 5)), Status.Success);
-  assertEquals(msgs.put(hash(2), msg(4, 3, 1)), Status.Success);
-  assertEquals(msgs.put(hash(3), msg(4, 3, 9)), Status.Success);
-  assertEquals(msgs.put(hash(4), msg(5, 100)), Status.Success);
-  const [hit, st] = msgs.last(eid(4));
+Deno.test("last returns the greatest ctr, then the greatest off", async () => {
+  const { msgs } = await openMsgs();
+  assertEquals(await msgs.put(hash(1), msg(4, 1, 5)), Status.Success);
+  assertEquals(await msgs.put(hash(2), msg(4, 3, 1)), Status.Success);
+  assertEquals(await msgs.put(hash(3), msg(4, 3, 9)), Status.Success);
+  assertEquals(await msgs.put(hash(4), msg(5, 100)), Status.Success);
+  const [hit, st] = await msgs.last(eid(4));
   if (st !== Status.Success || hit === undefined) throw new Error("last");
   assertEquals(hit.hash, hash(3));
   assertEquals(hit.row.off, 9);
-  const [none, nst] = msgs.last(eid(8));
+  const [none, nst] = await msgs.last(eid(8));
   assertEquals(nst, Status.Success);
   assertEquals(none, undefined);
 });
 
-Deno.test("apld filters list and count, and mark moves the row", () => {
-  const { msgs } = openMsgs();
-  assertEquals(msgs.put(hash(1), msg(1, 1)), Status.Success);
-  assertEquals(msgs.put(hash(2), msg(2, 1)), Status.Success);
-  const [n, cst] = msgs.count(apldPending);
+Deno.test("apld filters list and count, and mark moves the row", async () => {
+  const { msgs } = await openMsgs();
+  assertEquals(await msgs.put(hash(1), msg(1, 1)), Status.Success);
+  assertEquals(await msgs.put(hash(2), msg(2, 1)), Status.Success);
+  const [n, cst] = await msgs.count(apldPending);
   assertEquals(cst, Status.Success);
   assertEquals(n, 2);
-  assertEquals(msgs.mark([hash(1)], apldApplied), Status.Success);
+  assertEquals(await msgs.mark([hash(1)], apldApplied), Status.Success);
   assertEquals(
-    msgs.mark([hash(2)], apldError, Status.InvalidMessage),
+    await msgs.mark([hash(2)], apldError, Status.InvalidMessage),
     Status.Success,
   );
-  const [pending, pst] = msgs.count(apldPending);
+  const [pending, pst] = await msgs.count(apldPending);
   assertEquals(pst, Status.Success);
   assertEquals(pending, 0);
-  const [bad, bst] = msgs.list({ apld: apldError, body: false });
+  const [bad, bst] = await msgs.list({ apld: apldError, body: false });
   if (bst !== Status.Success) throw new Error("list");
   assertEquals(bad.length, 1);
   assertEquals(bad[0]?.row.err, Status.InvalidMessage);
   assertEquals(bad[0]?.row.body, undefined);
-  const [keys, kst] = msgs.keys();
+  const [keys, kst] = await msgs.keys();
   if (kst !== Status.Success) throw new Error("keys");
   assertEquals(keys.length, 2);
-  assertEquals(msgs.del([hash(2)]), Status.Success);
-  const [left, lst] = msgs.count();
+  assertEquals(await msgs.del([hash(2)]), Status.Success);
+  const [left, lst] = await msgs.count();
   assertEquals(lst, Status.Success);
   assertEquals(left, 1);
-  const [gone, gst] = msgs.last(eid(2));
+  const [gone, gst] = await msgs.last(eid(2));
   assertEquals(gst, Status.Success);
   assertEquals(gone, undefined);
 });
 
-Deno.test("a body larger than a leaf round-trips", () => {
-  const { msgs } = openMsgs();
+Deno.test("a body larger than a leaf round-trips", async () => {
+  const { msgs } = await openMsgs();
   const body = new Uint8Array(5000);
   body[0] = 9;
   body[4999] = 8;
   const row = msg(1, 1);
   row.body = body;
-  assertEquals(msgs.put(hash(1), row), Status.Success);
-  const [got, st] = msgs.get(hash(1));
+  assertEquals(await msgs.put(hash(1), row), Status.Success);
+  const [got, st] = await msgs.get(hash(1));
   if (st !== Status.Success || got === undefined) throw new Error("get");
   assertEquals(got.body?.byteLength, 5000);
   assertEquals(got.body?.[0], 9);
   assertEquals(got.body?.[4999], 8);
 });
 
-Deno.test("a flush reopens the message pager", () => {
-  const { io, msgs } = openMsgs();
-  assertEquals(msgs.put(hash(7), msg(7, 4)), Status.Success);
-  assertEquals(msgs.flush(), Status.Success);
+Deno.test("a flush reopens the message pager", async () => {
+  const { io, msgs } = await openMsgs();
+  assertEquals(await msgs.put(hash(7), msg(7, 4)), Status.Success);
+  assertEquals(await msgs.flush(), Status.Success);
   assertEquals(msgs.gen(), 1);
   msgs.close();
-  const again = reopenMsgs(io);
-  const [got, st] = again.get(hash(7));
+  const again = await reopenMsgs(io);
+  const [got, st] = await again.get(hash(7));
   if (st !== Status.Success || got === undefined) throw new Error("reopen");
   assertEquals(got.ctr, 4);
-  assertEquals(again.put(hash(8), msg(8, 1)), Status.Success);
-  const [kept, kst] = again.get(hash(7));
+  assertEquals(await again.put(hash(8), msg(8, 1)), Status.Success);
+  const [kept, kst] = await again.get(hash(7));
   if (kst !== Status.Success || kept === undefined) throw new Error("kept");
   assertEquals(kept.ctr, 4);
-  const [next, nst] = again.get(hash(8));
+  const [next, nst] = await again.get(hash(8));
   if (nst !== Status.Success || next === undefined) throw new Error("next");
   assertEquals(next.ctr, 1);
   again.close();
 });
 
-Deno.test("hosts, cursors, and queues are separate pagers", () => {
-  const hosts = openOne(Hosts.create);
-  const seqs = openOne(Seqs.create);
-  const ups = openOne(Ups.create);
-  const dns = openOne(Dns.create);
+Deno.test("hosts, cursors, and queues are separate pagers", async () => {
+  const hosts = await openOne(Hosts.create);
+  const seqs = await openOne(Seqs.create);
+  const ups = await openOne(Ups.create);
+  const dns = await openOne(Dns.create);
   const host: HostRow = {
     label: "h",
     handle: "https://host.example/a",
@@ -237,16 +237,16 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
       dyn: { quota: 0 },
     },
   };
-  assertEquals(hosts.put(host), Status.Success);
-  assertEquals(seqs.put("h", "", 0, 3), Status.Success);
-  assertEquals(seqs.put("h", "home", 1, 8), Status.Success);
-  const [has, hst] = seqs.has("h");
+  assertEquals(await hosts.put(host), Status.Success);
+  assertEquals(await seqs.put("h", "", 0, 3), Status.Success);
+  assertEquals(await seqs.put("h", "home", 1, 8), Status.Success);
+  const [has, hst] = await seqs.has("h");
   assertEquals(hst, Status.Success);
   assertEquals(has, true);
-  const [seq, sst] = seqs.get("h", "home", 1);
+  const [seq, sst] = await seqs.get("h", "home", 1);
   assertEquals(sst, Status.Success);
   assertEquals(seq, 8);
-  assertEquals(ups.enq("h", [hash(1), hash(2)]), Status.Success);
+  assertEquals(await ups.enq("h", [hash(1), hash(2)]), Status.Success);
   const dn: DnRow = {
     host: "h",
     seq: 4,
@@ -258,24 +258,24 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
     len: 2,
     hsh: hash(1),
   };
-  assertEquals(dns.put(dn), Status.Success);
+  assertEquals(await dns.put(dn), Status.Success);
   assertEquals(
-    dns.put({ ...dn, seq: 9, label: "home", index: 1 }),
+    await dns.put({ ...dn, seq: 9, label: "home", index: 1 }),
     Status.Success,
   );
-  const [got, gst] = hosts.get("h");
+  const [got, gst] = await hosts.get("h");
   if (gst !== Status.Success || got === undefined) throw new Error("host");
   assertEquals(got.clockOffset, -40);
   assertEquals(got.sub?.stat.usage, 2);
   assertEquals(got.sub?.dyn.quota, 0);
-  const [queued, ust] = ups.list("h");
+  const [queued, ust] = await ups.list("h");
   if (ust !== Status.Success) throw new Error("up");
   assertEquals(queued.length, 2);
-  assertEquals(ups.deq("h", [hash(1)]), Status.Success);
-  const [n, cst] = ups.count();
+  assertEquals(await ups.deq("h", [hash(1)]), Status.Success);
+  const [n, cst] = await ups.count();
   assertEquals(cst, Status.Success);
   assertEquals(n, 1);
-  const [rows, dst] = dns.list();
+  const [rows, dst] = await dns.list();
   if (dst !== Status.Success) throw new Error("dn");
   assertEquals(rows.length, 2);
   const named = rows.find((row) => row.seq === 9);
@@ -283,21 +283,21 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
   assertEquals(named?.index, 1);
   const plain = rows.find((row) => row.seq === 4);
   assertEquals(plain?.label, undefined);
-  assertEquals(dns.del("h", [4]), Status.Success);
-  assertEquals(hosts.del("h"), Status.Success);
-  const [kept, kst] = seqs.has("h");
+  assertEquals(await dns.del("h", [4]), Status.Success);
+  assertEquals(await hosts.del("h"), Status.Success);
+  const [kept, kst] = await seqs.has("h");
   assertEquals(kst, Status.Success);
   assertEquals(kept, true);
-  assertEquals(seqs.drop("h"), Status.Success);
-  assertEquals(ups.drop("h"), Status.Success);
-  assertEquals(dns.drop("h"), Status.Success);
-  const [left, lst] = dns.list();
+  assertEquals(await seqs.drop("h"), Status.Success);
+  assertEquals(await ups.drop("h"), Status.Success);
+  assertEquals(await dns.drop("h"), Status.Success);
+  const [left, lst] = await dns.list();
   if (lst !== Status.Success) throw new Error("left");
   assertEquals(left.length, 0);
-  const [still, qst] = seqs.has("h");
+  const [still, qst] = await seqs.has("h");
   assertEquals(qst, Status.Success);
   assertEquals(still, false);
-  const [noUp, nst] = ups.count();
+  const [noUp, nst] = await ups.count();
   assertEquals(nst, Status.Success);
   assertEquals(noUp, 0);
   hosts.close();
@@ -306,52 +306,52 @@ Deno.test("hosts, cursors, and queues are separate pagers", () => {
   dns.close();
 });
 
-Deno.test("wiping messages leaves realms and the ent file", () => {
+Deno.test("wiping messages leaves realms and the ent file", async () => {
   const ents = new MemIO();
-  const [tree, tst] = TreeDB.create(ents, plain);
+  const [tree, tst] = await TreeDB.create(ents, plain);
   if (tst !== Status.Success) throw new Error("tree");
-  assertEquals(tree.flush(), Status.Success);
+  assertEquals(await tree.flush(), Status.Success);
   const before = ents.buf.slice();
 
-  const realms = openOne(Realms.create);
-  const { msgs } = openMsgs();
+  const realms = await openOne(Realms.create);
+  const { msgs } = await openMsgs();
   assertEquals(
-    realms.put({ label: "home", index: 2, prior: [0, 1] }),
+    await realms.put({ label: "home", index: 2, prior: [0, 1] }),
     Status.Success,
   );
-  assertEquals(msgs.put(hash(1), msg(1, 1)), Status.Success);
-  assertEquals(msgs.wipe(), Status.Success);
-  const [realm, rst] = realms.get("home");
+  assertEquals(await msgs.put(hash(1), msg(1, 1)), Status.Success);
+  assertEquals(await msgs.wipe(), Status.Success);
+  const [realm, rst] = await realms.get("home");
   if (rst !== Status.Success || realm === undefined) throw new Error("realm");
   assertEquals(realm.prior, [0, 1]);
-  const [n, nst] = msgs.count();
+  const [n, nst] = await msgs.count();
   assertEquals(nst, Status.Success);
   assertEquals(n, 0);
-  assertEquals(msgs.flush(), Status.Success);
+  assertEquals(await msgs.flush(), Status.Success);
   assertEquals(ents.buf, before);
   tree.close();
   msgs.close();
   realms.close();
 });
 
-Deno.test("an unflushed message pager does not open", () => {
-  const [, st] = Msgs.open(new MemIO(), plain);
+Deno.test("an unflushed message pager does not open", async () => {
+  const [, st] = await Msgs.open(new MemIO(), plain);
   assertEquals(st, Status.InvalidMessage);
 });
 
-Deno.test("a long label is rejected", () => {
-  const hosts = openOne(Hosts.create);
+Deno.test("a long label is rejected", async () => {
+  const hosts = await openOne(Hosts.create);
   const label = "x".repeat(256);
   assertEquals(
-    hosts.put({ label, handle: "https://h" }),
+    await hosts.put({ label, handle: "https://h" }),
     Status.VarLimitExceeded,
   );
   hosts.close();
 });
 
-Deno.test("accounts round-trip through their own pager", () => {
+Deno.test("accounts round-trip through their own pager", async () => {
   const io = new MemIO();
-  const [accts, ast] = Accounts.create(io, plain);
+  const [accts, ast] = await Accounts.create(io, plain);
   if (ast !== Status.Success) throw new Error("accts");
   const row: AcctRow = {
     label: "",
@@ -376,13 +376,13 @@ Deno.test("accounts round-trip through their own pager", () => {
       }],
     },
   };
-  assertEquals(accts.put(row), Status.Success);
-  assertEquals(accts.flush(), Status.Success);
+  assertEquals(await accts.put(row), Status.Success);
+  assertEquals(await accts.flush(), Status.Success);
   assertEquals(accts.gen(), 1);
   accts.close();
-  const [again, gst] = Accounts.open(io, plain);
+  const [again, gst] = await Accounts.open(io, plain);
   if (gst !== Status.Success) throw new Error("open");
-  const [got, st] = again.get("");
+  const [got, st] = await again.get("");
   if (st !== Status.Success || got === undefined) throw new Error("get");
   assertEquals(got.acct, "abcd");
   assertEquals(got.ents, "ents-abcd");
@@ -392,12 +392,12 @@ Deno.test("accounts round-trip through their own pager", () => {
   assertEquals(got.ring?.entries[0]?.nick, "phone");
   assertEquals(got.ring?.entries[0]?.sealed, row.ring?.entries[0]?.sealed);
   assertEquals(got.ring?.entries[0]?.aaguid, row.ring?.entries[0]?.aaguid);
-  const [list, lst] = again.list();
+  const [list, lst] = await again.list();
   if (lst !== Status.Success) throw new Error("list");
   assertEquals(list.length, 1);
-  assertEquals(again.del("missing"), Status.Success);
-  assertEquals(again.wipe(), Status.Success);
-  const [empty, est] = again.list();
+  assertEquals(await again.del("missing"), Status.Success);
+  assertEquals(await again.wipe(), Status.Success);
+  const [empty, est] = await again.list();
   if (est !== Status.Success) throw new Error("empty");
   assertEquals(empty.length, 0);
   again.close();

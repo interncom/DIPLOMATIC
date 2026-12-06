@@ -367,13 +367,14 @@ export async function toStoredMessage(
   hash: Hash,
   data: IStoredMessageData,
   crypto: ICrypto,
-  opts?: { body?: boolean },
+  opts?: { body?: boolean; len?: number },
 ): Promise<IStoredMessage> {
   // Default include body (get/last/list). Pass body: false to skip payload/hsh.
   const includeBody = opts?.body !== false;
   const apld = apldFromStored(data.apld);
   const raw = data.body;
-  const len = raw?.length ?? 0;
+  // len is the stored size when the body was not passed in.
+  const len = raw?.length ?? opts?.len ?? 0;
   let hsh: Uint8Array | undefined;
   if (includeBody && raw && len > 0) {
     hsh = await crypto.blake3(raw);

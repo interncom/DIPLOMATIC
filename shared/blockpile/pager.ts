@@ -17,7 +17,8 @@ export const pageHead = 8;
 // PageIO reads and writes the file behind a pager. off is a byte offset.
 export interface PageIO {
   // read returns len bytes at off. A missing file is NotFound.
-  read(off: number, len: number): ValStat<Uint8Array>;
+  // The promise settles before the next page is used.
+  read(off: number, len: number): Promise<ValStat<Uint8Array>>;
 
   // write stores bytes at off.
   write(off: number, bytes: Uint8Array): Status;
@@ -27,15 +28,20 @@ export interface PageIO {
 
   // close releases the file.
   close(): void;
+
+  // release drops one stored page. Page 0 stays.
+  release?(id: number): void;
 }
 
 // Pager is a cache of plaintext pages. Page 0 holds the header and caller meta.
 // Bytes in PageIO have passed through PageSeal. The cache has not.
+// The plaintext seal returns the same buffer, so a view from read is the slot.
 export class Pager {
   #io: PageIO;
   #seal: PageSeal;
   #pages: (Uint8Array | undefined)[] = [];
   #dirty = new Set<number>();
+  #busy = new Map<number, Promise<ValStat<Uint8Array>>>();
   #count = 0;
 
   // constructor takes a plaintext page 0. open is the public entry.
@@ -53,8 +59,8 @@ export class Pager {
 
   // open reads a pager file, or starts an empty one when the file is missing.
   // seal is the at-rest boundary. The caller chooses it.
-  static open(io: PageIO, seal: PageSeal): ValStat<Pager> {
-    const [buf, st] = io.read(0, pageBytes);
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Pager>> {
+    const [buf, st] = await io.read(0, pageBytes);
     if (st === Status.NotFound) {
       const head = new Uint8Array(pageBytes);
       putU32(head, 0, pageMagic);
@@ -85,20 +91,54 @@ export class Pager {
     return head.subarray(pageHead);
   }
 
-  // page returns the cached bytes of id. A bad id is OutOfBounds.
-  page(id: number): ValStat<Uint8Array> {
+  // page returns the cached bytes of id. A hit is not a promise.
+  // A page that is not loaded yet is read before the promise settles.
+  page(id: number): ValStat<Uint8Array> | Promise<ValStat<Uint8Array>> {
     if (!Number.isInteger(id) || id < 0 || id >= this.#count) {
       return err(Status.OutOfBounds);
     }
     const hit = this.#pages[id];
     if (hit !== undefined) return ok(hit);
-    const [buf, st] = this.#io.read(id * pageBytes, pageBytes);
-    if (st !== Status.Success) return err(st);
-    const [plain, ost] = this.#seal.open(id, buf);
-    if (ost !== Status.Success) return err(ost);
-    if (plain.byteLength !== pageBytes) return err(Status.InvalidMessage);
-    this.#pages[id] = plain;
-    return ok(plain);
+    const busy = this.#busy.get(id);
+    if (busy !== undefined) return busy;
+    const job = this.#load(id);
+    this.#busy.set(id, job);
+    return job;
+  }
+
+  // load reads id into the cache. A second caller waits on the same read.
+  async #load(id: number): Promise<ValStat<Uint8Array>> {
+    try {
+      const [buf, st] = await this.#io.read(id * pageBytes, pageBytes);
+      if (st !== Status.Success) return err(st);
+      if (buf === undefined) return err(Status.InvalidMessage);
+      const [plain, ost] = this.#seal.open(id, buf);
+      if (ost !== Status.Success) return err(ost);
+      if (plain === undefined || plain.byteLength !== pageBytes) {
+        return err(Status.InvalidMessage);
+      }
+      this.#pages[id] = plain;
+      return ok(plain);
+    } finally {
+      this.#busy.delete(id);
+    }
+  }
+
+  // release drops a clean page that is not page 0.
+  release(id: number): void {
+    if (!Number.isInteger(id) || id <= 0 || id >= this.#count) return;
+    if (this.#dirty.has(id)) return;
+    this.#pages[id] = undefined;
+    this.#io.release?.(id);
+  }
+
+  // keep drops every cached page except page 0. Dirty pages stay.
+  keep(): void {
+    for (let id = 1; id < this.#pages.length; id++) {
+      if (this.#dirty.has(id)) continue;
+      this.#pages[id] = undefined;
+      this.#io.release?.(id);
+    }
   }
 
   // plain unseals an at-rest page. The cache is not changed.
@@ -127,28 +167,61 @@ export class Pager {
     this.#dirty.add(id);
   }
 
-  // place installs an at-rest peer page. It does not mark the page dirty.
-  // Page 0 updates the page count and drops cached pages past that count.
-  place(id: number, page: Uint8Array): Status {
+  // plant caches one stored page. Page 0 sets the file length.
+  plant(id: number, stored: Uint8Array): Status {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
-    const [copy, st] = this.#seal.open(id, page);
+    const [plain, st] = this.#seal.open(id, stored);
     if (st !== Status.Success) return st;
+    if (plain === undefined || plain.byteLength !== pageBytes) {
+      return Status.InvalidMessage;
+    }
     if (id === 0) {
-      if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
-      const n = readU32(copy, 4);
+      if (readU32(plain, 0) !== pageMagic) return Status.InvalidMessage;
+      const n = readU32(plain, 4);
       if (n < 1) return Status.InvalidMessage;
       this.#count = n;
       this.#pages.length = n;
     } else if (id >= this.#count) {
       return Status.OutOfBounds;
     }
-    this.#pages[id] = copy;
+    this.#pages[id] = plain;
     this.#dirty.delete(id);
+    this.#busy.delete(id);
     return Status.Success;
   }
 
+  // place installs an at-rest peer page. It does not mark the page dirty.
+  // Page 0 updates the page count and drops cached pages past that count.
+  // The caller's buffer is not kept. A view of the image is the cache slot.
+  async place(id: number, page: Uint8Array): Promise<Status> {
+    if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
+    const [plain, st] = this.#seal.open(id, page);
+    if (st !== Status.Success) return st;
+    if (plain === undefined || plain.byteLength !== pageBytes) {
+      return Status.InvalidMessage;
+    }
+    if (id === 0) {
+      if (readU32(plain, 0) !== pageMagic) return Status.InvalidMessage;
+      const n = readU32(plain, 4);
+      if (n < 1) return Status.InvalidMessage;
+      this.#count = n;
+      this.#pages.length = n;
+    } else if (id >= this.#count) {
+      return Status.OutOfBounds;
+    }
+
+    // A cipher's new buffer is the slot. Plaintext prefers the image view.
+    const slot = await this.#adopt(id, plain, page);
+    this.#pages[id] = slot;
+    this.#dirty.delete(id);
+    if (id !== 0 || slot.buffer.byteLength === slot.byteLength) {
+      return Status.Success;
+    }
+    return this.#aliasImage();
+  }
+
   // flush writes dirty pages and syncs. Ids stay dirty until sync succeeds.
-  flush(): Status {
+  async flush(): Promise<Status> {
     const ids: number[] = [];
     for (const id of this.#dirty) ids.push(id);
     for (const id of ids) {
@@ -161,7 +234,55 @@ export class Pager {
     }
     const st = this.#io.sync();
     if (st !== Status.Success) return st;
+    const rst = await this.#aliasImage();
+    if (rst !== Status.Success) return rst;
     for (const id of ids) this.#dirty.delete(id);
+    return Status.Success;
+  }
+
+  // adopt keeps plain without retaining the caller's buffer.
+  // A cipher's fresh buffer is kept. A view of the image is preferred.
+  async #adopt(
+    id: number,
+    plain: Uint8Array,
+    src: Uint8Array,
+  ): Promise<Uint8Array> {
+    if (plain !== src) return plain;
+    const [view, st] = await this.#io.read(id * pageBytes, pageBytes);
+    if (st !== Status.Success || view === undefined) {
+      const owned = new Uint8Array(pageBytes);
+      owned.set(plain);
+      return owned;
+    }
+    if (view.byteLength !== pageBytes) {
+      const owned = new Uint8Array(pageBytes);
+      owned.set(plain);
+      return owned;
+    }
+    if (view !== plain) view.set(plain);
+    return view;
+  }
+
+  // aliasImage points cached pages at the current image after that image moves.
+  // A one-page read buffer is left alone. A cipher keeps its plaintext slots.
+  async #aliasImage(): Promise<Status> {
+    const [base, st] = await this.#io.read(0, pageBytes);
+    if (st !== Status.Success || base === undefined) return Status.Success;
+    if (base.byteLength !== pageBytes) return Status.Success;
+    if (base.buffer.byteLength === base.byteLength) return Status.Success;
+    const [probe, ost] = this.#seal.open(0, base);
+    if (ost !== Status.Success) return ost;
+    if (probe !== base) return Status.Success;
+    for (let id = 0; id < this.#count; id++) {
+      const slot = this.#pages[id];
+      if (slot === undefined || slot.buffer === base.buffer) continue;
+      const [view, vst] = await this.#io.read(id * pageBytes, pageBytes);
+      if (vst !== Status.Success || view === undefined) continue;
+      if (view.byteLength !== pageBytes || view.buffer !== base.buffer) {
+        continue;
+      }
+      this.#pages[id] = view;
+    }
     return Status.Success;
   }
 
@@ -172,14 +293,15 @@ export class Pager {
 }
 
 // openDb opens io with seal and builds a database. A failed build closes the pager.
-export function openDb<T>(
+export async function openDb<T>(
   io: PageIO,
   seal: PageSeal,
-  build: (pager: Pager) => ValStat<T>,
-): ValStat<T> {
-  const [pager, pst] = Pager.open(io, seal);
+  build: (pager: Pager) => Promise<ValStat<T>>,
+): Promise<ValStat<T>> {
+  const [pager, pst] = await Pager.open(io, seal);
   if (pst !== Status.Success) return err(pst);
-  const [db, st] = build(pager);
+  if (pager === undefined) return err(Status.DatabaseError);
+  const [db, st] = await build(pager);
   if (st !== Status.Success) {
     pager.close();
     return err(st);

@@ -1,5 +1,6 @@
 // PageIDB stores one pager page per IndexedDB row.
 
+import { readU32 } from "../shared/blockpile/bytes.ts";
 import { pageBytes } from "../shared/blockpile/pager.ts";
 import { Status } from "../shared/consts";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
@@ -11,9 +12,10 @@ const logStore = "log";
 // pageIdbVersion is the schema of this database. It does not match EntIDB.
 const pageIdbVersion = 3;
 
-// PageStore is the pager file. read loads it. readSome loads named pages.
+// PageStore is the pager file. read loads it. readPage loads one id.
 export interface PageStore {
   read(): Promise<ValStat<Uint8Array | undefined>>;
+  readPage(id: number): Promise<ValStat<Uint8Array | undefined>>;
   readSome(
     ids: readonly number[],
   ): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
@@ -88,6 +90,36 @@ export class PageIDB implements PageStore {
         cur.continue();
       };
     });
+  }
+
+  // readPage loads one page. Undefined means that id is not stored.
+  readPage(id: number): Promise<ValStat<Uint8Array | undefined>> {
+    if (!Number.isInteger(id) || id < 0) {
+      return Promise.resolve(err(Status.InvalidMessage));
+    }
+    let tx: IDBTransaction;
+    try {
+      tx = this.db.transaction(pageStore, "readonly");
+    } catch {
+      return Promise.resolve(err(Status.DatabaseError));
+    }
+    const req = tx.objectStore(pageStore).get(id);
+    return new Promise((resolve) => {
+      req.onerror = () => resolve(err(Status.DatabaseError));
+      req.onsuccess = () => resolve(this.#got(id, req.result));
+    });
+  }
+
+  // got accepts one stored value. Undefined means the id is absent.
+  #got(id: number, value: unknown): ValStat<Uint8Array | undefined> {
+    if (value === undefined) return ok(undefined);
+    const page = copyPage(value);
+    if (page === undefined) return err(Status.InvalidMessage);
+    if (id === 0) {
+      const n = readU32(page, 4);
+      if (n >= 1) this.#count = n;
+    }
+    return ok(page);
   }
 
   // readSome loads ids. A missing page is InvalidMessage. It does not scan.

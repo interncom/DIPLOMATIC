@@ -212,18 +212,18 @@ async function copyHosts(tree: DataTree, old: IDBDatabase): Promise<Status> {
     cur,
   ) => labels.has(cur.host));
   if (hosts.length === 0 && cursors.length === 0) return Status.Success;
-  return tree.write([tree.hostRows, tree.seqs], () => {
+  return tree.write([tree.hostRows, tree.seqs], async () => {
     const hostTree = tree.hostRows.tree;
     const seqs = tree.seqs.tree;
     if (hostTree === undefined || seqs === undefined) {
       return Status.DatabaseError;
     }
     for (const row of hosts) {
-      const st = hostTree.put(row);
+      const st = await hostTree.put(row);
       if (st !== Status.Success) return st;
     }
     for (const cur of cursors) {
-      const st = seqs.put(cur.host, cur.label, cur.index, cur.lastSeq);
+      const st = await seqs.put(cur.host, cur.label, cur.index, cur.lastSeq);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
@@ -240,11 +240,11 @@ async function copyUps(tree: DataTree, old: IDBDatabase): Promise<Status> {
     list.push(row.hash);
     grouped.set(row.host, list);
   }
-  return tree.write([tree.ups], () => {
+  return tree.write([tree.ups], async () => {
     const ups = tree.ups.tree;
     if (ups === undefined) return Status.DatabaseError;
     for (const [host, hashes] of grouped) {
-      const st = ups.enq(host, hashes);
+      const st = await ups.enq(host, hashes);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
@@ -277,11 +277,11 @@ async function copyRealms(tree: DataTree, old: IDBDatabase): Promise<Status> {
     if (realm.prior !== undefined) row.prior = realm.prior;
     rows.push(row);
   }
-  return tree.write([tree.realmRows], () => {
+  return tree.write([tree.realmRows], async () => {
     const realms = tree.realmRows.tree;
     if (realms === undefined) return Status.DatabaseError;
     for (const row of rows) {
-      const st = realms.put(row);
+      const st = await realms.put(row);
       if (st !== Status.Success) return st;
     }
     return Status.Success;

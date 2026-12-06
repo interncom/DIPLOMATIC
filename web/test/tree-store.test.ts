@@ -13,10 +13,22 @@ import { APLD_APPLIED, APLD_PENDING } from "../src/types";
 
 const stores = ["msgs", "hosts", "seqs", "ups", "dns", "realms"];
 
+// PageNote counts get requests and keeps the page maps those requests read.
+type PageNote = {
+  gets: number;
+  pages: Map<string, Map<number, Uint8Array>>;
+};
+
 // fakeDB keeps one page map per object store and applies a transaction in order.
-function fakeDB(name: string, names: readonly string[]): IDBDatabase {
-  const pages = new Map<string, Map<number, Uint8Array>>();
-  for (const store of names) pages.set(store, new Map());
+function fakeDB(
+  name: string,
+  names: readonly string[],
+  note?: PageNote,
+): IDBDatabase {
+  const pages = note?.pages ?? new Map<string, Map<number, Uint8Array>>();
+  if (pages.size === 0) {
+    for (const store of names) pages.set(store, new Map());
+  }
   const db = {
     name,
     onversionchange: null as (() => void) | null,
@@ -39,6 +51,7 @@ function fakeDB(name: string, names: readonly string[]): IDBDatabase {
                 onerror: null as (() => void) | null,
               };
               ops.push(() => {
+                if (note !== undefined) note.gets += 1;
                 req.result = map.get(key);
                 req.onsuccess?.();
               });
@@ -100,13 +113,21 @@ function fakeDB(name: string, names: readonly string[]): IDBDatabase {
           };
         },
       };
-      queueMicrotask(() => {
-        while (ops.length > 0) {
-          const op = ops.shift();
-          if (op !== undefined) op();
-        }
-        tx.oncomplete?.();
-      });
+      // Commit after the walk's awaits. A pending request keeps it open.
+      const pump = () => {
+        setTimeout(() => {
+          if (ops.length === 0) {
+            tx.oncomplete?.();
+            return;
+          }
+          while (ops.length > 0) {
+            const op = ops.shift();
+            if (op !== undefined) op();
+          }
+          pump();
+        }, 0);
+      };
+      pump();
       return tx;
     },
   };
@@ -189,6 +210,45 @@ describe("data-tree", () => {
     expect(realm?.index).toBe(3);
     expect(realm?.prior).toEqual([1]);
     again.close();
+    tree.close();
+  });
+
+  test("a message read loads a path and then drops it", async () => {
+    const note: PageNote = { gets: 0, pages: new Map() };
+    const db = fakeDB("data-acct-tree", stores, note);
+    const tree = new DataTree(db, crypto, new PageSeal());
+    const eid = eidOf();
+    const small = await crypto.blake3(Uint8Array.of(1));
+    const bigBody = new Uint8Array(100000);
+    bigBody[0] = 4;
+    const big = await crypto.blake3(bigBody);
+    expect(
+      await tree.messages.add([{
+        key: big,
+        data: { eid, apld: APLD_PENDING, typ: "note", body: bigBody },
+      }]),
+    ).toEqual([Status.Success]);
+    expect(
+      await tree.messages.add([{
+        key: small,
+        data: { eid, apld: APLD_PENDING, typ: "note", body: Uint8Array.of(1) },
+      }]),
+    ).toEqual([Status.Success]);
+    const stored = note.pages.get("msgs")?.size ?? 0;
+    const before = note.gets;
+    const got = await tree.messages.get(small);
+    expect(got?.body).toEqual(Uint8Array.of(1));
+    const reads = note.gets - before;
+    expect(reads).toBeGreaterThan(1);
+    expect(reads).toBeLessThan(stored);
+    expect(tree.msgs.io.resident()).toBe(1);
+    const again = note.gets;
+    await tree.messages.get(small);
+    expect(note.gets - again).toBeGreaterThan(1);
+    const heads = await tree.messages.list({ body: false });
+    const wide = heads.find((row) => row.head.len === 100000);
+    expect(wide?.body).toBeUndefined();
+    expect(tree.msgs.io.resident()).toBe(1);
     tree.close();
   });
 });

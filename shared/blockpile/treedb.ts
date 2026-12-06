@@ -12,13 +12,28 @@ import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
 import { openDb, pageBytes, type PageIO, Pager } from "./pager.ts";
 import { PageSeal } from "./pageseal.ts";
 
-const rowKey = new Uint8Array(4);
-
 // metaGenOff is the commit count, after the roots and the next row id.
 export const metaGenOff = 20;
 
 // rowMax is the longest ent record a leaf can hold. The row key is four bytes.
 const rowMax = pageBytes - headBytes - 10;
+
+// idKey is a row-id key owned by one call. A shared buffer changes during an await.
+function idKey(rowId: number): Uint8Array {
+  const key = new Uint8Array(4);
+  putBE(key, 0, rowId);
+  return key;
+}
+
+// entAt decodes one row value into an ent.
+function entAt(res: ValStat<Uint8Array | undefined>): ValStat<Ent | undefined> {
+  const [raw, st] = res;
+  if (st !== Status.Success) return err(st);
+  if (raw === undefined) return ok(undefined);
+  const [row, rst] = new Decoder(raw).readStruct(entRowCodec);
+  if (rst !== Status.Success) return err(rst);
+  return ok(entOf(row));
+}
 
 // Roots is four tree roots, the next row id, and the commit count.
 type Roots = {
@@ -66,23 +81,23 @@ export class TreeDB {
   ) {}
 
   // create allocates an empty row tree and empty eid, type, and tag indexes.
-  static create(io: PageIO, seal: PageSeal): ValStat<TreeDB> {
-    return openDb(io, seal, (pager) => {
-      const [row, rs] = Btree.create(pager);
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<TreeDB>> {
+    return openDb(io, seal, async (pager) => {
+      const [row, rs] = await Btree.create(pager);
       if (rs !== Status.Success) return err(rs);
-      const [eid, es] = Btree.create(pager);
+      const [eid, es] = await Btree.create(pager);
       if (es !== Status.Success) return err(es);
-      const [typ, ts] = Btree.create(pager);
+      const [typ, ts] = await Btree.create(pager);
       if (ts !== Status.Success) return err(ts);
-      const [tag, gs] = Btree.create(pager);
+      const [tag, gs] = await Btree.create(pager);
       if (gs !== Status.Success) return err(gs);
       return ok(new TreeDB(pager, row, eid, typ, tag, 1, 0));
     });
   }
 
   // open returns the trees whose roots were stored by flush.
-  static open(io: PageIO, seal: PageSeal): ValStat<TreeDB> {
-    return openDb(io, seal, (pager) => {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<TreeDB>> {
+    return openDb(io, seal, async (pager) => {
       const meta = pager.meta();
       if (meta === undefined) return err(Status.InvalidMessage);
       const [roots, st] = rootsOf(pager, meta);
@@ -106,47 +121,52 @@ export class TreeDB {
     return this.commit;
   }
 
+  // keep drops every cached page except page 0. Dirty pages stay.
+  keep(): void {
+    this.pager.keep();
+  }
+
   // put stores row under the next row id, or the row id already indexed for its eid.
-  put(row: IEntRecord): Status {
+  async put(row: IEntRecord): Promise<Status> {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
     if (raw.byteLength > rowMax) return Status.VarLimitExceeded;
     const fst = this.#fits(row);
     if (fst !== Status.Success) return fst;
-    const [idRaw, ist] = this.eid.get(row.eid);
+    const [idRaw, ist] = await this.eid.get(row.eid);
     if (ist !== Status.Success) return ist;
 
     // A new eid appends. A known eid keeps its row id and drops the old time keys.
-    if (idRaw === undefined) return this.#append(row, raw);
+    if (idRaw === undefined) return await this.#append(row, raw);
     if (idRaw.byteLength !== 4) return Status.InvalidMessage;
-    return this.#replace(row, raw, readBE(idRaw, 0));
+    return await this.#replace(row, raw, readBE(idRaw, 0));
   }
 
   // get returns the ent for eid, or undefined when the eid is absent.
-  get(eid: Uint8Array): ValStat<Ent | undefined> {
-    const [idRaw, st] = this.eid.get(eid);
+  async get(eid: Uint8Array): Promise<ValStat<Ent | undefined>> {
+    const [idRaw, st] = await this.eid.get(eid);
     if (st !== Status.Success) return err(st);
     if (idRaw === undefined) return ok(undefined);
     if (idRaw.byteLength !== 4) return err(Status.InvalidMessage);
-    return this.#at(readBE(idRaw, 0));
+    return await this.#at(readBE(idRaw, 0));
   }
 
   // byType returns the n newest ents of typ.
-  byType(typ: string, n: number): ValStat<Ent[]> {
-    return this.#top(this.typ, typ, n);
+  async byType(typ: string, n: number): Promise<ValStat<Ent[]>> {
+    return await this.#top(this.typ, typ, n);
   }
 
   // byTag returns the n newest ents that carry tag.
-  byTag(tag: string, n: number): ValStat<Ent[]> {
-    return this.#top(this.tag, tag, n);
+  async byTag(tag: string, n: number): Promise<ValStat<Ent[]>> {
+    return await this.#top(this.tag, tag, n);
   }
 
   // countType counts live ents of typ. An empty type is not indexed.
-  countType(typ: string): ValStat<number> {
+  async countType(typ: string): Promise<ValStat<number>> {
     const pre = this.#prefix(typ);
     if (pre === undefined) return err(Status.VarLimitExceeded);
     let n = 0;
-    const st = this.typ.scan(pre, () => {
+    const st = await this.typ.scan(pre, () => {
       n++;
       return true;
     });
@@ -156,12 +176,27 @@ export class TreeDB {
 
   // ofType returns live ents of typ, oldest update first.
   // lo and hi bound that time, inclusive. Omit a side to leave it open.
-  ofType(typ: string, lo?: number, hi?: number): ValStat<Ent[]> {
-    const pre = this.#prefix(typ);
+  ofType(typ: string, lo?: number, hi?: number): Promise<ValStat<Ent[]>> {
+    return this.#listed(this.typ, typ, lo, hi);
+  }
+
+  // ofTag returns live ents that carry tag, oldest update first.
+  ofTag(tag: string): Promise<ValStat<Ent[]>> {
+    return this.#listed(this.tag, tag);
+  }
+
+  // listed scans index for text. lo and hi bound the time, inclusive.
+  async #listed(
+    index: Btree,
+    text: string,
+    lo?: number,
+    hi?: number,
+  ): Promise<ValStat<Ent[]>> {
+    const pre = this.#prefix(text);
     if (pre === undefined) return err(Status.VarLimitExceeded);
     const out: Ent[] = [];
     let fail = Status.Success;
-    const st = this.typ.scan(pre, (key) => {
+    const st = await index.scan(pre, async (key) => {
       if (key.byteLength < pre.byteLength + 12) {
         fail = Status.InvalidMessage;
         return false;
@@ -169,7 +204,7 @@ export class TreeDB {
       const ms = readTime(key, pre.byteLength);
       if (lo !== undefined && ms < lo) return true;
       if (hi !== undefined && ms > hi) return false;
-      const [ent, est] = this.#at(readBE(key, key.byteLength - 4));
+      const [ent, est] = await this.#at(readBE(key, key.byteLength - 4));
       if (est !== Status.Success) {
         fail = est;
         return false;
@@ -188,9 +223,11 @@ export class TreeDB {
 
   // each visits every stored ent, including tombstones, in row-id order.
   // The body aliases the page until fn returns.
-  each(fn: (ent: Ent) => boolean): Status {
+  async each(
+    fn: (ent: Ent) => boolean | Promise<boolean>,
+  ): Promise<Status> {
     let fail = Status.Success;
-    const st = this.row.scan(new Uint8Array(0), (_key, val) => {
+    const st = await this.row.scan(new Uint8Array(0), (_key, val) => {
       const [row, rst] = new Decoder(val).readStruct(entRowCodec);
       if (rst !== Status.Success) {
         fail = rst;
@@ -207,13 +244,39 @@ export class TreeDB {
     return this.pager.plain(id, stored);
   }
 
-  // place installs at-rest peer pages, then re-reads the roots from page 0.
-  place(pages: ReadonlyArray<readonly [number, Uint8Array]>): Status {
-    const ordered = pages.slice().sort((a, b) => a[0] - b[0]);
-    for (const [id, page] of ordered) {
-      const st = this.pager.place(id, page);
+  // plant caches plaintext pages, then re-reads the roots from page 0.
+  plant(
+    pages: ReadonlyArray<readonly [number, Uint8Array]>,
+  ): Status {
+    let head: Uint8Array | undefined;
+    for (const [id, page] of pages) {
+      if (id === 0) head = page;
+    }
+    if (head === undefined) return Status.InvalidMessage;
+    const st0 = this.pager.plant(0, head);
+    if (st0 !== Status.Success) return st0;
+    for (const [id, page] of pages) {
+      if (id === 0) continue;
+      const st = this.pager.plant(id, page);
       if (st !== Status.Success) return st;
     }
+    return this.#roots();
+  }
+
+  // place installs at-rest peer pages, then re-reads the roots from page 0.
+  async place(
+    pages: ReadonlyArray<readonly [number, Uint8Array]>,
+  ): Promise<Status> {
+    const ordered = pages.slice().sort((a, b) => a[0] - b[0]);
+    for (const [id, page] of ordered) {
+      const st = await this.pager.place(id, page);
+      if (st !== Status.Success) return st;
+    }
+    return this.#roots();
+  }
+
+  // roots reopens the four trees from page 0.
+  #roots(): Status {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.InvalidMessage;
     const [roots, st] = rootsOf(this.pager, meta);
@@ -228,7 +291,7 @@ export class TreeDB {
   }
 
   // flush writes the roots, the next row id, and the commit count, then syncs.
-  flush(): Status {
+  async flush(): Promise<Status> {
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
     const gen = this.commit + 1;
@@ -240,7 +303,7 @@ export class TreeDB {
     putU32(meta, 16, this.next);
     putU32(meta, metaGenOff, gen);
     this.pager.dirty(0);
-    const st = this.pager.flush();
+    const st = await this.pager.flush();
     if (st !== Status.Success) return st;
     this.commit = gen;
     return Status.Success;
@@ -252,22 +315,22 @@ export class TreeDB {
   }
 
   // append stores a new eid. The row id advances only after the indexes match.
-  #append(row: IEntRecord, raw: Uint8Array): Status {
+  async #append(row: IEntRecord, raw: Uint8Array): Promise<Status> {
     const rowId = this.next;
     if (rowId > 0xffffffff) return Status.DatabaseError;
-    putBE(rowKey, 0, rowId);
-    const rst = this.row.put(rowKey, raw, true);
+    const key = idKey(rowId);
+    const rst = await this.row.put(key, raw, true);
     if (rst !== Status.Success) return rst;
-    const est = this.eid.put(row.eid, rowKey);
+    const est = await this.eid.put(row.eid, key);
     if (est !== Status.Success) {
-      this.row.remove(rowKey);
+      await this.row.remove(key);
       return est;
     }
-    const ist = this.#indexRow(row, rowId);
+    const ist = await this.#indexRow(row, rowId);
     if (ist !== Status.Success) {
-      this.#unindex(row, rowId);
-      this.eid.remove(row.eid);
-      this.row.remove(rowKey);
+      await this.#unindex(row, rowId);
+      await this.eid.remove(row.eid);
+      await this.row.remove(key);
       return ist;
     }
     this.next = rowId + 1;
@@ -275,34 +338,41 @@ export class TreeDB {
   }
 
   // replace keeps rowId. A failed index write puts the previous row back.
-  #replace(row: IEntRecord, raw: Uint8Array, rowId: number): Status {
-    putBE(rowKey, 0, rowId);
-    const [oldRaw, ost] = this.row.get(rowKey);
+  async #replace(
+    row: IEntRecord,
+    raw: Uint8Array,
+    rowId: number,
+  ): Promise<Status> {
+    const key = idKey(rowId);
+    const [oldRaw, ost] = await this.row.get(key);
     if (ost !== Status.Success) return ost;
     if (oldRaw === undefined) return Status.DatabaseError;
     const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
     if (dst !== Status.Success) return dst;
-    const pst = this.row.put(rowKey, raw);
+    const pst = await this.row.put(key, raw);
     if (pst !== Status.Success) return pst;
-    const ust = this.#unindex(old, rowId);
+    const ust = await this.#unindex(old, rowId);
     if (ust !== Status.Success) {
-      this.#restore(old, oldRaw, rowId);
+      await this.#restore(old, oldRaw, rowId);
       return ust;
     }
-    const ist = this.#indexRow(row, rowId);
+    const ist = await this.#indexRow(row, rowId);
     if (ist !== Status.Success) {
-      this.#unindex(row, rowId);
-      this.#restore(old, oldRaw, rowId);
+      await this.#unindex(row, rowId);
+      await this.#restore(old, oldRaw, rowId);
       return ist;
     }
     return Status.Success;
   }
 
   // restore puts the previous row and its order keys back.
-  #restore(old: IEntRecord, oldRaw: Uint8Array, rowId: number): void {
-    putBE(rowKey, 0, rowId);
-    this.row.put(rowKey, oldRaw);
-    this.#indexRow(old, rowId);
+  async #restore(
+    old: IEntRecord,
+    oldRaw: Uint8Array,
+    rowId: number,
+  ): Promise<void> {
+    await this.row.put(idKey(rowId), oldRaw);
+    await this.#indexRow(old, rowId);
   }
 
   // fits rejects a type or tag the order key cannot hold.
@@ -317,61 +387,71 @@ export class TreeDB {
     return Status.Success;
   }
 
-  // at reads the ent stored at rowId.
-  #at(rowId: number): ValStat<Ent | undefined> {
-    putBE(rowKey, 0, rowId);
-    const [raw, st] = this.row.get(rowKey);
-    if (st !== Status.Success) return err(st);
-    if (raw === undefined) return ok(undefined);
-    const [row, rst] = new Decoder(raw).readStruct(entRowCodec);
-    if (rst !== Status.Success) return err(rst);
-    return ok(entOf(row));
+  // at reads the ent stored at rowId. A cached row does not wait.
+  #at(
+    rowId: number,
+  ): ValStat<Ent | undefined> | Promise<ValStat<Ent | undefined>> {
+    const got = this.row.get(idKey(rowId));
+    if (got instanceof Promise) return got.then((res) => entAt(res));
+    return entAt(got);
   }
 
   // unindex drops the type and tag entries for a row that is being replaced.
-  #unindex(row: IEntRecord, rowId: number): Status {
+  async #unindex(row: IEntRecord, rowId: number): Promise<Status> {
     if (row.typ.length > 0) {
-      const st = this.#drop(this.typ, row.typ, row.upd, rowId);
+      const st = await this.#drop(this.typ, row.typ, row.upd, rowId);
       if (st !== Status.Success) return st;
     }
     if (row.tags === undefined) return Status.Success;
     for (const tag of row.tags) {
-      const st = this.#drop(this.tag, tag, row.upd, rowId);
+      const st = await this.#drop(this.tag, tag, row.upd, rowId);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // indexRow inserts the type and each tag. An empty type is a tombstone and is skipped.
-  #indexRow(row: IEntRecord, rowId: number): Status {
+  async #indexRow(row: IEntRecord, rowId: number): Promise<Status> {
     if (row.typ.length > 0) {
-      const st = this.#index(this.typ, row.typ, row.upd, rowId);
+      const st = await this.#index(this.typ, row.typ, row.upd, rowId);
       if (st !== Status.Success) return st;
     }
     if (row.tags === undefined) return Status.Success;
     for (const tag of row.tags) {
-      const st = this.#index(this.tag, tag, row.upd, rowId);
+      const st = await this.#index(this.tag, tag, row.upd, rowId);
       if (st !== Status.Success) return st;
     }
     return Status.Success;
   }
 
   // drop removes one order key. A missing key is success.
-  #drop(index: Btree, text: string, upd: number, rowId: number): Status {
+  async #drop(
+    index: Btree,
+    text: string,
+    upd: number,
+    rowId: number,
+  ): Promise<Status> {
     const pre = this.#prefix(text);
     if (pre === undefined) return Status.VarLimitExceeded;
-    const key = orderKey(pre, upd, rowId);
-    if (key === undefined) return Status.VarLimitExceeded;
-    return index.remove(key);
+    const made = orderKey(pre, upd, rowId);
+    if (made === undefined) return Status.VarLimitExceeded;
+    // Copy. orderKey reuses one buffer, and remove awaits.
+    return await index.remove(made.slice());
   }
 
   // index inserts text, the time, and the row id. A later time sorts after.
-  #index(index: Btree, text: string, upd: number, rowId: number): Status {
+  async #index(
+    index: Btree,
+    text: string,
+    upd: number,
+    rowId: number,
+  ): Promise<Status> {
     const pre = this.#prefix(text);
     if (pre === undefined) return Status.VarLimitExceeded;
-    const key = orderKey(pre, upd, rowId);
-    if (key === undefined) return Status.VarLimitExceeded;
-    return index.put(key, emptyVal, true);
+    const made = orderKey(pre, upd, rowId);
+    if (made === undefined) return Status.VarLimitExceeded;
+    // Copy. orderKey reuses one buffer, and put awaits.
+    return await index.put(made.slice(), emptyVal, true);
   }
 
   // prefix returns the leading bytes of text, remembering them for the next put.
@@ -385,19 +465,23 @@ export class TreeDB {
   }
 
   // top reads the n newest ents under text.
-  #top(index: Btree, text: string, n: number): ValStat<Ent[]> {
+  async #top(
+    index: Btree,
+    text: string,
+    n: number,
+  ): Promise<ValStat<Ent[]>> {
     const pre = this.#prefix(text);
     if (pre === undefined) return err(Status.VarLimitExceeded);
     const end = prefixEnd(pre);
     if (end === undefined) return err(Status.VarLimitExceeded);
     const out: Ent[] = [];
     let fail = Status.Success;
-    const st = index.rscan(pre, end, (key) => {
+    const st = await index.rscan(pre, end, async (key) => {
       if (key.byteLength < 4) {
         fail = Status.InvalidMessage;
         return false;
       }
-      const [ent, est] = this.#at(readBE(key, key.byteLength - 4));
+      const [ent, est] = await this.#at(readBE(key, key.byteLength - 4));
       if (est !== Status.Success) {
         fail = est;
         return false;

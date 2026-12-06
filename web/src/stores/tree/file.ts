@@ -24,6 +24,8 @@ export type SlotView = {
   genOff: number;
   live: boolean;
   stale: boolean;
+  // paged means the slot loads one page at a time.
+  paged?: boolean;
 };
 
 // SlotHit says whether the cached image still matches the stored file.
@@ -37,8 +39,14 @@ export type Held = {
   readonly name: string;
   stale: boolean;
   view(): SlotView;
-  reopen(buf: Uint8Array | undefined): Status;
-  commit(): ValStat<Dirty>;
+  reopen(buf: Uint8Array | undefined): Promise<Status>;
+  commit(): Promise<ValStat<Dirty>>;
+  // arm lets a paged slot read missing pages from this store.
+  arm?(store: IDBObjectStore): void;
+  // disarm drops that reader when the transaction ends.
+  disarm?(): void;
+  // keep drops every page but 0 after the commit is copied out.
+  keep?(): void;
 };
 
 type Changed<T> = {
@@ -48,9 +56,14 @@ type Changed<T> = {
 
 // Tree is one open pager. flush writes its meta and its dirty pages.
 type Tree = {
-  flush(): Status;
+  flush(): Promise<Status>;
   close(): void;
   gen(): number;
+};
+
+// Paged is a tree whose pages are loaded one at a time.
+type Paged = Tree & {
+  keep(): void;
 };
 
 // fileGen reads the commit count on a sealed page 0. A bad page is undefined.
@@ -99,13 +112,13 @@ export class GrowIO implements PageIO {
     return out;
   }
 
-  // read copies len bytes at off. An empty file is NotFound.
-  read(off: number, len: number): ValStat<Uint8Array> {
+  // read returns a view at off. An empty file is NotFound.
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
     if (this.#end === 0 && off === 0) return err(Status.NotFound);
     if (off < 0 || len < 0 || off + len > this.#end) {
       return err(Status.StorageError);
     }
-    return ok(this.buf.slice(off, off + len));
+    return ok(this.buf.subarray(off, off + len));
   }
 
   // write copies one page at off. off is a page boundary.
@@ -146,8 +159,8 @@ export class Slot<T extends Tree> {
   constructor(
     readonly name: string,
     readonly genOff: number,
-    private create: (io: PageIO, seal: PageSeal) => ValStat<T>,
-    private open: (io: PageIO, seal: PageSeal) => ValStat<T>,
+    private create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
+    private open: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
     private seal: PageSeal,
   ) {}
 
@@ -162,14 +175,15 @@ export class Slot<T extends Tree> {
   }
 
   // reopen replaces the image with buf. An empty buf allocates a new file.
-  reopen(buf: Uint8Array | undefined): Status {
+  async reopen(buf: Uint8Array | undefined): Promise<Status> {
     this.tree?.close();
     this.tree = undefined;
     this.io = new GrowIO(buf);
     const empty = buf === undefined || buf.byteLength === 0;
-    const [tree, st] = empty
-      ? this.create(this.io, this.seal)
-      : this.open(this.io, this.seal);
+    const [tree, st] =
+      await (empty
+        ? this.create(this.io, this.seal)
+        : this.open(this.io, this.seal));
     if (st !== Status.Success || tree === undefined) {
       this.stale = true;
       return st === Status.Success ? Status.DatabaseError : st;
@@ -180,16 +194,235 @@ export class Slot<T extends Tree> {
   }
 
   // commit flushes the pager and returns the pages to write.
-  commit(): ValStat<Dirty> {
+  async commit(): Promise<ValStat<Dirty>> {
     if (this.tree === undefined) return err(Status.DatabaseError);
     const before = this.io.end / pageBytes;
-    const st = this.tree.flush();
+    const st = await this.tree.flush();
     if (st !== Status.Success) return err(st);
     const count = this.io.end / pageBytes;
     if (!Number.isInteger(count) || !Number.isInteger(before)) {
       return err(Status.DatabaseError);
     }
     return ok({ count, before, pages: this.io.takeDirty() });
+  }
+
+  // close releases the pager.
+  close(): void {
+    this.tree?.close();
+    this.tree = undefined;
+  }
+}
+
+// MapIO keeps one buffer per page. A missing page is read through the loader.
+// Page 0 of a file that was never opened is NotFound.
+export class MapIO implements PageIO {
+  #pages = new Map<number, Uint8Array>();
+  #dirty = new Set<number>();
+  #count = 0;
+  #known = false;
+  #load: ((id: number) => Promise<ValStat<Uint8Array>>) | undefined;
+
+  // num is how many pages the file holds, including page 0.
+  num(): number {
+    return this.#count;
+  }
+
+  // resident is how many of those pages are loaded.
+  resident(): number {
+    return this.#pages.size;
+  }
+
+  // arm reads a missing page from the open transaction.
+  arm(load: (id: number) => Promise<ValStat<Uint8Array>>): void {
+    this.#load = load;
+  }
+
+  // disarm drops that reader. The loaded pages stay.
+  disarm(): void {
+    this.#load = undefined;
+  }
+
+  // loader is the reader armed for this transaction.
+  loader(): ((id: number) => Promise<ValStat<Uint8Array>>) | undefined {
+    return this.#load;
+  }
+
+  // read returns the loaded page at off. A missing page is read first.
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
+    if (off % pageBytes !== 0 || len !== pageBytes) {
+      return err(Status.StorageError);
+    }
+    const id = off / pageBytes;
+    const hit = this.#pages.get(id);
+    if (hit !== undefined) return ok(hit);
+    if (id === 0 && !this.#known) return err(Status.NotFound);
+    const load = this.#load;
+    if (load === undefined) return err(Status.StorageError);
+    const [page, st] = await load(id);
+    if (st !== Status.Success) return err(st);
+    if (page === undefined) return err(Status.InvalidMessage);
+    const ist = this.install(id, page);
+    if (ist !== Status.Success) return err(ist);
+    const got = this.#pages.get(id);
+    if (got === undefined) return err(Status.DatabaseError);
+    return ok(got);
+  }
+
+  // write keeps bytes as page id. A cipher's buffer is the stored page.
+  write(off: number, bytes: Uint8Array): Status {
+    if (off % pageBytes !== 0 || bytes.byteLength !== pageBytes) {
+      return Status.StorageError;
+    }
+    const id = off / pageBytes;
+    this.#pages.set(id, bytes);
+    if (id === 0) this.#known = true;
+    if (id >= this.#count) this.#count = id + 1;
+    this.#dirty.add(id);
+    return Status.Success;
+  }
+
+  // install copies one page in. IndexedDB may reuse the buffer it handed us.
+  install(id: number, page: Uint8Array): Status {
+    if (!Number.isInteger(id) || id < 0 || page.byteLength !== pageBytes) {
+      return Status.InvalidMessage;
+    }
+    const copy = new Uint8Array(pageBytes);
+    copy.set(page);
+    if (id === 0) {
+      if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
+      const n = readU32(copy, 4);
+      if (n < 1) return Status.InvalidMessage;
+      this.#pages.set(0, copy);
+      this.#known = true;
+      this.#count = n;
+      return Status.Success;
+    }
+    if (id >= this.#count) return Status.OutOfBounds;
+    this.#pages.set(id, copy);
+    return Status.Success;
+  }
+
+  // release drops a clean page that is not page 0.
+  release(id: number): void {
+    if (!Number.isInteger(id) || id <= 0 || this.#dirty.has(id)) return;
+    this.#pages.delete(id);
+  }
+
+  // takeDirty copies the dirty pages and clears the set.
+  takeDirty(): Array<readonly [number, Uint8Array]> {
+    const out: Array<readonly [number, Uint8Array]> = [];
+    for (const id of this.#dirty) {
+      const page = this.#pages.get(id);
+      if (page === undefined) continue;
+      out.push([id, page.slice()]);
+    }
+    this.#dirty.clear();
+    return out;
+  }
+
+  // keep drops every page but 0. The copies from takeDirty stay with the caller.
+  keep(): void {
+    const head = this.#pages.get(0);
+    this.#pages.clear();
+    this.#dirty.clear();
+    if (head !== undefined) this.#pages.set(0, head);
+  }
+
+  // sync keeps the buffers. IndexedDB is written by the transaction.
+  sync(): Status {
+    return Status.Success;
+  }
+
+  // close drops nothing. The loaded pages stay.
+  close(): void {}
+}
+
+// PageSlot is one pager whose pages are loaded when a walk reads them.
+export class PageSlot<T extends Paged> {
+  io = new MapIO();
+  tree: T | undefined;
+  stale = false;
+
+  // constructor names the store and the openers. create runs on an empty file.
+  constructor(
+    readonly name: string,
+    readonly genOff: number,
+    private create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
+    private open: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
+    private seal: PageSeal,
+  ) {}
+
+  // view is the cache the next transaction checks against page 0.
+  view(): SlotView {
+    return {
+      gen: this.tree?.gen() ?? 0,
+      genOff: this.genOff,
+      live: this.tree !== undefined,
+      stale: this.stale,
+      paged: true,
+    };
+  }
+
+  // arm reads missing pages from store while this transaction is open.
+  arm(store: IDBObjectStore): void {
+    this.io.arm((id) => readIDBPage(store, id));
+  }
+
+  // disarm drops that reader. Loaded pages stay until keep.
+  disarm(): void {
+    this.io.disarm();
+  }
+
+  // reopen replaces the page map and keeps its reader. buf is page 0 or empty.
+  async reopen(buf: Uint8Array | undefined): Promise<Status> {
+    this.tree?.close();
+    this.tree = undefined;
+    const load = this.io.loader();
+    this.io = new MapIO();
+    if (load !== undefined) this.io.arm(load);
+    let opened: Promise<ValStat<T>>;
+    if (buf === undefined || buf.byteLength === 0) {
+      opened = this.create(this.io, this.seal);
+    } else if (buf.byteLength !== pageBytes) {
+      this.stale = true;
+      return Status.InvalidMessage;
+    } else {
+      const ist = this.io.install(0, buf);
+      if (ist !== Status.Success) {
+        this.stale = true;
+        return ist;
+      }
+      opened = this.open(this.io, this.seal);
+    }
+    const [tree, st] = await opened;
+    if (st !== Status.Success || tree === undefined) {
+      this.stale = true;
+      return st === Status.Success ? Status.DatabaseError : st;
+    }
+    this.tree = tree;
+    this.stale = false;
+    return Status.Success;
+  }
+
+  // keep drops every page but 0.
+  keep(): void {
+    this.tree?.keep();
+  }
+
+  // commit flushes the pager and returns the pages to write.
+  async commit(): Promise<ValStat<Dirty>> {
+    if (this.tree === undefined) return err(Status.DatabaseError);
+    const before = this.io.num();
+    const st = await this.tree.flush();
+    if (st !== Status.Success) return err(st);
+    const count = this.io.num();
+    if (!Number.isInteger(count) || !Number.isInteger(before)) {
+      return err(Status.DatabaseError);
+    }
+    const pages = this.io.takeDirty();
+    this.tree.keep();
+    this.io.keep();
+    return ok({ count, before, pages });
   }
 
   // close releases the pager.
@@ -206,7 +439,7 @@ export function txn<T>(
   mode: IDBTransactionMode,
   seal: PageSeal,
   write: boolean,
-  body: () => ValStat<T>,
+  body: () => Promise<ValStat<T>>,
 ): Promise<ValStat<T>> {
   const names: string[] = [];
   const views: SlotView[] = [];
@@ -214,43 +447,57 @@ export function txn<T>(
     names.push(slot.name);
     views.push(slot.view());
   }
-  return runSlots<T>(db, names, mode, views, seal, (hits) => {
-    // A miss reloads that file before body sees it.
-    for (let i = 0; i < slots.length; i++) {
-      const hit = hits[i];
-      const slot = slots[i];
-      if (hit === undefined || slot === undefined) {
-        return err(Status.DatabaseError);
+  return runSlots<T>(
+    db,
+    names,
+    mode,
+    views,
+    seal,
+    async (hits) => {
+      // A stale file is opened from page 0. Later pages are read as the walk asks.
+      for (let i = 0; i < slots.length; i++) {
+        const hit = hits[i];
+        const slot = slots[i];
+        if (hit === undefined || slot === undefined) {
+          return err(Status.DatabaseError);
+        }
+        if (hit.hit) continue;
+        const rst = await slot.reopen(hit.buf);
+        if (rst !== Status.Success) return err(rst);
+        hit.hit = true;
       }
-      if (hit.hit) continue;
-      const rst = slot.reopen(hit.buf);
-      if (rst !== Status.Success) return err(rst);
-    }
-    const [value, st] = body();
-    if (st !== Status.Success) {
-      if (write) {
-        for (const slot of slots) slot.stale = true;
+      const [value, st] = await body();
+      if (st !== Status.Success) {
+        if (write) {
+          for (const slot of slots) slot.stale = true;
+        } else {
+          for (const slot of slots) slot.keep?.();
+        }
+        return err(st);
       }
-      return err(st);
-    }
-    if (!write) return ok({ value, writes: slots.map(() => undefined) });
+      if (!write) {
+        for (const slot of slots) slot.keep?.();
+        return ok({ value, writes: slots.map(() => undefined) });
+      }
 
-    // Flush each pager and write those pages in this transaction.
-    const writes: (Dirty | undefined)[] = [];
-    for (const slot of slots) {
-      const [dirty, dst] = slot.commit();
-      if (dst !== Status.Success) {
-        for (const item of slots) item.stale = true;
-        return err(dst);
+      // Flush each pager and write those pages in this transaction.
+      const writes: (Dirty | undefined)[] = [];
+      for (const slot of slots) {
+        const [dirty, dst] = await slot.commit();
+        if (dst !== Status.Success) {
+          for (const item of slots) item.stale = true;
+          return err(dst);
+        }
+        if (dirty === undefined) {
+          for (const item of slots) item.stale = true;
+          return err(Status.DatabaseError);
+        }
+        writes.push(dirty);
       }
-      if (dirty === undefined) {
-        for (const item of slots) item.stale = true;
-        return err(Status.DatabaseError);
-      }
-      writes.push(dirty);
-    }
-    return ok({ value, writes });
-  });
+      return ok({ value, writes });
+    },
+    slots,
+  );
 }
 
 // runSlots runs change inside one transaction on names.
@@ -261,7 +508,8 @@ export function runSlots<T>(
   mode: IDBTransactionMode,
   views: readonly SlotView[],
   seal: PageSeal,
-  change: (hits: readonly SlotHit[]) => ValStat<Changed<T>>,
+  change: (hits: readonly SlotHit[]) => Promise<ValStat<Changed<T>>>,
+  slots?: readonly Held[],
 ): Promise<ValStat<T>> {
   return new Promise((resolve) => {
     let done = false;
@@ -319,11 +567,16 @@ export function runSlots<T>(
           return;
         }
         const hit = view.live && !view.stale && stored === view.gen;
+        // A paged slot keeps this page 0 and loads later pages on miss.
+        if (view.paged === true) {
+          hits[i] = { hit, buf: hit ? undefined : page };
+          continue;
+        }
         hits[i] = { hit, buf: undefined };
         if (!hit) need.push(i);
       }
       if (need.length === 0) {
-        apply(tx, stores, hits, change, finish);
+        void apply(tx, stores, hits, change, finish, slots);
         return;
       }
       loadMisses(stores, need, hits, (st) => {
@@ -332,7 +585,7 @@ export function runSlots<T>(
           finish(err(st));
           return;
         }
-        apply(tx, stores, hits, change, finish);
+        void apply(tx, stores, hits, change, finish, slots);
       });
     };
     for (let i = 0; i < stores.length; i++) {
@@ -359,25 +612,40 @@ export function runSlots<T>(
   });
 }
 
-// apply runs change and writes the pages it returns. The transaction commits them.
-function apply<T>(
+// apply runs change and writes the pages it returns.
+// Missing pages are read on the same transaction while change waits.
+async function apply<T>(
   tx: IDBTransaction,
   stores: readonly IDBObjectStore[],
   hits: readonly SlotHit[],
-  change: (hits: readonly SlotHit[]) => ValStat<Changed<T>>,
+  change: (hits: readonly SlotHit[]) => Promise<ValStat<Changed<T>>>,
   finish: (res: ValStat<T>) => void,
-): void {
-  const [out, st] = change(hits);
+  slots: readonly Held[] | undefined,
+): Promise<void> {
+  let stopped = false;
+  const end = (res: ValStat<T>) => {
+    if (stopped) return;
+    stopped = true;
+    finish(res);
+  };
+  if (slots !== undefined) {
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const store = stores[i];
+      if (slot !== undefined && store !== undefined) slot.arm?.(store);
+    }
+  }
+  const [out, st] = await change(hits);
+  if (slots !== undefined) {
+    for (const slot of slots) slot.disarm?.();
+  }
+  if (stopped) return;
   if (st !== Status.Success) {
-    finish(err(st));
+    end(err(st));
     return;
   }
-  if (out === undefined) {
-    finish(err(Status.DatabaseError));
-    return;
-  }
-  if (out.writes.length !== stores.length) {
-    finish(err(Status.DatabaseError));
+  if (out === undefined || out.writes.length !== stores.length) {
+    end(err(Status.DatabaseError));
     return;
   }
   for (let i = 0; i < stores.length; i++) {
@@ -389,20 +657,36 @@ function apply<T>(
         !Number.isInteger(id) || id < 0 || id >= write.count ||
         page.byteLength !== pageBytes
       ) {
-        finish(err(Status.DatabaseError));
+        end(err(Status.DatabaseError));
         return;
       }
       const copy = new Uint8Array(pageBytes);
       copy.set(page);
       const req = store.put(copy, id);
-      req.onerror = () => finish(err(Status.DatabaseError));
+      req.onerror = () => end(err(Status.DatabaseError));
     }
     for (let id = write.count; id < write.before; id++) {
       const req = store.delete(id);
-      req.onerror = () => finish(err(Status.DatabaseError));
+      req.onerror = () => end(err(Status.DatabaseError));
     }
   }
-  tx.oncomplete = () => finish(ok(out.value));
+  tx.oncomplete = () => end(ok(out.value));
+}
+
+// readIDBPage reads one page. The get is issued before this promise waits.
+function readIDBPage(
+  store: IDBObjectStore,
+  id: number,
+): Promise<ValStat<Uint8Array>> {
+  const req = store.get(id);
+  return new Promise((resolve) => {
+    req.onerror = () => resolve(err(Status.DatabaseError));
+    req.onsuccess = () => {
+      const page = copyPage(req.result);
+      if (page === undefined) resolve(err(Status.InvalidMessage));
+      else resolve(ok(page));
+    };
+  });
 }
 
 // loadMisses reads each missed store into hits. An empty store stays undefined.

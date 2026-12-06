@@ -16,7 +16,7 @@ const MiB = 1024 * 1024;
 class MemIO implements PageIO {
   buf = new Uint8Array(0);
 
-  read(off: number, len: number): ValStat<Uint8Array> {
+  async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
     if (this.buf.byteLength === 0 && off === 0) return err(Status.NotFound);
     if (off < 0 || len < 0 || off + len > this.buf.byteLength) {
       return err(Status.StorageError);
@@ -162,9 +162,9 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 }
 
 // create opens an empty protocol pager on io.
-function create(io: MemIO): Msgs {
-  const [msgs, st] = Msgs.create(io, new PageSeal());
-  if (st !== Status.Success) throw new Error("msgs");
+async function create(io: MemIO): Promise<Msgs> {
+  const [msgs, st] = await Msgs.create(io, new PageSeal());
+  if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
   return msgs;
 }
 
@@ -187,29 +187,29 @@ async function load(idb: PageIDB): Promise<Msgs> {
   if (st !== Status.Success || buf === undefined) throw new Error("read");
   const io = new MemIO();
   io.buf = buf;
-  const [msgs, tst] = Msgs.open(io, new PageSeal());
-  if (tst !== Status.Success) throw new Error("open");
+  const [msgs, tst] = await Msgs.open(io, new PageSeal());
+  if (tst !== Status.Success || msgs === undefined) throw new Error("open");
   return msgs;
 }
 
 describe("protocol pager in IndexedDB", () => {
   test("reopens a 1KiB message", async () => {
     const io = new MemIO();
-    const msgs = create(io);
+    const msgs = await create(io);
     const bytes = body(KiB, 3);
-    expect(msgs.put(hash(1), msg(1, bytes))).toBe(Status.Success);
-    expect(msgs.flush()).toBe(Status.Success);
+    expect(await msgs.put(hash(1), msg(1, bytes))).toBe(Status.Success);
+    expect(await msgs.flush()).toBe(Status.Success);
     const idb = new PageIDB(fakePageDb());
     expect(await save(idb, io)).toBe(Status.Success);
     const again = await load(idb);
-    const [got, st] = again.get(hash(1));
+    const [got, st] = await again.get(hash(1));
     expect(st).toBe(Status.Success);
     if (got === undefined || got.body === undefined) throw new Error("get");
     expect(bytesEqual(got.body, bytes)).toBe(true);
-    const [has, hst] = again.has(hash(1));
+    const [has, hst] = await again.has(hash(1));
     expect(hst).toBe(Status.Success);
     expect(has).toBe(true);
-    const [last, lst] = again.last(Uint8Array.of(1, 0));
+    const [last, lst] = await again.last(Uint8Array.of(1, 0));
     expect(lst).toBe(Status.Success);
     expect(last?.row.ctr).toBe(1);
     again.close();
@@ -219,21 +219,21 @@ describe("protocol pager in IndexedDB", () => {
 
   test("stores 5MiB and 10MiB bodies beside a 1KiB message", async () => {
     const io = new MemIO();
-    const msgs = create(io);
+    const msgs = await create(io);
     const small = body(KiB, 1);
     const mid = body(5 * MiB, 5);
     const big = body(10 * MiB, 9);
-    expect(msgs.put(hash(1), msg(1, small))).toBe(Status.Success);
-    expect(msgs.put(hash(2), msg(2, mid))).toBe(Status.Success);
-    expect(msgs.put(hash(3), msg(3, big))).toBe(Status.Success);
-    expect(msgs.flush()).toBe(Status.Success);
+    expect(await msgs.put(hash(1), msg(1, small))).toBe(Status.Success);
+    expect(await msgs.put(hash(2), msg(2, mid))).toBe(Status.Success);
+    expect(await msgs.put(hash(3), msg(3, big))).toBe(Status.Success);
+    expect(await msgs.flush()).toBe(Status.Success);
     expect(io.buf.byteLength).toBeGreaterThan(10 * MiB);
     const idb = new PageIDB(fakePageDb());
     expect(await save(idb, io)).toBe(Status.Success);
     const again = await load(idb);
-    const [a, ast] = again.get(hash(1));
-    const [b, bst] = again.get(hash(2));
-    const [c, cst] = again.get(hash(3));
+    const [a, ast] = await again.get(hash(1));
+    const [b, bst] = await again.get(hash(2));
+    const [c, cst] = await again.get(hash(3));
     expect(ast).toBe(Status.Success);
     expect(bst).toBe(Status.Success);
     expect(cst).toBe(Status.Success);
@@ -245,16 +245,16 @@ describe("protocol pager in IndexedDB", () => {
     expect(bytesEqual(a.body, small)).toBe(true);
     expect(bytesEqual(b.body, mid)).toBe(true);
     expect(bytesEqual(c.body, big)).toBe(true);
-    expect(again.del([hash(3)])).toBe(Status.Success);
-    expect(again.flush()).toBe(Status.Success);
-    const [gone, gst] = again.has(hash(3));
+    expect(await again.del([hash(3)])).toBe(Status.Success);
+    expect(await again.flush()).toBe(Status.Success);
+    const [gone, gst] = await again.has(hash(3));
     expect(gst).toBe(Status.Success);
     expect(gone).toBe(false);
-    const [kept, kst] = again.get(hash(1));
+    const [kept, kst] = await again.get(hash(1));
     expect(kst).toBe(Status.Success);
     if (kept?.body === undefined) throw new Error("kept");
     expect(bytesEqual(kept.body, small)).toBe(true);
-    const [still, sst] = again.get(hash(2));
+    const [still, sst] = await again.get(hash(2));
     expect(sst).toBe(Status.Success);
     if (still?.body === undefined) throw new Error("still");
     expect(bytesEqual(still.body, mid)).toBe(true);

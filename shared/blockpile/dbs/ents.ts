@@ -260,6 +260,8 @@ export class Ents {
       const st = this.pager.plant(id, page);
       if (st !== Status.Success) return st;
     }
+    const fst = this.pager.catchFree();
+    if (fst !== Status.Success) return fst;
     return this.#roots();
   }
 
@@ -272,6 +274,8 @@ export class Ents {
       const st = await this.pager.place(id, page);
       if (st !== Status.Success) return st;
     }
+    const fst = this.pager.catchFree();
+    if (fst !== Status.Success) return fst;
     return this.#roots();
   }
 

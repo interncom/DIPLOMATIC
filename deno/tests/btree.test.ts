@@ -23,6 +23,7 @@ import {
 import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
 import { Ents, metaGenOff } from "../../shared/blockpile/dbs/ents.ts";
 import { Status } from "../../shared/consts.ts";
+import { EntityID } from "../../shared/types.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
 // plain leaves pages unchanged. Tests pass it so the seal is a choice.
@@ -574,8 +575,9 @@ Deno.test("btree delete clears a leaf and keeps its neighbors", async () => {
   const keepR = await keysOn(pager, right);
   assertEquals(gone.length > 0, true);
   for (const k of gone) assertEquals(await tree.remove(k), Status.Success);
-  assertEquals(nOf(await pageOf(pager, mid)), 0);
-  assertEquals((await leafIds(pager, tree)).includes(mid), true);
+  assertEquals((await leafIds(pager, tree)).includes(mid), false);
+  assertEquals(sideOf(await pageOf(pager, left)), right);
+  assertEquals(prevOf(await pageOf(pager, right)), left);
   for (const k of gone) {
     const [v, st] = await tree.get(k);
     assertEquals(st, Status.Success);
@@ -607,6 +609,125 @@ Deno.test("btree delete clears a leaf and keeps its neighbors", async () => {
   assertEquals(gst, Status.Success);
   assertEquals(got, wide);
   await checkTree(pager, tree);
+});
+
+Deno.test("btree reuses a leaf after its last key is removed", async () => {
+  const io = new MemIO();
+  const { pager, tree } = await openTree(io);
+  const body = new Uint8Array(200);
+  for (let i = 0; i < 60; i++) {
+    assertEquals(await tree.put(key(i), body, true), Status.Success);
+  }
+  const before = pager.count;
+  const ids = await leafIds(pager, tree);
+  const mid = ids[1];
+  if (mid === undefined) fail("leaf");
+  for (const k of await keysOn(pager, mid)) {
+    assertEquals(await tree.remove(k), Status.Success);
+  }
+  assertEquals(pager.count, before);
+  assertEquals((await leafIds(pager, tree)).includes(mid), false);
+  let n = 0;
+  let reused = false;
+  while (n < 80 && !reused) {
+    assertEquals(await tree.put(key(1000 + n), body, true), Status.Success);
+    n++;
+    reused = (await leafIds(pager, tree)).includes(mid);
+  }
+  assertEquals(reused, true);
+  assertEquals(pager.count, before);
+  await checkTree(pager, tree);
+  const root = tree.root;
+  assertEquals(await pager.flush(), Status.Success);
+  pager.close();
+
+  const [re, st] = await Pager.open(io, plain);
+  if (st !== Status.Success) fail("open");
+  const again = Btree.open(re, root);
+  const [got, gst] = await again.get(key(1000 + n - 1));
+  assertEquals(gst, Status.Success);
+  assertEquals(got, body);
+  for (let i = 0; i < 60; i++) {
+    assertEquals(await again.remove(key(i)), Status.Success);
+  }
+  assertEquals(await again.remove(key(1000)), Status.Success);
+  const [miss, mst] = await again.get(key(1000));
+  assertEquals(mst, Status.Success);
+  assertEquals(miss, undefined);
+  await checkTree(re, again);
+  re.close();
+});
+
+Deno.test("btree remove of every key leaves an empty leaf", async () => {
+  const { pager, tree } = await openTree(new MemIO());
+  const body = new Uint8Array(200);
+  for (let i = 0; i < 80; i++) {
+    assertEquals(await tree.put(key(i), body, true), Status.Success);
+  }
+  assertEquals((await pageOf(pager, tree.root))[0], kindBranch);
+  const before = pager.count;
+  for (let i = 0; i < 80; i++) {
+    assertEquals(await tree.remove(key(i)), Status.Success);
+  }
+  await checkTree(pager, tree);
+  assertEquals((await pageOf(pager, tree.root))[0], kindLeaf);
+  assertEquals(nOf(await pageOf(pager, tree.root)), 0);
+  assertEquals(pager.count, before);
+  assertEquals(await tree.put(key(1), val(1)), Status.Success);
+  const [got, st] = await tree.get(key(1));
+  assertEquals(st, Status.Success);
+  assertEquals(got, val(1));
+  await checkTree(pager, tree);
+});
+
+Deno.test("ents rewrites do not grow the file by a type index", async () => {
+  const io = new MemIO();
+  const [db, dst] = await Ents.create(io, plain);
+  if (dst !== Status.Success || db === undefined) fail("tree");
+  const n = 400;
+  const eids: EntityID[] = [];
+  for (let i = 0; i < n; i++) {
+    const [eid, est] = makeEID({
+      id: Uint8Array.of(i & 0xff, i >>> 8),
+      ts: new Date(0),
+    });
+    if (est !== Status.Success || eid === undefined) fail("eid");
+    eids.push(eid);
+    assertEquals(
+      await db.put({ eid, crd: 0, upd: i, ctr: 1, typ: "note" }),
+      Status.Success,
+    );
+  }
+  assertEquals(await db.flush(), Status.Success);
+  const base = readU32(io.buf, 4);
+  let prev = base;
+  for (let gen = 1; gen <= 3; gen++) {
+    for (let i = 0; i < n; i++) {
+      const eid = eids[i];
+      if (eid === undefined) fail("eid");
+      assertEquals(
+        await db.put({
+          eid,
+          crd: 0,
+          upd: gen * n + i,
+          ctr: 1 + gen,
+          typ: "note",
+        }),
+        Status.Success,
+      );
+    }
+    assertEquals(await db.flush(), Status.Success);
+    const pages = readU32(io.buf, 4);
+    assertEquals(pages <= prev + 2, true);
+    prev = pages;
+  }
+  assertEquals(prev <= base + 4, true);
+  const sampleId = eids[0];
+  if (sampleId === undefined) fail("eid");
+  const [sample, sst] = await db.get(sampleId);
+  if (sst !== Status.Success || sample === undefined) fail("get");
+  assertEquals(sample.ctr, 4);
+  db.close();
 });
 
 Deno.test("btree spill keeps a full leaf and separates on the new key", async () => {

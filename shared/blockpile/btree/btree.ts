@@ -94,9 +94,12 @@ export class Btree {
     return this.#get(this.#root, key);
   }
 
-  // remove drops key and leaves its leaf in place, so a later insert can reuse the hole.
+  // remove drops key. An empty leaf returns to alloc. A missing key is success.
   async remove(key: Uint8Array): Promise<Status> {
-    return this.#del(this.#root, key);
+    const [drop, st] = await this.#del(this.#root, key);
+    if (st !== Status.Success) return st;
+    if (drop !== 0) return Status.DatabaseError;
+    return Status.Success;
   }
 
   // put inserts key or replaces its value. edge splits a full leaf at key.
@@ -266,10 +269,10 @@ export class Btree {
     return this.#get(child, key);
   }
 
-  // del drops key under id. A missing key is success.
-  async #del(id: number, key: Uint8Array): Promise<Status> {
+  // del drops key under id. The result is a page the parent must free, or 0.
+  async #del(id: number, key: Uint8Array): Promise<ValStat<number>> {
     const [page, st] = await this.#pager.page(id);
-    if (st !== Status.Success) return st;
+    if (st !== Status.Success) return err(st);
     if ((page[0] ?? 0) === kindLeaf) {
       const i = lower(page, key);
       if (i < nOf(page) && cmp(keyAt(page, i), key) === 0) {
@@ -277,12 +280,130 @@ export class Btree {
         compact(page);
         this.#pager.dirty(id);
       }
-      return Status.Success;
+      if (nOf(page) === 0 && id !== this.#root) return ok(id);
+      return ok(0);
     }
-    if ((page[0] ?? 0) !== kindBranch) return Status.DatabaseError;
-    const child = childAt(page, descend(page, key));
-    if (child < 0) return Status.DatabaseError;
-    return this.#del(child, key);
+    if ((page[0] ?? 0) !== kindBranch) return err(Status.DatabaseError);
+    const slot = descend(page, key);
+    const child = childAt(page, slot);
+    if (child < 0) return err(Status.DatabaseError);
+    const [drop, dst] = await this.#del(child, key);
+    if (dst !== Status.Success) return err(dst);
+    if (drop === undefined || drop === 0) return ok(0);
+    return this.#reclaim(id, page, slot, drop);
+  }
+
+  // reclaim frees child. It returns this page when the parent must free it.
+  async #reclaim(
+    id: number,
+    page: Uint8Array,
+    slot: number,
+    child: number,
+  ): Promise<ValStat<number>> {
+    // A child that alloc cannot take stays linked.
+    if (!this.#pager.canFree(child)) return ok(0);
+    const [kid, st] = await this.#pager.page(child);
+    if (st !== Status.Success) return err(st);
+    if (kid === undefined) return err(Status.DatabaseError);
+    const kind = kid[0] ?? 0;
+
+    // The empty leaf is the only child. The root becomes that leaf.
+    if (kind === kindLeaf && nOf(page) === 0) {
+      if (id === this.#root) {
+        this.#root = child;
+        const fst = this.#pager.free(id);
+        if (fst !== Status.Success) return err(fst);
+        return ok(0);
+      }
+      const ust = await this.#unlink(kid);
+      if (ust !== Status.Success) return err(ust);
+      const fst = this.#pager.free(child);
+      if (fst !== Status.Success) return err(fst);
+      return ok(id);
+    }
+
+    // The only child is an empty branch, so this branch goes too.
+    if (kind === kindBranch && nOf(page) === 0) {
+      const fst = this.#pager.free(child);
+      if (fst !== Status.Success) return err(fst);
+      if (id !== this.#root) return ok(id);
+      const nid = this.#pager.alloc();
+      const [fresh, pst] = await this.#pager.page(nid);
+      if (pst !== Status.Success) return err(pst);
+      if (fresh === undefined) return err(Status.DatabaseError);
+      init(fresh, kindLeaf, 0);
+      this.#pager.dirty(nid);
+      this.#root = nid;
+      if (nid === id) return ok(0);
+      const rst = this.#pager.free(id);
+      if (rst !== Status.Success) return err(rst);
+      return ok(0);
+    }
+
+    if (kind === kindLeaf) {
+      const ust = await this.#unlink(kid);
+      if (ust !== Status.Success) return err(ust);
+    } else if (kind !== kindBranch) {
+      return err(Status.DatabaseError);
+    }
+    if (!this.#dropChild(page, slot)) return err(Status.DatabaseError);
+    const fst = this.#pager.free(child);
+    if (fst !== Status.Success) return err(fst);
+    this.#pager.dirty(id);
+    if (id === this.#root && nOf(page) === 0) {
+      const only = sideOf(page);
+      if (only <= 0) return err(Status.DatabaseError);
+      this.#root = only;
+      const rst = this.#pager.free(id);
+      if (rst !== Status.Success) return err(rst);
+    }
+    return ok(0);
+  }
+
+  // unlink pulls a leaf out of the sibling chain.
+  async #unlink(page: Uint8Array): Promise<Status> {
+    const prev = prevOf(page);
+    const next = sideOf(page);
+    let left: Uint8Array | undefined;
+    let right: Uint8Array | undefined;
+
+    // Both siblings are read before either is changed.
+    if (prev !== 0) {
+      const [got, st] = await this.#pager.page(prev);
+      if (st !== Status.Success) return st;
+      left = got;
+    }
+    if (next !== 0) {
+      const [got, st] = await this.#pager.page(next);
+      if (st !== Status.Success) return st;
+      right = got;
+    }
+    if (left !== undefined) {
+      putU32(left, 8, next);
+      this.#pager.dirty(prev);
+    }
+    if (right !== undefined) {
+      putU32(right, 12, prev);
+      this.#pager.dirty(next);
+    }
+    return Status.Success;
+  }
+
+  // dropChild removes child slot and packs the branch.
+  #dropChild(page: Uint8Array, slot: number): boolean {
+    const n = nOf(page);
+    if (slot < 0 || slot > n) return false;
+    if (slot === 0) {
+      if (n < 1) return false;
+      const next = childAt(page, 1);
+      if (next < 0) return false;
+      putU32(page, 8, next);
+      dropSlot(page, 0);
+    } else {
+      dropSlot(page, slot - 1);
+    }
+    compact(page);
+    return true;
   }
 
   // lift makes a new root for each separator the old root could not hold.

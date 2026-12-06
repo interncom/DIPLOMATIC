@@ -18,10 +18,12 @@ conversion between them: `flush` seals each dirty page before `write`, and
 chooses it. The plaintext seal returns the buffer it was given. A cipher returns
 a new one. A read that is a view of the image becomes the cache slot, so that
 page is not copied again. Page 0 is the file header: little-endian magic
-`0x72676170` (`pagr`), a u32 page count, then 4088 bytes of caller meta. `alloc`
-appends a zero page and stores the new count in that header. `flush` writes each
-dirty page and syncs. Those ids stay dirty until the sync succeeds. A page id is
-its index. Page 0 is the header, so it is never a tree node.
+`0x72676170` (`pagr`), a u32 page count, caller meta, then the freelist head.
+That head is a page id, or 0 when no page is free. `alloc` reuses the chain
+before it appends, and stores the new page count in the header. A free page
+stores the next free id in its first u32. `flush` writes each dirty page and
+syncs. Those ids stay dirty until the sync succeeds. A page id is its index.
+Page 0 is the header, so it is never a tree node.
 
 `Ents.flush` writes six little-endian u32s at the start of the meta region, then
 flushes:
@@ -72,9 +74,10 @@ previous-leaf links.
 ## Splits
 
 `put` inserts in key order, or replaces the value when the key is already
-present. `remove` drops the slot and compacts the leaf. It leaves the leaf
-linked, including an empty one, so a later insert reuses the free gap. A missing
-key is success.
+present. `remove` drops the slot and compacts the leaf. A missing key is
+success. An empty leaf is unlinked and returned to `alloc`. A branch with no
+child left is too. The root becomes its remaining child, or an empty leaf when
+the tree has no keys.
 
 A full leaf splits four ways:
 

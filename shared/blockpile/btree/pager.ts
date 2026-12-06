@@ -14,6 +14,9 @@ export const pageMagic = 0x72676170;
 // pageHead is the pager header: magic and page count. The rest of page 0 is meta.
 export const pageHead = 8;
 
+// freeAt is the freelist head at the end of page 0. 0 means the chain is empty.
+const freeAt = pageBytes - 4;
+
 // PageIO reads and writes the file behind a pager. off is a byte offset.
 export interface PageIO {
   // read returns len bytes at off. A missing file is NotFound.
@@ -44,6 +47,16 @@ export class Pager {
   #busy = new Map<number, Promise<ValStat<Uint8Array>>>();
   #count = 0;
 
+  // freeHead is the newest free page. 0 means the chain is empty.
+  #freeHead = 0;
+
+  // freeIds is the free chain, newest last. freeHas is the same ids.
+  #freeIds: number[] = [];
+  #freeHas = new Set<number>();
+
+  // freeOn means freeIds matches the chain. place of page 0 turns it off.
+  #freeOn = false;
+
   // constructor takes a plaintext page 0. open is the public entry.
   private constructor(
     io: PageIO,
@@ -67,6 +80,8 @@ export class Pager {
       putU32(head, 4, 1);
       const pager = new Pager(io, seal, 1, head);
       pager.#dirty.add(0);
+      const fst = pager.catchFree();
+      if (fst !== Status.Success) return err(fst);
       return ok(pager);
     }
     if (st !== Status.Success) return err(st);
@@ -76,7 +91,26 @@ export class Pager {
     if (readU32(head, 0) !== pageMagic) return err(Status.InvalidMessage);
     const count = readU32(head, 4);
     if (count < 1) return err(Status.InvalidMessage);
-    return ok(new Pager(io, seal, count, head));
+    const top = readU32(head, freeAt);
+    if (top !== 0 && top >= count) return err(Status.InvalidMessage);
+    const pager = new Pager(io, seal, count, head);
+
+    // Load the chain so catchFree can read it from the cache.
+    const seen = new Set<number>();
+    let id = top;
+    while (id !== 0) {
+      if (seen.has(id) || id <= 0 || id >= count) {
+        return err(Status.InvalidMessage);
+      }
+      seen.add(id);
+      const [page, pst] = await pager.page(id);
+      if (pst !== Status.Success) return err(pst);
+      if (page === undefined) return err(Status.DatabaseError);
+      id = readU32(page, 0);
+    }
+    const fst = pager.catchFree();
+    if (fst !== Status.Success) return err(fst);
+    return ok(pager);
   }
 
   // count is how many pages the file holds, including page 0.
@@ -85,10 +119,11 @@ export class Pager {
   }
 
   // meta is the caller region of page 0. Edit it, then dirty(0).
+  // The last four bytes are the freelist head, not caller meta.
   meta(): Uint8Array | undefined {
     const head = this.#pages[0];
     if (head === undefined) return undefined;
-    return head.subarray(pageHead);
+    return head.subarray(pageHead, freeAt);
   }
 
   // page returns the cached bytes of id. A hit is not a promise.
@@ -146,8 +181,21 @@ export class Pager {
     return this.#seal.open(id, stored);
   }
 
-  // alloc appends a zero page and returns its id.
+  // alloc returns a free page, or appends a zero page.
   alloc(): number {
+    if (this.#freeOn) {
+      const id = this.#freeIds.pop();
+      if (id !== undefined) {
+        this.#freeHas.delete(id);
+        const top = this.#freeIds[this.#freeIds.length - 1];
+        this.#freeHead = top ?? 0;
+        this.#writeHead();
+        const page = this.#pages[id];
+        if (page !== undefined) page.fill(0);
+        this.#dirty.add(id);
+        return id;
+      }
+    }
     const id = this.#count;
     this.#count++;
     const buf = new Uint8Array(pageBytes);
@@ -159,6 +207,74 @@ export class Pager {
       this.#dirty.add(0);
     }
     return id;
+  }
+
+  // canFree reports whether free would accept id.
+  canFree(id: number): boolean {
+    if (!this.#freeOn) return false;
+    if (!Number.isInteger(id) || id <= 0 || id >= this.#count) return false;
+    if (this.#freeHas.has(id)) return false;
+    return this.#pages[id] !== undefined;
+  }
+
+  // free puts id back for alloc. Page 0 stays. The page must be cached.
+  free(id: number): Status {
+    if (!this.#freeOn) return Status.DatabaseError;
+    if (!Number.isInteger(id) || id <= 0 || id >= this.#count) {
+      return Status.OutOfBounds;
+    }
+    if (this.#freeHas.has(id)) return Status.Success;
+    const page = this.#pages[id];
+    if (page === undefined) return Status.DatabaseError;
+    page.fill(0);
+    putU32(page, 0, this.#freeHead);
+    this.#freeHead = id;
+    this.#freeIds.push(id);
+    this.#freeHas.add(id);
+    this.#dirty.add(id);
+    this.#writeHead();
+    return Status.Success;
+  }
+
+  // catchFree loads the free chain from cached pages. A gap leaves reuse off.
+  catchFree(): Status {
+    const head = this.#pages[0];
+    if (head === undefined) return Status.DatabaseError;
+    const top = readU32(head, freeAt);
+    if (top !== 0 && top >= this.#count) return Status.InvalidMessage;
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    let id = top;
+    while (id !== 0) {
+      if (seen.has(id) || id <= 0 || id >= this.#count) {
+        return Status.InvalidMessage;
+      }
+      const page = this.#pages[id];
+      if (page === undefined) {
+        this.#freeIds = [];
+        this.#freeHas.clear();
+        this.#freeHead = top;
+        this.#freeOn = false;
+        return Status.Success;
+      }
+      seen.add(id);
+      ids.push(id);
+      id = readU32(page, 0);
+    }
+    ids.reverse();
+    this.#freeIds = ids;
+    this.#freeHas = new Set(ids);
+    this.#freeHead = top;
+    this.#freeOn = true;
+    return Status.Success;
+  }
+
+  // writeHead stores the freelist head in page 0.
+  #writeHead(): void {
+    const head = this.#pages[0];
+    if (head === undefined) return;
+    putU32(head, freeAt, this.#freeHead);
+    this.#dirty.add(0);
   }
 
   // dirty marks id so flush writes it.
@@ -181,6 +297,9 @@ export class Pager {
       if (n < 1) return Status.InvalidMessage;
       this.#count = n;
       this.#pages.length = n;
+      this.#freeIds = [];
+      this.#freeHas.clear();
+      this.#freeOn = false;
     } else if (id >= this.#count) {
       return Status.OutOfBounds;
     }
@@ -206,6 +325,9 @@ export class Pager {
       if (n < 1) return Status.InvalidMessage;
       this.#count = n;
       this.#pages.length = n;
+      this.#freeIds = [];
+      this.#freeHas.clear();
+      this.#freeOn = false;
     } else if (id >= this.#count) {
       return Status.OutOfBounds;
     }

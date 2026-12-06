@@ -46,6 +46,39 @@ class MemIO implements PageIO {
   close(): void {}
 }
 
+// XorSeal flips each stored byte. Raw page 0 is not a plaintext header.
+class XorSeal extends PageSeal {
+  // seal masks plain. The cache buffer is not the stored buffer.
+  override seal(id: number, plain: Uint8Array): ValStat<Uint8Array> {
+    return mask(id, plain);
+  }
+
+  // open undoes seal.
+  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+    return mask(id, stored);
+  }
+}
+
+// mask xors each byte with the page id.
+function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
+  if (src.byteLength !== pageBytes) return err(Status.InvalidMessage);
+  const out = new Uint8Array(pageBytes);
+  const m = (id + 1) & 0xff;
+  for (let i = 0; i < pageBytes; i++) out[i] = (src[i] ?? 0) ^ m;
+  return ok(out);
+}
+
+// GateSeal fails open while failOpen is set. seal still stores plaintext.
+class GateSeal extends PageSeal {
+  failOpen = false;
+
+  // open returns DecryptionError while failOpen is set.
+  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+    if (this.failOpen) return err(Status.DecryptionError);
+    return super.open(id, stored);
+  }
+}
+
 function eidOf(n: number): EntityID {
   const [eid, st] = makeEID({ id: Uint8Array.of(n), ts: new Date(1000) });
   if (st !== Status.Success) throw new Error("eid");
@@ -74,6 +107,13 @@ type FakeDb = IDBDatabase & {
   writes: number;
   gets: number;
   scans: number;
+  // delayScan holds the next full-file cursor on the pages it already has.
+  delayScan: boolean;
+  heldScan: boolean;
+  releaseScan: () => void;
+  pageCount: () => number;
+  // onWrite runs when a readwrite transaction starts, before it commits.
+  onWrite: () => void;
 };
 
 // fakePageDb stores pages in a map. fail aborts a read. failWrite aborts a write.
@@ -89,6 +129,13 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
     writes: 0,
     gets: 0,
     scans: 0,
+    delayScan: false,
+    heldScan: false,
+    releaseScan() {},
+    pageCount() {
+      return stored.size;
+    },
+    onWrite() {},
     close() {},
     transaction(_names?: string | string[], mode?: string) {
       const ops: Array<() => void> = [];
@@ -150,6 +197,16 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
             openCursor() {
               db.scans += 1;
               const keys = [...stored.keys()].sort((a, b) => a - b);
+              // snap is the file at cursor open. A later commit must not appear in it.
+              const snap = new Map<number, Uint8Array>();
+              for (const key of keys) {
+                const value = stored.get(key);
+                if (value === undefined) continue;
+                const copy = new Uint8Array(value.byteLength);
+                copy.set(value);
+                snap.set(key, copy);
+              }
+              const snapKeys = [...snap.keys()];
               let i = 0;
               const req = {
                 result: null as IDBCursorWithValue | null,
@@ -162,24 +219,33 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                   req.onerror?.call(req, new Event("error"));
                   return;
                 }
-                if (i >= keys.length) {
+                if (i >= snapKeys.length) {
                   req.result = null;
                   req.onsuccess?.call(req, new Event("success"));
                   return;
                 }
-                const key = keys[i];
-                const value = key === undefined ? undefined : stored.get(key);
+                const key = snapKeys[i];
+                const value = key === undefined ? undefined : snap.get(key);
                 i++;
                 req.result = {
                   key,
                   value,
                   continue() {
-                    queueMicrotask(step);
+                    ops.push(step);
                   },
                 } as IDBCursorWithValue;
                 req.onsuccess?.call(req, new Event("success"));
               };
-              queueMicrotask(step);
+              if (db.delayScan) {
+                db.heldScan = true;
+                db.releaseScan = () => {
+                  db.delayScan = false;
+                  ops.push(step);
+                  pump();
+                };
+                return req;
+              }
+              ops.push(step);
               return req;
             },
           };
@@ -189,6 +255,7 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
       const pump = () => {
         setTimeout(() => {
           if (db.failWrite && mode === "readwrite") {
+            db.onWrite();
             tx.onerror?.();
             return;
           }
@@ -484,6 +551,90 @@ describe("TreeEntDB apply", () => {
     const [kept, kst] = await again.getEnt<Uint8Array>(eid);
     expect(kst).toBe(Status.Success);
     expect(kept?.type).toBe("note");
+    again.close();
+  });
+
+  test("a full-file read started before a commit does not replace it", async () => {
+    const idb = fakePageDb([]);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(st).toBe(Status.Success);
+    if (st !== Status.Success) return;
+    expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
+    expect(idb.pageCount()).toBeGreaterThan(1);
+    const [before, bst] = await db.checksum(libsodiumCrypto);
+    expect(bst).toBe(Status.Success);
+
+    // The cursor keeps the pre-commit pages until the apply has landed.
+    const second = eidOf(9);
+    idb.delayScan = true;
+    const summing = db.checksum(libsodiumCrypto);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(idb.heldScan).toBe(true);
+    const wrote = await db.apply([{
+      eid: second,
+      off: 0,
+      ctr: 1,
+      type: "note",
+      body: Uint8Array.of(2),
+    }]);
+    expect(wrote.stats).toEqual([Status.Success]);
+    idb.releaseScan();
+    const [during, dst] = await summing;
+    expect(dst).toBe(Status.Success);
+    // Planting the cursor would hash the pre-commit file, not this commit.
+    const [after, ast] = await db.checksum(libsodiumCrypto);
+    expect(ast).toBe(Status.Success);
+    expect(during).toEqual(after);
+    expect(during).not.toEqual(before);
+    const [ent, est] = await db.getEnt<Uint8Array>(second);
+    expect(est).toBe(Status.Success);
+    expect(ent?.body).toEqual(Uint8Array.of(2));
+    db.close();
+  });
+
+  test("a failed reopen after rollback stays failed", async () => {
+    const seal = new GateSeal();
+    const idb = fakePageDb([]);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), seal);
+    expect(st).toBe(Status.Success);
+    if (st !== Status.Success) return;
+    expect((await db.apply([ins()])).stats).toEqual([Status.Success]);
+    // The flush opens pages before the write. Fail open only once that write starts.
+    idb.failWrite = true;
+    idb.onWrite = () => {
+      seal.failOpen = true;
+    };
+    const failed = await db.apply([{
+      eid,
+      off: 3000,
+      ctr: 2,
+      type: "task",
+      body: next,
+    }]);
+    expect(failed.stats).toEqual([Status.DatabaseError]);
+    const [ent, est] = await db.getEnt<Uint8Array>(eid);
+    expect(est).toBe(Status.DatabaseError);
+    expect(ent).toBeUndefined();
+    const [n, nst] = await db.countEntities({ type: "note" });
+    expect(nst).toBe(Status.DatabaseError);
+    expect(n).toBeUndefined();
+    const [sum, sst] = await db.checksum(libsodiumCrypto);
+    expect(sst).toBe(Status.DatabaseError);
+    expect(sum).toBeUndefined();
+    expect((await db.apply([ins()])).stats).toEqual([Status.DatabaseError]);
+    expect(await db.pull([0])).toBe(Status.DatabaseError);
+    expect(await db.clear()).toBe(Status.DatabaseError);
+    db.close();
+
+    seal.failOpen = false;
+    idb.failWrite = false;
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb), seal);
+    expect(ast).toBe(Status.Success);
+    if (ast !== Status.Success) return;
+    const [kept, kst] = await again.getEnt<Uint8Array>(eid);
+    expect(kst).toBe(Status.Success);
+    expect(kept?.type).toBe("note");
+    expect(kept?.body).toEqual(body);
     again.close();
   });
 });
@@ -876,6 +1027,37 @@ describe("TreeEntDB peer image", () => {
       .toBe(true);
     writer.close();
     reader.close();
+  });
+
+  test("a cipher seal still commits and installs peer pages", async () => {
+    const seal = new XorSeal();
+    const idb = fakePageDb([]);
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), seal);
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), seal);
+    expect(wst).toBe(Status.Success);
+    expect(rst).toBe(Status.Success);
+    if (writer === undefined || reader === undefined) return;
+    const eid = eidOf(7);
+    const wrote = await writer.apply([
+      { eid, off: 0, ctr: 1, type: "note", body: Uint8Array.of(1) },
+    ]);
+    expect(wrote.stats).toEqual([Status.Success]);
+    expect(await reader.pull(writer.taken(), writer.gen())).toBe(
+      Status.Success,
+    );
+    const [ent, est] = await reader.getEnt<Uint8Array>(eid);
+    expect(est).toBe(Status.Success);
+    expect(ent?.body).toEqual(Uint8Array.of(1));
+    writer.close();
+    reader.close();
+
+    const [fresh, fst] = await TreeEntDB.open(new PageIDB(idb), seal);
+    expect(fst).toBe(Status.Success);
+    if (fst !== Status.Success) return;
+    const [kept, kst] = await fresh.getEnt<Uint8Array>(eid);
+    expect(kst).toBe(Status.Success);
+    expect(kept?.body).toEqual(Uint8Array.of(1));
+    fresh.close();
   });
 });
 

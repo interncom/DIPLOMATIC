@@ -56,6 +56,8 @@ export interface AcctIO {
   get(label: string): Promise<Account | undefined>;
   list(): Promise<Account[]>;
   put(row: Account): Promise<void>;
+  // putAll writes every row in one transaction. An empty list writes nothing.
+  putAll(rows: readonly Account[]): Promise<void>;
   del(label: string): Promise<void>;
   clear(): Promise<void>;
   close(): void;
@@ -200,6 +202,16 @@ function idbAcctIO(db: IDBDatabase): AcctIO {
         store.put(storedAccount(row));
       });
     },
+    putAll(rows) {
+      if (rows.length === 0) return Promise.resolve();
+      const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        for (const row of rows) store.put(storedAccount(row));
+      });
+    },
     del(label) {
       const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
       const store = tx.objectStore(ACCOUNTS_TABLE);
@@ -242,9 +254,9 @@ export class IDBAccountStore implements IAccountStore {
     this.#io.close();
   }
 
-  // importRows writes catalog rows read from another database.
+  // importRows writes catalog rows from another database, in one transaction.
   async importRows(rows: readonly Account[]): Promise<void> {
-    for (const row of rows) await this.#io.put(row);
+    await this.#io.putAll(rows);
   }
 
   // Closes the open protocol database before a seed wipe deletes it.

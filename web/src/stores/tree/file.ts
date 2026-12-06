@@ -222,6 +222,19 @@ export class MapIO implements PageIO {
   #known = false;
   #load: ((id: number) => Promise<ValStat<Uint8Array>>) | undefined;
 
+  constructor(private seal: PageSeal) {}
+
+  // plainCount reads page count on a sealed page 0. A bad page is undefined.
+  #plainCount(page: Uint8Array): number | undefined {
+    const [plain, st] = this.seal.open(0, page);
+    if (st !== Status.Success || plain === undefined) return undefined;
+    if (plain.byteLength < pageHead) return undefined;
+    if (readU32(plain, 0) !== pageMagic) return undefined;
+    const n = readU32(plain, 4);
+    if (n < 1) return undefined;
+    return n;
+  }
+
   // num is how many pages the file holds, including page 0.
   num(): number {
     return this.#count;
@@ -289,9 +302,8 @@ export class MapIO implements PageIO {
     const copy = new Uint8Array(pageBytes);
     copy.set(page);
     if (id === 0) {
-      if (readU32(copy, 0) !== pageMagic) return Status.InvalidMessage;
-      const n = readU32(copy, 4);
-      if (n < 1) return Status.InvalidMessage;
+      const n = this.#plainCount(copy);
+      if (n === undefined) return Status.InvalidMessage;
       this.#pages.set(0, copy);
       this.#known = true;
       this.#count = n;
@@ -339,7 +351,7 @@ export class MapIO implements PageIO {
 
 // PageSlot is one pager whose pages are loaded when a walk reads them.
 export class PageSlot<T extends Paged> {
-  io = new MapIO();
+  io: MapIO;
   tree: T | undefined;
   stale = false;
 
@@ -350,7 +362,9 @@ export class PageSlot<T extends Paged> {
     private create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
     private open: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
     private seal: PageSeal,
-  ) {}
+  ) {
+    this.io = new MapIO(seal);
+  }
 
   // view is the cache the next transaction checks against page 0.
   view(): SlotView {
@@ -378,7 +392,7 @@ export class PageSlot<T extends Paged> {
     this.tree?.close();
     this.tree = undefined;
     const load = this.io.loader();
-    this.io = new MapIO();
+    this.io = new MapIO(this.seal);
     if (load !== undefined) this.io.arm(load);
     let opened: Promise<ValStat<T>>;
     if (buf === undefined || buf.byteLength === 0) {

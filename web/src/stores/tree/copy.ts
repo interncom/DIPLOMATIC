@@ -22,7 +22,6 @@ import type {
 import { apldFromStored } from "../../types";
 import { isDefaultRealm } from "../cursor";
 import { decodeAccount, type IDBAccountStore } from "../idb/account";
-import { openMetaDB } from "../idb/migrate";
 import { META_DB_NAME } from "../idb/names";
 import {
   ACCOUNTS_TABLE,
@@ -63,18 +62,19 @@ export async function copyData(tree: DataTree): Promise<Status> {
 }
 
 // copyMeta copies the non-tree catalog into store when meta-tree is still empty.
+// The old catalog is opened by name. A missing database is left uncreated.
 export async function copyMeta(
   store: IDBAccountStore,
   pages: IDBDatabase,
 ): Promise<Status> {
-  if (!(await hasDB(META_DB_NAME))) return Status.Success;
   if (!(await countZero(pages, "pages"))) return Status.Success;
-  let old: IDBDatabase;
+  let old: IDBDatabase | undefined;
   try {
-    old = await openMetaDB();
+    old = await openExisting(META_DB_NAME);
   } catch {
     return Status.DatabaseError;
   }
+  if (old === undefined) return Status.Success;
   try {
     const rows = await getAll(old, ACCOUNTS_TABLE);
     const accts = [];
@@ -97,9 +97,8 @@ export async function copyFrom(
   old: IDBDatabase,
 ): Promise<Status> {
   try {
-    if (await tree.empty(tree.msgs.name)) {
-      console.info(`[DIPLOMATIC] copying ${old.name}`);
-    }
+    const msgsDone = await tree.msgsDone();
+    if (!msgsDone) console.info(`[DIPLOMATIC] copying ${old.name}`);
     if (await tree.empty(tree.hostRows.name)) {
       const st = await copyHosts(tree, old);
       if (st !== Status.Success) return fail("hosts", st);
@@ -116,9 +115,12 @@ export async function copyFrom(
       const st = await copyRealms(tree, old);
       if (st !== Status.Success) return fail("realms", st);
     }
-    if (await tree.empty(tree.msgs.name)) {
+    // The mark is written after the last batch. Pages alone are not finished.
+    if (!msgsDone) {
       const st = await copyMsgs(tree, old);
       if (st !== Status.Success) return fail("messages", st);
+      const mst = await tree.markMsgs();
+      if (mst !== Status.Success) return fail("messages", mst);
     }
     return Status.Success;
   } catch (e) {
@@ -185,22 +187,6 @@ function dropNew(name: string, resolve: (db: undefined) => void): void {
   const del = indexedDB.deleteDatabase(name);
   del.onsuccess = () => resolve(undefined);
   del.onerror = () => resolve(undefined);
-}
-
-// hasDB reports whether this origin already has name. A missing probe skips the copy.
-async function hasDB(name: string): Promise<boolean> {
-  try {
-    if (typeof indexedDB === "undefined" || indexedDB.databases === undefined) {
-      return false;
-    }
-    const rows = await indexedDB.databases();
-    for (const row of rows) {
-      if (row.name === name) return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 // copyHosts writes host rows and every cursor, including a stored zero.
@@ -288,8 +274,15 @@ async function copyRealms(tree: DataTree, old: IDBDatabase): Promise<Status> {
   });
 }
 
-// MsgPage is one batch of archive rows. more means the cursor stopped early.
-type MsgPage = { rows: IStorableMessage[]; after: string; more: boolean };
+// MsgPage is one batch of archive rows.
+// more means the cursor stopped early.
+// bad means a stored key did not decode, so the copy must not be marked done.
+type MsgPage = {
+  rows: IStorableMessage[];
+  after: string;
+  more: boolean;
+  bad: boolean;
+};
 
 // copyMsgs copies the archive in batches so one flush does not hold every body.
 async function copyMsgs(tree: DataTree, old: IDBDatabase): Promise<Status> {
@@ -297,6 +290,7 @@ async function copyMsgs(tree: DataTree, old: IDBDatabase): Promise<Status> {
   let after: string | undefined;
   for (;;) {
     const page = await readMsgBatch(old, after);
+    if (page.bad) return Status.InvalidMessage;
     if (page.rows.length === 0) return Status.Success;
     const sts = await tree.messages.add(page.rows);
     for (const st of sts) {
@@ -333,32 +327,36 @@ function readMsgBatch(
     req.onsuccess = () => {
       const cur = req.result;
       if (cur === null) {
-        resolve({ rows, after: last, more: false });
+        resolve({ rows, after: last, more: false, bad: false });
         return;
       }
       const key = typeof cur.key === "string" ? cur.key : undefined;
+      if (key === undefined) {
+        cur.continue();
+        return;
+      }
       let hash: Hash | undefined;
-      if (key !== undefined) {
-        try {
-          hash = readHash(b64tob(key));
-        } catch {
-          hash = undefined;
-        }
+      try {
+        hash = readHash(b64tob(key));
+      } catch {
+        hash = undefined;
       }
       const data = hash === undefined ? undefined : msgWrite(cur.value);
-      if (key !== undefined && hash !== undefined && data !== undefined) {
-        const size = data.body?.byteLength ?? 0;
-        if (
-          rows.length > 0 &&
-          (rows.length >= batchMax || bytes + size > batchBytes)
-        ) {
-          resolve({ rows, after: last, more: true });
-          return;
-        }
-        rows.push({ key: hash, data });
-        bytes += size;
-        last = key;
+      if (hash === undefined || data === undefined) {
+        resolve({ rows, after: last, more: false, bad: true });
+        return;
       }
+      const size = data.body?.byteLength ?? 0;
+      if (
+        rows.length > 0 &&
+        (rows.length >= batchMax || bytes + size > batchBytes)
+      ) {
+        resolve({ rows, after: last, more: true, bad: false });
+        return;
+      }
+      rows.push({ key: hash, data });
+      bytes += size;
+      last = key;
       cur.continue();
     };
   });

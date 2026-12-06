@@ -61,7 +61,7 @@ import { type IRealm, type IRealmStore, realmLabel } from "../realm";
 import { advanceRealm } from "../realm";
 import { Held, PageSlot, Slot, txn } from "./file";
 
-const dataTreeVersion = 1;
+const dataTreeVersion = 2;
 
 const storeMsgs = "msgs";
 const storeHosts = "hosts";
@@ -69,6 +69,9 @@ const storeSeqs = "seqs";
 const storeUps = "ups";
 const storeDns = "dns";
 const storeRealms = "realms";
+const storeMark = "mark";
+// copiedKey is the archive-copy record. It is written after the last batch.
+const copiedKey = "msgs";
 
 // DataTree is the six protocol pagers for one account.
 export class DataTree {
@@ -169,6 +172,16 @@ export class DataTree {
     return st;
   }
 
+  // msgsDone reports whether the archive copy has finished.
+  msgsDone(): Promise<boolean> {
+    return readMark(this.db);
+  }
+
+  // markMsgs records that the archive copy has finished.
+  markMsgs(): Promise<Status> {
+    return writeMark(this.db);
+  }
+
   // empty reports whether name has no pages yet.
   empty(name: string): Promise<boolean> {
     return new Promise((resolve) => {
@@ -217,7 +230,7 @@ export async function openDataTree(
   }
 }
 
-// upgradeDataTree creates one object store per protocol pager.
+// upgradeDataTree creates a store per protocol pager, plus the copy mark.
 function upgradeDataTree(db: IDBDatabase): void {
   for (
     const name of [
@@ -227,10 +240,45 @@ function upgradeDataTree(db: IDBDatabase): void {
       storeUps,
       storeDns,
       storeRealms,
+      storeMark,
     ]
   ) {
     if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
   }
+}
+
+// readMark reports whether the archive copy record is present.
+function readMark(db: IDBDatabase): Promise<boolean> {
+  return new Promise((resolve) => {
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(storeMark, "readonly");
+    } catch {
+      resolve(false);
+      return;
+    }
+    const req = tx.objectStore(storeMark).get(copiedKey);
+    req.onsuccess = () => resolve(req.result !== undefined);
+    req.onerror = () => resolve(false);
+  });
+}
+
+// writeMark stores the archive copy record.
+function writeMark(db: IDBDatabase): Promise<Status> {
+  return new Promise((resolve) => {
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(storeMark, "readwrite");
+    } catch {
+      resolve(Status.DatabaseError);
+      return;
+    }
+    tx.oncomplete = () => resolve(Status.Success);
+    tx.onerror = () => resolve(Status.DatabaseError);
+    tx.onabort = () => resolve(Status.DatabaseError);
+    const req = tx.objectStore(storeMark).put(Uint8Array.of(1), copiedKey);
+    req.onerror = () => resolve(Status.DatabaseError);
+  });
 }
 
 // die throws a storage failure. The protocol methods that return no status reject.
@@ -835,6 +883,8 @@ class TreeMsgs implements IMessageStore {
       return await msgs.wipe();
     });
     if (st !== Status.Success) die(st);
+    const mst = await this.data.markMsgs();
+    if (mst !== Status.Success) die(mst);
   }
 }
 

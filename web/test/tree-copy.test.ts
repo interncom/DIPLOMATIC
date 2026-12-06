@@ -10,14 +10,20 @@ import { copyFrom } from "../src/stores/tree/copy";
 import { DataTree } from "../src/stores/tree/data";
 import { APLD_PENDING } from "../src/types";
 
-const pageStores = ["msgs", "hosts", "seqs", "ups", "dns", "realms"];
+const pageStores = ["msgs", "hosts", "seqs", "ups", "dns", "realms", "mark"];
+
+// PageFile is the fake tree database plus the maps behind its object stores.
+type PageFile = IDBDatabase & {
+  pages: Map<string, Map<number | string, Uint8Array>>;
+};
 
 // pageDB is the tree file. count is what DataTree.empty reads.
-function pageDB(name: string): IDBDatabase {
-  const pages = new Map<string, Map<number, Uint8Array>>();
+function pageDB(name: string): PageFile {
+  const pages = new Map<string, Map<number | string, Uint8Array>>();
   for (const store of pageStores) pages.set(store, new Map());
   const db = {
     name,
+    pages,
     onversionchange: null as (() => void) | null,
     close() {},
     transaction() {
@@ -31,7 +37,7 @@ function pageDB(name: string): IDBDatabase {
           const map = pages.get(storeName);
           if (map === undefined) throw new Error(storeName);
           return {
-            get(key: number) {
+            get(key: number | string) {
               const req = {
                 result: undefined as unknown,
                 onsuccess: null as (() => void) | null,
@@ -43,7 +49,7 @@ function pageDB(name: string): IDBDatabase {
               });
               return req;
             },
-            put(val: Uint8Array, key: number) {
+            put(val: Uint8Array, key: number | string) {
               ops.push(() => {
                 const copy = new Uint8Array(val.byteLength);
                 copy.set(val);
@@ -51,7 +57,7 @@ function pageDB(name: string): IDBDatabase {
               });
               return { onerror: null as (() => void) | null };
             },
-            delete(key: number) {
+            delete(key: number | string) {
               ops.push(() => {
                 map.delete(key);
               });
@@ -127,7 +133,7 @@ function pageDB(name: string): IDBDatabase {
       return tx;
     },
   };
-  return db as IDBDatabase;
+  return db as PageFile;
 }
 
 // rowDB is the old object-store database. Values are the stored rows.
@@ -286,6 +292,71 @@ describe("copy into the tree", () => {
     });
     expect(await copyFrom(tree, old)).toBe(Status.Success);
     expect(await tree.messages.count()).toBe(2);
+    expect(await tree.msgsDone()).toBe(true);
+    tree.close();
+  });
+
+  test("a cleared mark copies archive rows the first pass missed", async () => {
+    const [eid, est] = makeEID({ id: Uint8Array.of(4), ts: new Date(2) });
+    expect(est).toBe(Status.Success);
+    if (eid === undefined) return;
+    const hash = await crypto.blake3(Uint8Array.of(9));
+    const messages = new Map<string, unknown>([
+      [btob64(hash), {
+        eid,
+        apld: APLD_PENDING,
+        typ: "note",
+        off: 1,
+        ctr: 2,
+        body: Uint8Array.of(9),
+      }],
+    ]);
+    const old = rowDB({ messages });
+    const db = pageDB("data-ab-tree");
+    const tree = new DataTree(db, crypto, new PageSeal());
+    expect(await copyFrom(tree, old)).toBe(Status.Success);
+    expect(await tree.messages.count()).toBe(1);
+    const later = await crypto.blake3(Uint8Array.of(7));
+    messages.set(btob64(later), {
+      eid,
+      apld: APLD_PENDING,
+      off: 4,
+      ctr: 4,
+    });
+    expect(await copyFrom(tree, old)).toBe(Status.Success);
+    expect(await tree.messages.count()).toBe(1);
+    db.pages.get("mark")?.delete("msgs");
+    expect(await copyFrom(tree, old)).toBe(Status.Success);
+    expect(await tree.messages.count()).toBe(2);
+    expect(await tree.msgsDone()).toBe(true);
+    tree.close();
+  });
+
+  test("a bad archive key is not marked copied", async () => {
+    const [eid, est] = makeEID({ id: Uint8Array.of(4), ts: new Date(2) });
+    expect(est).toBe(Status.Success);
+    if (eid === undefined) return;
+    const hash = await crypto.blake3(Uint8Array.of(9));
+    const messages = new Map<string, unknown>([
+      ["not-a-hash", { eid, apld: APLD_PENDING, off: 1, ctr: 1 }],
+      [btob64(hash), {
+        eid,
+        apld: APLD_PENDING,
+        typ: "note",
+        off: 1,
+        ctr: 2,
+        body: Uint8Array.of(9),
+      }],
+    ]);
+    const old = rowDB({ messages });
+    const tree = new DataTree(pageDB("data-ab-tree"), crypto, new PageSeal());
+    expect(await copyFrom(tree, old)).toBe(Status.InvalidMessage);
+    expect(await tree.messages.count()).toBe(0);
+    expect(await tree.msgsDone()).toBe(false);
+    messages.delete("not-a-hash");
+    expect(await copyFrom(tree, old)).toBe(Status.Success);
+    expect(await tree.messages.count()).toBe(1);
+    expect(await tree.msgsDone()).toBe(true);
     tree.close();
   });
 });

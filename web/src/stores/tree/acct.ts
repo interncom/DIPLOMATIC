@@ -109,10 +109,26 @@ class TreeAcctIO implements AcctIO {
 
   // put stores the account under its label.
   async put(row: Account): Promise<void> {
-    const [acct, st] = toAcct(row);
-    if (st !== Status.Success) die(st);
-    if (acct === undefined) die(Status.DatabaseError);
-    const wst = await this.#write(async (accts) => accts.put(acct));
+    await this.putAll([row]);
+  }
+
+  // putAll stores the accounts in one transaction. An empty list writes nothing.
+  async putAll(rows: readonly Account[]): Promise<void> {
+    if (rows.length === 0) return;
+    const packed: AcctRow[] = [];
+    for (const row of rows) {
+      const [acct, st] = toAcct(row);
+      if (st !== Status.Success) die(st);
+      if (acct === undefined) die(Status.DatabaseError);
+      packed.push(acct);
+    }
+    const wst = await this.#write(async (accts) => {
+      for (const acct of packed) {
+        const pst = await accts.put(acct);
+        if (pst !== Status.Success) return pst;
+      }
+      return Status.Success;
+    });
     if (wst !== Status.Success) die(wst);
   }
 

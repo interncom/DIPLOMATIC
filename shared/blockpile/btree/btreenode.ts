@@ -191,15 +191,29 @@ export function dropSlot(page: Uint8Array, i: number): void {
   setN(page, n - 1);
 }
 
+// scratch holds one page of cell bytes while compact repacks. compact does not await.
+const scratch = new Uint8Array(pageBytes);
+
+// offs is the packed page offset of each live cell, one entry per slot.
+const offs = new Uint16Array((pageBytes - headBytes) >> 1);
+
 // compact packs live cells at the end of the page.
 export function compact(page: Uint8Array): void {
   const n = nOf(page);
-  const cells: Uint8Array[] = [];
-  for (let i = 0; i < n; i++) {
+  // A slot directory bigger than the page is already corrupt.
+  if (n > offs.length) return;
+
+  // Copy live cells to the end of scratch.
+  let lo = pageBytes;
+  for (let i = n - 1; i >= 0; i--) {
     const off = slotAt(page, i);
     const sz = 4 + readU16(page, off) + readU16(page, off + 2);
-    cells.push(page.subarray(off, off + sz).slice());
+    lo -= sz;
+    scratch.set(page.subarray(off, off + sz), lo);
+    offs[i] = lo;
   }
+
+  // Rebuild the header, the slots, and the packed cells.
   const kind = page[0] ?? 0;
   const side = sideOf(page);
   const prev = prevOf(page);
@@ -208,13 +222,12 @@ export function compact(page: Uint8Array): void {
   setN(page, n);
   putU32(page, 8, side);
   putU32(page, 12, prev);
-  let lo = pageBytes;
-  for (let i = n - 1; i >= 0; i--) {
-    const cell = cells[i];
-    if (cell === undefined) continue;
-    lo -= cell.byteLength;
-    page.set(cell, lo);
-    putU16(page, headBytes + 2 * i, lo);
+  for (let i = 0; i < n; i++) {
+    putU16(page, headBytes + 2 * i, offs[i] ?? 0);
   }
+  if (lo < pageBytes) page.set(scratch.subarray(lo), lo);
   putU16(page, 4, lo);
+
+  // Drop the copied cells so scratch does not keep them.
+  scratch.fill(0, lo);
 }

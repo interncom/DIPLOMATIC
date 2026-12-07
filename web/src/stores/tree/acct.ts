@@ -22,7 +22,6 @@ import { openAt } from "../idb/idbutil";
 import { type Account, type AcctIO, IDBAccountStore } from "../idb/account";
 import type { KeyTag } from "../keyTag";
 import { treeMetaName } from "../idb/names";
-import { copyMeta } from "./copy";
 import { Slot, txn } from "./file";
 
 const metaTreeVersion = 1;
@@ -43,13 +42,7 @@ export async function openTreeAccount(
   if (typeof indexedDB === "undefined") return err(Status.DatabaseClosed);
   try {
     const db = await openAt(treeMetaName(), metaTreeVersion, upgradeMetaTree);
-    const store = new IDBAccountStore(undefined, crypto, new TreeAcctIO(db));
-    const cst = await copyMeta(store, db);
-    if (cst !== Status.Success) {
-      store.close();
-      return err(cst);
-    }
-    return ok(store);
+    return ok(new IDBAccountStore(undefined, crypto, new TreeAcctIO(db)));
   } catch {
     return err(Status.DatabaseError);
   }

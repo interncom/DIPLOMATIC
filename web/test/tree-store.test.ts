@@ -10,7 +10,6 @@ import { plainSeal, type PageSeal } from "../src/shared/blockpile/btree/pageseal
 import { Status } from "../src/shared/consts";
 import { err, ok, type ValStat } from "../src/shared/valstat";
 import { accountTree } from "../src/stores/tree/acct";
-import { copyMeta } from "../src/stores/tree/copy";
 import { DataTree } from "../src/stores/tree/data";
 import { APLD_APPLIED, APLD_ERROR, APLD_PENDING } from "../src/types";
 
@@ -172,52 +171,6 @@ function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
   const m = (id + 1) & 0xff;
   for (let i = 0; i < pageBytes; i++) out[i] = (src[i] ?? 0) ^ m;
   return ok(out);
-}
-
-// useIndexedDB installs factory and returns the restore function.
-// factory has no databases(), so a probe of that method cannot see the catalog.
-function useIndexedDB(factory: unknown): () => void {
-  const prev = globalThis.indexedDB;
-  const box: { indexedDB: IDBFactory } = { indexedDB: prev };
-  Object.assign(box, { indexedDB: factory });
-  globalThis.indexedDB = box.indexedDB;
-  return () => {
-    globalThis.indexedDB = prev;
-  };
-}
-
-// oldCatalog is the pre-tree account database. rows are what getAll returns.
-function oldCatalog(rows: readonly unknown[]): IDBDatabase {
-  const db = {
-    name: "meta",
-    objectStoreNames: {
-      contains(name: string) {
-        return name === "accounts";
-      },
-    },
-    close() {},
-    transaction() {
-      return {
-        objectStore() {
-          return {
-            getAll() {
-              const req = {
-                result: undefined as unknown,
-                onsuccess: null as (() => void) | null,
-                onerror: null as (() => void) | null,
-              };
-              queueMicrotask(() => {
-                req.result = [...rows];
-                req.onsuccess?.();
-              });
-              return req;
-            },
-          };
-        },
-      };
-    },
-  };
-  return db as IDBDatabase;
 }
 
 function enclaveOf(fill: number): Enclave {
@@ -443,81 +396,5 @@ describe("meta-tree", () => {
     expect((await b.save(enclaveOf(2)))[1]).toBe(Status.HashMismatch);
     a.close();
     b.close();
-  });
-
-  test("copies the catalog when indexedDB.databases is missing", async () => {
-    const rows = [
-      { label: "a", acct: "a", data: "data-a", ents: "ents-a" },
-      { label: "b", acct: "b", data: "data-b", ents: "ents-b" },
-    ];
-    const restore = useIndexedDB({
-      open(name: string) {
-        const req = {
-          result: name === "meta" ? oldCatalog(rows) : undefined,
-          error: null as DOMException | null,
-          onsuccess: null as (() => void) | null,
-          onerror: null as ((ev: Event) => void) | null,
-          onupgradeneeded: null as (() => void) | null,
-          transaction: null,
-        };
-        queueMicrotask(() => {
-          if (name === "meta") req.onsuccess?.();
-          else req.onerror?.(new Event("error"));
-        });
-        return req;
-      },
-    });
-    try {
-      const db = fakeDB("meta-tree", ["pages"]);
-      const store = accountTree(db, crypto);
-      expect(await copyMeta(store, db)).toBe(Status.Success);
-      expect(await store.dataName("a")).toBe("data-a");
-      expect(await store.dataName("b")).toBe("data-b");
-      rows.push({ label: "c", acct: "c", data: "data-c", ents: "ents-c" });
-      expect(await copyMeta(store, db)).toBe(Status.Success);
-      expect(await store.dataName("c")).toBeUndefined();
-      store.close();
-    } finally {
-      restore();
-    }
-  });
-
-  test("a failed catalog import leaves no pages and the next copy retries", async () => {
-    const rows = [
-      { label: "a", acct: "a", data: "data-a", ents: "ents-a" },
-      { label: "b", acct: "b", data: "d".repeat(200), ents: "ents-b" },
-    ];
-    const note: PageNote = { gets: 0, pages: new Map() };
-    const restore = useIndexedDB({
-      open(name: string) {
-        const req = {
-          result: name === "meta" ? oldCatalog(rows) : undefined,
-          error: null as DOMException | null,
-          onsuccess: null as (() => void) | null,
-          onerror: null as ((ev: Event) => void) | null,
-          onupgradeneeded: null as (() => void) | null,
-          transaction: null,
-        };
-        queueMicrotask(() => {
-          if (name === "meta") req.onsuccess?.();
-          else req.onerror?.(new Event("error"));
-        });
-        return req;
-      },
-    });
-    try {
-      const db = fakeDB("meta-tree", ["pages"], note);
-      const store = accountTree(db, crypto);
-      expect(await copyMeta(store, db)).toBe(Status.DatabaseError);
-      expect(note.pages.get("pages")?.size ?? 0).toBe(0);
-      const bad = rows[1];
-      if (bad !== undefined) bad.data = "data-b";
-      expect(await copyMeta(store, db)).toBe(Status.Success);
-      expect(await store.dataName("a")).toBe("data-a");
-      expect(await store.dataName("b")).toBe("data-b");
-      store.close();
-    } finally {
-      restore();
-    }
   });
 });

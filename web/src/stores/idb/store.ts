@@ -12,7 +12,6 @@ import {
 } from "../../types";
 import type { IRealmStore } from "../realm";
 import { openTreeAccount } from "../tree/acct";
-import { copyData } from "../tree/copy";
 import { DataTree, openDataTree, type PagerSeals } from "../tree/data";
 import { IDBAccountStore } from "./account";
 import { treeDataName } from "./names";
@@ -232,11 +231,6 @@ export class IDBStore implements IStore<URL> {
     if (sst !== Status.Success) return sst;
     const [tree, st] = await openDataTree(name, this.#crypto, seals);
     if (st !== Status.Success) return st;
-    const cst = await copyData(tree);
-    if (cst !== Status.Success) {
-      tree.close();
-      return cst;
-    }
     this.#mount(tree);
     return Status.Success;
   }
@@ -303,11 +297,6 @@ export async function openBoundStore(
   );
   if (st !== Status.Success) {
     throw new Error("[DIPLOMATIC] data-tree open failed");
-  }
-  const cst = await copyData(tree);
-  if (cst !== Status.Success) {
-    tree.close();
-    throw new Error("[DIPLOMATIC] data-tree copy failed");
   }
   const account: IAccountStore = {
     async save() {

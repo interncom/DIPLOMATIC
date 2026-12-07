@@ -254,11 +254,6 @@ export class IDBAccountStore implements IAccountStore {
     this.#io.close();
   }
 
-  // importRows writes catalog rows from another database, in one transaction.
-  async importRows(rows: readonly Account[]): Promise<void> {
-    await this.#io.putAll(rows);
-  }
-
   // Closes the open protocol database before a seed wipe deletes it.
   setCloser(close: () => void) {
     this.#closeData = close;

@@ -191,6 +191,8 @@ export type ReconcileResult = ReconcileReport & {
   missingLocal: number;
   /** Local archive msgs not seen on host. */
   missingHost: number;
+  /** Heads opened on the host. The caller notes these and omits them. */
+  known: Hash[];
 };
 
 // What to index msgs on?

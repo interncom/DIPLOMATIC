@@ -1107,5 +1107,6 @@ export async function reconcileHost<Handle extends HostHandle>(
     numDupes,
     missingLocal,
     missingHost,
+    known: uniqueHashes,
   });
 }

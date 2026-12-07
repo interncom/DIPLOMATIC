@@ -1084,10 +1084,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return err(Status.InternalError);
     }
 
+    // Opened heads stay off the upload queue when a later drain fans out.
+    const { known, ...pub } = report;
+    this.markHostInventory(hostLabel, known);
+
     // Default: drain queues so sets actually reconcile.
     if (opts?.sync === false) {
       this.emitProgress({ phase: "idle" });
-      return ok(report);
+      return ok(pub);
     }
 
     const syncSt = await this.sync();
@@ -1108,7 +1112,11 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return err(st2);
     }
     if (!after) return err(Status.InternalError);
-    return ok(after);
+
+    // Note heads from the second inventory and omit them from the report.
+    const { known: knownAfter, ...pubAfter } = after;
+    this.markHostInventory(hostLabel, knownAfter);
+    return ok(pubAfter);
   }
 
   /**

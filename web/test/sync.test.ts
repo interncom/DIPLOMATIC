@@ -18,6 +18,7 @@ import type {
 } from "../src/shared/types";
 import { MemoryStore } from "../src/stores/memory/store";
 import { Status } from "../src/shared/consts";
+import { APLD_PENDING } from "../src/types";
 import { err } from "../src/shared/valstat";
 
 const hostClock = new MockClock(new Date(0));
@@ -405,6 +406,54 @@ describe("multi-host", () => {
     expect(await a.sync()).toBe(Status.Success);
     expect(numBags(store2)).toBe(2);
     expect(await storeA.uploads.list("h2")).toEqual([]);
+  });
+
+  test("linking a host does not push pending msgs it already has", async () => {
+    const seed = await libsodiumCrypto.gen256BitSecureRandomSeed();
+    const { store1, store2, info1, info2, open } = await setup(seed);
+    const { store: storeA, client: a } = await open();
+    await a.link(info1, false);
+    await a.connect(false);
+    await a.insertRaw(new Uint8Array([3]));
+    expect(await a.sync()).toBe(Status.Success);
+
+    // Copy only [3] onto h2. [4] stays local to h1.
+    const { client: c } = await open();
+    await c.link(info1, false);
+    await c.link(info2, false);
+    await c.connect(false);
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store2)).toBe(1);
+
+    await a.insertRaw(new Uint8Array([4]));
+    expect(await a.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(1);
+
+    // Pending archive, as the page leaves for the worker. No scheduled sync.
+    const { store: storeB, client: b } = await open(() => {});
+    const pending = [];
+    for (const row of await storeA.messages.list()) {
+      pending.push({
+        key: row.hash,
+        data: {
+          eid: row.head.eid,
+          body: row.body,
+          apld: APLD_PENDING,
+        },
+      });
+    }
+    await storeB.messages.add(pending);
+    expect(await storeB.messages.count(APLD_PENDING)).toBe(2);
+
+    await b.link(info2);
+    // Reconcile itself queues only the head h2 lacks.
+    expect(await storeB.uploads.list("h2")).toHaveLength(1);
+
+    expect(await b.sync()).toBe(Status.Success);
+    // Drain must not reseal [3]. h2 gains only [4].
+    expect(numBags(store2)).toBe(2);
+    expect(await storeB.uploads.list("h2")).toEqual([]);
   });
 
   test("a notif for a local message drops that host's upload", async () => {

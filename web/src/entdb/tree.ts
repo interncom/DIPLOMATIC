@@ -418,14 +418,23 @@ export class TreeEntDB implements IEntDB {
 
   // persist flushes the tree, then commits the dirty pages.
   async #persist(): Promise<Status> {
-    const st = await this.trees.flush();
-    if (st !== Status.Success) return st;
     const io = this.io;
     const store = this.store;
+    const disk = io !== undefined && store !== undefined;
+    if (disk) console.info("pages: flush");
+    const st = await this.trees.flush();
+    if (st !== Status.Success) {
+      if (disk) console.info(`pages: flush ${Status[st]}`);
+      return st;
+    }
     if (io === undefined || store === undefined) return Status.Success;
     const ids = io.dirtyIds();
+    console.info(`pages: dirty ${ids.length}`);
     const wst = await store.write(io.num(), io.copyDirty());
-    if (wst !== Status.Success) return wst;
+    if (wst !== Status.Success) {
+      console.info(`pages: write ${Status[wst]}`);
+      return wst;
+    }
     io.dropDirty();
     this.#pages = ids;
     return Status.Success;

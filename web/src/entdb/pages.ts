@@ -8,6 +8,7 @@ import { openAt } from "../stores/idb/idbutil";
 
 const pageStore = "pages";
 const logStore = "log";
+const pageLogEvery = 50;
 
 // pageIdbVersion is the schema of this database. It does not match EntIDB.
 const pageIdbVersion = 3;
@@ -195,6 +196,9 @@ export class PageIDB implements PageStore {
     } catch {
       return Promise.resolve(Status.DatabaseError);
     }
+    const name = this.db.name || "ents";
+    const drop = count < this.#count ? this.#count - count : 0;
+    const total = pages.length + drop;
     return new Promise((resolve) => {
       let done = false;
       const finish = (st: Status) => {
@@ -204,27 +208,58 @@ export class PageIDB implements PageStore {
       };
       const store = tx.objectStore(pageStore);
       let failed = false;
+      let wrote = 0;
+
+      // Log puts as IndexedDB accepts them. committed is the durable commit.
+      const step = () => {
+        wrote += 1;
+        logPages(name, wrote, total, false);
+      };
       tx.oncomplete = () => {
         if (!failed) this.#count = count;
+        if (failed) console.info(`pages ${name}: failed`);
+        else logPages(name, total, total, true);
         finish(failed ? Status.DatabaseError : Status.Success);
       };
-      tx.onerror = () => finish(Status.DatabaseError);
+      tx.onerror = () => {
+        console.info(`pages ${name}: failed`);
+        finish(Status.DatabaseError);
+      };
+      logPages(name, 0, total, false);
       for (const [id, page] of pages) {
         const copy = new Uint8Array(pageBytes);
         copy.set(page);
         const req = store.put(copy, id);
+        req.onsuccess = step;
         req.onerror = () => {
           failed = true;
         };
       }
       for (let id = count; id < this.#count; id++) {
         const req = store.delete(id);
+        req.onsuccess = step;
         req.onerror = () => {
           failed = true;
         };
       }
     });
   }
+}
+
+// logPages records one page-file write. committed means the transaction finished.
+function logPages(
+  name: string,
+  done: number,
+  total: number,
+  committed: boolean,
+): void {
+  if (total < 1) return;
+  if (committed) {
+    console.info(`pages ${name}: committed ${done}/${total}`);
+    return;
+  }
+  if (done > 1 && done < total && done % pageLogEvery !== 0) return;
+  console.info(`pages ${name}: write ${done}/${total}`);
 }
 
 // upgradePages creates the page store. A commit log from an older schema is dropped.

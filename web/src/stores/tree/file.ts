@@ -495,10 +495,13 @@ export function txn<T>(
       }
 
       // Flush each pager and write those pages in this transaction.
+      const names = slots.map((slot) => slot.name).join(",");
+      console.info(`pages ${names}: commit`);
       const writes: (Dirty | undefined)[] = [];
       for (const slot of slots) {
         const [dirty, dst] = await slot.commit();
         if (dst !== Status.Success) {
+          console.info(`pages ${names}: commit ${Status[dst]}`);
           for (const item of slots) item.stale = true;
           return err(dst);
         }
@@ -623,6 +626,40 @@ export function runSlots<T>(
   });
 }
 
+const pageLogEvery = 50;
+
+// logPages records one page-file write. committed means the transaction finished.
+function logPages(
+  name: string,
+  done: number,
+  total: number,
+  committed: boolean,
+): void {
+  if (total < 1) return;
+  if (committed) {
+    console.info(`pages ${name}: committed ${done}/${total}`);
+    return;
+  }
+  if (done > 1 && done < total && done % pageLogEvery !== 0) return;
+  console.info(`pages ${name}: write ${done}/${total}`);
+}
+
+// pageLabel names the pagers this commit writes.
+function pageLabel(
+  slots: readonly Held[] | undefined,
+  writes: readonly (Dirty | undefined)[],
+): string {
+  const names: string[] = [];
+  for (let i = 0; i < writes.length; i++) {
+    const write = writes[i];
+    if (write === undefined) continue;
+    if (write.pages.length < 1 && write.before <= write.count) continue;
+    const slot = slots?.[i];
+    names.push(slot === undefined ? String(i) : slot.name);
+  }
+  return names.join(",") || "idb";
+}
+
 // apply runs change and writes the pages it returns.
 // Missing pages are read on the same transaction while change waits.
 async function apply<T>(
@@ -659,6 +696,29 @@ async function apply<T>(
     end(err(Status.DatabaseError));
     return;
   }
+
+  // Count puts and deletes. The write line is queued, not yet on disk.
+  const label = pageLabel(slots, out.writes);
+  let total = 0;
+  for (const write of out.writes) {
+    if (write === undefined) continue;
+    const drop = write.before > write.count ? write.before - write.count : 0;
+    total += write.pages.length + drop;
+  }
+  logPages(label, 0, total, false);
+
+  // step means one accepted page. Log the first, every 50, and the last.
+  let wrote = 0;
+  const step = () => {
+    wrote += 1;
+    logPages(label, wrote, total, false);
+  };
+
+  // fail means the transaction will not commit.
+  const fail = () => {
+    console.info(`pages ${label}: failed`);
+    end(err(Status.DatabaseError));
+  };
   for (let i = 0; i < stores.length; i++) {
     const write = out.writes[i];
     const store = stores[i];
@@ -668,20 +728,28 @@ async function apply<T>(
         !Number.isInteger(id) || id < 0 || id >= write.count ||
         page.byteLength !== pageBytes
       ) {
-        end(err(Status.DatabaseError));
+        fail();
         return;
       }
       const copy = new Uint8Array(pageBytes);
       copy.set(page);
       const req = store.put(copy, id);
-      req.onerror = () => end(err(Status.DatabaseError));
+      req.onsuccess = step;
+      req.onerror = fail;
     }
     for (let id = write.count; id < write.before; id++) {
       const req = store.delete(id);
-      req.onerror = () => end(err(Status.DatabaseError));
+      req.onsuccess = step;
+      req.onerror = fail;
     }
   }
-  tx.oncomplete = () => end(ok(out.value));
+  tx.oncomplete = () => {
+    if (stopped) return;
+
+    // committed means the transaction finished and the pages are on disk.
+    logPages(label, total, total, true);
+    end(ok(out.value));
+  };
 }
 
 // readIDBPage reads one page. The get is issued before this promise waits.

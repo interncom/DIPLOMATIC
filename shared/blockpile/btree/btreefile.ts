@@ -54,6 +54,8 @@ export class BtreeFile {
 
   // flush writes the root and the commit count, then syncs.
   async flush(): Promise<Status> {
+    // An unchanged tree stays as it is.
+    if (this.pager.clean()) return Status.Success;
     const meta = this.pager.meta();
     if (meta === undefined) return Status.DatabaseError;
     const gen = this.commit + 1;

@@ -494,9 +494,8 @@ export function txn<T>(
         return ok({ value, writes: slots.map(() => undefined) });
       }
 
-      // Flush each pager and write those pages in this transaction.
+      // Flush each pager. A tree that did not change writes no pages.
       const names = slots.map((slot) => slot.name).join(",");
-      console.info(`pages ${names}: commit`);
       const writes: (Dirty | undefined)[] = [];
       for (const slot of slots) {
         const [dirty, dst] = await slot.commit();
@@ -705,6 +704,7 @@ async function apply<T>(
     const drop = write.before > write.count ? write.before - write.count : 0;
     total += write.pages.length + drop;
   }
+  if (total >= 1) console.info(`pages ${label}: commit`);
   logPages(label, 0, total, false);
 
   // step means one accepted page. Log the first, every 50, and the last.

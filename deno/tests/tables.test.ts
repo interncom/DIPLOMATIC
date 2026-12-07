@@ -223,6 +223,27 @@ Deno.test("a flush reopens the message pager", async () => {
   again.close();
 });
 
+Deno.test("a missing upload deq does not rewrite the pager", async () => {
+  const io = new MemIO();
+  const [ups, st] = await Ups.create(io, plain);
+  if (st !== Status.Success || ups === undefined) throw new Error("ups");
+  assertEquals(await ups.enq("h", [hash(1)]), Status.Success);
+  assertEquals(await ups.flush(), Status.Success);
+  const gen = ups.gen();
+  const before = io.buf.slice();
+  assertEquals(await ups.deq("h", [hash(2)]), Status.Success);
+  assertEquals(await ups.flush(), Status.Success);
+  assertEquals(ups.gen(), gen);
+  assertEquals(io.buf, before);
+  assertEquals(await ups.deq("h", [hash(1)]), Status.Success);
+  assertEquals(await ups.flush(), Status.Success);
+  assertEquals(ups.gen(), gen + 1);
+  const [n, cst] = await ups.count();
+  assertEquals(cst, Status.Success);
+  assertEquals(n, 0);
+  ups.close();
+});
+
 Deno.test("hosts, cursors, and queues are separate pagers", async () => {
   const hosts = await openOne(Hosts.create);
   const seqs = await openOne(Seqs.create);

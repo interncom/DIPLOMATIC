@@ -454,26 +454,80 @@ function downloadFor(
   return dl;
 }
 
-// takeHead processes one opened bag head (item).
+// Drop is queued work a peeked head should leave.
+type Drop = {
+  ups: Hash[];
+  dns: Map<string, DeqGroup>;
+};
+
+// noteDrop records one head the host already stored, or a repeat in this batch.
+function noteDrop(
+  drop: Drop,
+  host: string,
+  realm: IKDM,
+  item: OpenedHead,
+  upload: boolean,
+) {
+  if (upload) drop.ups.push(item.headEncHash);
+  noteDeq(drop.dns, host, item.seq, realm);
+}
+
+// flushDrop removes queued rows noteDrop recorded. A miss does not write.
+async function flushDrop<Handle extends HostHandle>(
+  store: Pick<IStore<Handle>, "uploads" | "downloads">,
+  host: string,
+  drop: Drop,
+): Promise<void> {
+  if (drop.ups.length > 0) {
+    const want = new Set<string>();
+    for (const hash of drop.ups) want.add(btob64(hash));
+    const hit: Hash[] = [];
+    for (const hash of await store.uploads.list(host)) {
+      if (want.has(btob64(hash))) hit.push(hash);
+    }
+    if (hit.length > 0) await store.uploads.deq(host, hit);
+  }
+  if (drop.dns.size < 1) return;
+  const have = new Set<string>();
+  for (const row of await store.downloads.list()) {
+    const realm = row.realm ?? nullKDM;
+    have.add(`${row.host}\0${realmKey(realm)}\0${row.seq}`);
+  }
+  for (const g of drop.dns.values()) {
+    const key = realmKey(g.realm ?? nullKDM);
+    const seqs: number[] = [];
+    for (const seq of g.seqs) {
+      if (have.has(`${g.host}\0${key}\0${seq}`)) seqs.push(seq);
+    }
+    if (seqs.length > 0) await store.downloads.deq(g.host, seqs, g.realm);
+  }
+}
+
+// freshDrop is an empty drop for one peek or notification batch.
+function freshDrop(): Drop {
+  return { ups: [], dns: new Map() };
+}
+
+// takeHead classifies one opened bag head and notes any queue drop.
 async function takeHead<Handle extends HostHandle>(
-  store: Pick<IStore<Handle>, "messages" | "uploads" | "downloads">,
+  store: Pick<IStore<Handle>, "messages">,
   hostLabel: string,
   realm: IKDM,
   item: OpenedHead,
   seen: Set<string>,
+  drop: Drop,
 ): Promise<HeadFate> {
   const key = btob64(item.headEncHash);
 
   // This head is already in the archive.
   if (await store.messages.has(item.headEncHash)) {
-    await store.uploads.deq(hostLabel, [item.headEncHash]);
-    await store.downloads.deq(hostLabel, [item.seq], realm);
+    noteDrop(drop, hostLabel, realm, item, true);
     return { fate: "have" };
   }
 
   // This batch already processed this bag.
   if (seen.has(key)) {
-    await store.downloads.deq(hostLabel, [item.seq], realm);
+    noteDrop(drop, hostLabel, realm, item, false);
     return { fate: "dupe" };
   }
 
@@ -517,6 +571,7 @@ export async function syncPeek<Handle extends HostHandle>(
 
   // Verify and hash every head, then decide in peek order.
   const seen = new Set<string>();
+  const drop = freshDrop();
   const heads = await openPeekHeads(
     items,
     verifyKey,
@@ -538,12 +593,15 @@ export async function syncPeek<Handle extends HostHandle>(
       console.error("peek: decrypting item head", stat);
       continue;
     }
-    const taken = await takeHead(store, host.label, realm, opened, seen);
-    if (taken.fate === "have") {
-      console.info("peek: local msg; skip download, deq upload");
-      continue;
-    }
-    if (taken.fate === "dupe") continue;
+    const taken = await takeHead(
+      store,
+      host.label,
+      realm,
+      opened,
+      seen,
+      drop,
+    );
+    if (taken.fate === "have" || taken.fate === "dupe") continue;
     if (taken.fate === "bad") {
       console.error("peek: reading item head", taken.stat);
       continue;
@@ -551,6 +609,9 @@ export async function syncPeek<Handle extends HostHandle>(
     const dl = downloadFor(host.label, realm, taken.head, opened);
     dls.push(dl);
   }
+
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, host.label, drop);
 
   // Enqueue those downloads.
   if (dls.length > 0) await store.downloads.enq(dls);
@@ -802,6 +863,7 @@ export async function handleNotif<Handle extends HostHandle>(
 
   // seen means a hash already kept in this batch.
   const seen = new Set<string>();
+  const drop = freshDrop();
   const dls: IDownloadMessage[] = [];
   const currHost = await store.hosts.get(label);
   type Run = { realm: IKDM; seq: number };
@@ -847,7 +909,7 @@ export async function handleNotif<Handle extends HostHandle>(
       headEnc: peekItem.headEnc,
       headEncHash,
     };
-    const taken = await takeHead(store, label, realm, opened, seen);
+    const taken = await takeHead(store, label, realm, opened, seen, drop);
     if (taken.fate === "have") {
       known.push(headEncHash);
     } else if (taken.fate === "bad") {
@@ -889,6 +951,9 @@ export async function handleNotif<Handle extends HostHandle>(
       run.seq = item.seq;
     }
   }
+
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, label, drop);
 
   // Queue heads whose body was not inlined.
   if (dls.length > 0) await store.downloads.enq(dls);
@@ -1068,6 +1133,7 @@ export async function reconcileHost<Handle extends HostHandle>(
   const dls: IDownloadMessage[] = [];
   let missingLocal = 0;
   const seen = new Set<string>();
+  const drop = freshDrop();
 
   // A head we lack counts as missing. Queue it when pull is on.
   for (const agg of byMsg.values()) {
@@ -1077,6 +1143,7 @@ export async function reconcileHost<Handle extends HostHandle>(
       agg.realm,
       agg.sample,
       seen,
+      drop,
     );
     if (taken.fate === "have" || taken.fate === "dupe") continue;
     if (taken.fate === "bad") {
@@ -1087,6 +1154,9 @@ export async function reconcileHost<Handle extends HostHandle>(
     if (!pull) continue;
     dls.push(downloadFor(host.label, agg.realm, taken.head, agg.sample));
   }
+
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, host.label, drop);
 
   // Enqueue those downloads.
   if (dls.length > 0) await store.downloads.enq(dls);

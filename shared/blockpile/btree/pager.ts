@@ -298,6 +298,11 @@ export class Pager {
     this.#dirty.add(id);
   }
 
+  // clean means no page is waiting to be written.
+  clean(): boolean {
+    return this.#dirty.size === 0;
+  }
+
   // plant caches one stored page. Page 0 sets the file length.
   plant(id: number, stored: Uint8Array): Status {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;

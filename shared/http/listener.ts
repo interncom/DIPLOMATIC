@@ -44,13 +44,13 @@ export class WebsocketListener implements IPushListener {
     socket.binaryType = "arraybuffer";
 
     socket.onopen = () => {
-      console.log("CONNECTED");
+      console.info(`sync ${this.url.href}: connected`);
       onConnect();
     };
 
     socket.onclose = () => {
       if (this.websocket !== socket) return;
-      console.log("DISCONNECTED");
+      console.info(`sync ${this.url.href}: disconnected`);
       this.#connID = initConnID;
       this.websocket = undefined;
       onDisconnect();
@@ -66,7 +66,7 @@ export class WebsocketListener implements IPushListener {
 
     socket.onerror = (e) => {
       if (this.websocket !== socket) return;
-      console.log(`ERROR: ${JSON.stringify(e)}`);
+      console.info(`sync ${this.url.href}: error`, e);
       this.#connID = initConnID;
       this.websocket = undefined;
       onDisconnect();

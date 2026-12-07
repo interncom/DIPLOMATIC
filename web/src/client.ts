@@ -206,8 +206,15 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
   /** Record phase progress and notify xferState listeners. */
   private emitProgress = (ev: SyncProgressEvent) => {
+    const prev = this.lastProgress;
     this.lastProgress = ev;
     this.xferState.emit();
+
+    // Log a phase or host change. Item ticks stay quiet.
+    if (prev.phase === ev.phase && prev.host === ev.host) return;
+    const who = ev.host === undefined ? "" : `${ev.host}: `;
+    const n = ev.total === undefined ? "" : ` ${ev.done ?? 0}/${ev.total}`;
+    console.info(`sync ${who}${ev.phase}${n}`);
   };
 
   /** Account this client is operating as, if one is open. */
@@ -856,6 +863,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    * Overlapping sync() coalesce (+ trailing if demand mid-flight).
    */
   public sync(): Promise<Status> {
+    console.info("sync: run");
     return this.syncRuns.run(() => this.doSync());
   }
 
@@ -863,23 +871,35 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     const { connections, crypto, store } = this;
     const enclave = this.#enclave();
     if (!enclave) {
+      console.info("sync: missing seed");
       return Status.MissingSeed;
     }
 
     // Unapplied archive (crash / prior open) before talking to hosts.
+    console.info("sync: drain");
     await this.drainApplyQueue();
+    console.info("sync: realms");
     await this.#pullRealms();
     const realms = realmKDMs(this.#account?.realms ?? []);
+    console.info(
+      `sync: ${connections.size} hosts, ${realms.length} realms`,
+    );
 
     // One dead host must not keep the others from syncing.
     let failed: Status | undefined;
     let anyOk = false;
     for (const [label, conn] of connections) {
       try {
+        console.info(`sync ${label}: host`);
         const host = await store.hosts.get(label);
-        if (!host) continue;
+        if (!host) {
+          console.info(`sync ${label}: no row`);
+          continue;
+        }
 
+        console.info(`sync ${label}: bags`);
         const bagMgrsSt = await this.#ensureBagMgrs(conn, host);
+        console.info(`sync ${label}: bags ${Status[bagMgrsSt]}`);
         if (bagMgrsSt !== Status.Success) {
           console.error(`Failed to prepare ${label}: ${bagMgrsSt}`);
           if (failed === undefined) failed = bagMgrsSt;
@@ -899,7 +919,11 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
         let hostOk = true;
         for (const realm of realms) {
+          console.info(
+            `sync ${label}: peek ${realm.label}#${realm.index}`,
+          );
           const peekStat = await syncPeek({ ...syncParams, realm });
+          console.info(`sync ${label}: peek ${Status[peekStat]}`);
           if (peekStat !== Status.Success) {
             console.error(`Failed to peek ${label}: ${peekStat}`);
             if (failed === undefined) failed = peekStat;
@@ -911,7 +935,9 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
         if (!hostOk) continue;
 
         // Push before pull: a host that already has the msg drops the upload.
+        console.info(`sync ${label}: push`);
         const pushStat = await syncPush(syncParams);
+        console.info(`sync ${label}: push ${Status[pushStat]}`);
         if (pushStat !== Status.Success) {
           console.error(`Failed to push ${label}: ${pushStat}`);
           if (failed === undefined) failed = pushStat;
@@ -920,10 +946,13 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
         this.xferState.emit();
 
         // Depth-1: next pull ‖ open/exec of current pull batch.
+        console.info(`sync ${label}: pull`);
         const pullStat = await syncPull(syncParams, async (hashes) => {
+          console.info(`sync ${label}: apply`);
           this.markHostInventory(host.label, hashes);
           await this.drainApplyQueue();
         });
+        console.info(`sync ${label}: pull ${Status[pullStat]}`);
         if (pullStat !== Status.Success && pullStat !== Status.NoChange) {
           console.error(`Failed to pull ${label}: ${pullStat}`);
           if (failed === undefined) failed = pullStat;
@@ -933,13 +962,15 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
         anyOk = true;
       } catch (e) {
         console.error(`Failed to sync ${label}`, e);
+        console.info(`sync ${label}: error`);
         if (failed === undefined) failed = Status.InternalError;
       }
     }
 
     this.emitProgress({ phase: "idle" });
-    if (!anyOk && failed !== undefined) return failed;
-    return Status.Success;
+    const st = !anyOk && failed !== undefined ? failed : Status.Success;
+    console.info(`sync: done ${Status[st]}`);
+    return st;
   }
 
   /**
@@ -1460,8 +1491,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     const existing = connections.get(host.label);
     if (existing) {
       if (existing.isConnected()) {
+        console.info(`sync ${host.label}: up`);
         return;
       }
+      console.info(`sync ${host.label}: reconnect`);
       // Connection exists but is dead (common after iOS backgrounding).
       // Clean it up so we can establish a fresh listener.
       try {
@@ -1494,6 +1527,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return;
     }
     await conn.register();
+    console.info(`sync ${host.label}: registered`);
 
     if (listen) {
       await conn.listen(
@@ -1515,9 +1549,16 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
             if (sync) this.scheduleSync();
           });
         },
-        () => this.clientState.emit(), // onDisconnect
-        () => this.clientState.emit(), // onConnect
+        () => {
+          console.info(`sync ${host.label}: disconnected`);
+          this.clientState.emit();
+        },
+        () => {
+          console.info(`sync ${host.label}: connected`);
+          this.clientState.emit();
+        },
       );
+      console.info(`sync ${host.label}: listening`);
     }
 
     connections.set(host.label, conn);

@@ -793,6 +793,7 @@ export async function handleNotif<Handle extends HostHandle>(
     console.error("Failed decoding notif", Status[statBatch]);
     return;
   }
+  console.info(`sync ${label}: notif ${notifItems.length}`);
 
   let outOfSeq = false;
 

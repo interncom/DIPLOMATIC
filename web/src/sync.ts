@@ -1025,9 +1025,12 @@ export async function reconcileHost<Handle extends HostHandle>(
       },
     );
 
-    // Count bags of each head.
+    // Count bags of each head. A failed open stays out of the set.
     for (const [opened, stat] of heads) {
-      if (stat !== Status.Success) continue;
+      if (stat !== Status.Success) {
+        console.error("reconcile: decrypting item head", stat);
+        continue;
+      }
       const k = btob64(opened.headEncHash);
       const cur = byMsg.get(k);
       if (cur) {
@@ -1089,6 +1092,7 @@ export async function reconcileHost<Handle extends HostHandle>(
   if (dls.length > 0) await store.downloads.enq(dls);
 
   // A local head the host lacks counts as missing. Queue it when push is on.
+  // Heads that opened are skipped. One failed open does not hold the rest back.
   let missingHost = 0;
   const localKeys = await store.messages.listKeys();
   const hostKeys = new Set(byMsg.keys());

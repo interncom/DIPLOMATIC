@@ -5,9 +5,7 @@ import { MockClock } from "../src/shared/clock";
 import { CallbackNotifier } from "../src/shared/lpc/pusher";
 import { DiplomaticLPCServer, LPCTransport } from "../src/shared/lpc/server";
 import { EncodedMessage } from "../src/shared/message";
-import memStorage, {
-  createMemoryStorage,
-} from "../src/shared/storage/memory";
+import memStorage, { createMemoryStorage } from "../src/shared/storage/memory";
 import { Enclave } from "../src/shared/crypto/enclave";
 import type {
   HostHandle,
@@ -201,7 +199,8 @@ describe("multi-host", () => {
     const getBodies = storage.getBodies.bind(storage);
     return {
       down() {
-        storage.listHeads = () => Promise.resolve(err(Status.CommunicationError));
+        storage.listHeads = () =>
+          Promise.resolve(err(Status.CommunicationError));
         storage.setBags = () => Promise.resolve(err(Status.CommunicationError));
         storage.getBodies = () =>
           Promise.resolve(err(Status.CommunicationError));
@@ -340,6 +339,48 @@ describe("multi-host", () => {
     const msgs = await storeC.messages.list();
     expect(msgs).toHaveLength(1);
     expect(msgs[0]?.body).toEqual(new Uint8Array([7]));
+  });
+
+  test("one sync copies each host's messages onto the others", async () => {
+    const seed = await libsodiumCrypto.gen256BitSecureRandomSeed();
+    const { store1, store2, info1, info2, open } = await setup(seed);
+
+    // [1] lives only on h1. [2] lives only on h2.
+    const { client: a } = await open();
+    await a.link(info1, false);
+    await a.connect(false);
+    await a.insertRaw(new Uint8Array([1]));
+    expect(await a.sync()).toBe(Status.Success);
+
+    const { client: b } = await open();
+    await b.link(info2, false);
+    await b.connect(false);
+    await b.insertRaw(new Uint8Array([2]));
+    expect(await b.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(1);
+    expect(numBags(store2)).toBe(1);
+
+    // h1 is first. Its push runs before h2 is pulled.
+    const { client: c } = await open();
+    await c.link(info1, false);
+    await c.link(info2, false);
+    await c.connect(false);
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(2);
+
+    // A second pass must not seal another bag of the same message.
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(2);
+
+    const { store: storeD, client: d } = await open();
+    await d.link(info1, false);
+    await d.connect(false);
+    expect(await d.sync()).toBe(Status.Success);
+    const bodies = (await storeD.messages.list()).map((m) => m.body);
+    bodies.sort((x, y) => (x?.[0] ?? 0) - (y?.[0] ?? 0));
+    expect(bodies).toEqual([new Uint8Array([1]), new Uint8Array([2])]);
   });
 
   test("linking a host peeks before queueing the archive", async () => {

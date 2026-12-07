@@ -143,6 +143,9 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
   // have maps a host label to head hashes that host already stores.
   private hostMsgHashes = new Map<string, Set<string>>();
 
+  // queuedHosts is the hosts enqUploads last wrote.
+  private queuedHosts: string[] = [];
+
   /**
    * Coalesces overlapping sync() (one in flight + trailing pass).
    */
@@ -496,6 +499,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     if (hashes.length < 1) return;
     const hosts = await this.store.hosts.list();
     let queued = false;
+    const sent: string[] = [];
     for (const host of hosts) {
       const known = this.hostMsgHashes.get(host.label);
       const send: Hash[] = [];
@@ -516,8 +520,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       // Queue the hashes that remain.
       if (send.length < 1) continue;
       await this.store.uploads.enq(host.label, send);
+      sent.push(host.label);
       queued = true;
     }
+    this.queuedHosts = sent;
 
     // Emit only when a queue changed.
     if (queued) this.xferState.emit();
@@ -886,85 +892,99 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     );
 
     // One dead host must not keep the others from syncing.
+    // A later pull can queue uploads for a host this pass already pushed.
     let failed: Status | undefined;
     let anyOk = false;
-    for (const [label, conn] of connections) {
-      try {
-        console.info(`sync ${label}: host`);
-        const host = await store.hosts.get(label);
-        if (!host) {
-          console.info(`sync ${label}: no row`);
-          continue;
-        }
+    const maxPass = connections.size;
+    for (let pass = 0; pass < maxPass; pass++) {
+      if (pass > 0) console.info("sync: again");
+      const pushed = new Set<string>();
+      let again = false;
+      for (const [label, conn] of connections) {
+        try {
+          console.info(`sync ${label}: host`);
+          const host = await store.hosts.get(label);
+          if (!host) {
+            console.info(`sync ${label}: no row`);
+            continue;
+          }
 
-        console.info(`sync ${label}: bags`);
-        const bagMgrsSt = await this.#ensureBagMgrs(conn, host);
-        console.info(`sync ${label}: bags ${Status[bagMgrsSt]}`);
-        if (bagMgrsSt !== Status.Success) {
-          console.error(`Failed to prepare ${label}: ${bagMgrsSt}`);
-          if (failed === undefined) failed = bagMgrsSt;
-          continue;
-        }
+          console.info(`sync ${label}: bags`);
+          const bagMgrsSt = await this.#ensureBagMgrs(conn, host);
+          console.info(`sync ${label}: bags ${Status[bagMgrsSt]}`);
+          if (bagMgrsSt !== Status.Success) {
+            console.error(`Failed to prepare ${label}: ${bagMgrsSt}`);
+            if (failed === undefined) failed = bagMgrsSt;
+            continue;
+          }
 
-        const syncParams: ISyncParams<Handle> = {
-          conn,
-          store,
-          host,
-          crypto,
-          maxPushBytes: this.maxPushBytes,
-          maxPullBytes: this.maxPullBytes,
-          onProgress: this.emitProgress,
-          peekProgressEvery: this.peekProgressEvery,
-        };
+          const syncParams: ISyncParams<Handle> = {
+            conn,
+            store,
+            host,
+            crypto,
+            maxPushBytes: this.maxPushBytes,
+            maxPullBytes: this.maxPullBytes,
+            onProgress: this.emitProgress,
+            peekProgressEvery: this.peekProgressEvery,
+          };
 
-        let hostOk = true;
-        for (const realm of realms) {
-          console.info(
-            `sync ${label}: peek ${realm.label}#${realm.index}`,
-          );
-          const peekStat = await syncPeek({ ...syncParams, realm });
-          console.info(`sync ${label}: peek ${Status[peekStat]}`);
-          if (peekStat !== Status.Success) {
-            console.error(`Failed to peek ${label}: ${peekStat}`);
-            if (failed === undefined) failed = peekStat;
-            hostOk = false;
-            break;
+          let hostOk = true;
+          for (const realm of realms) {
+            console.info(
+              `sync ${label}: peek ${realm.label}#${realm.index}`,
+            );
+            const peekStat = await syncPeek({ ...syncParams, realm });
+            console.info(`sync ${label}: peek ${Status[peekStat]}`);
+            if (peekStat !== Status.Success) {
+              console.error(`Failed to peek ${label}: ${peekStat}`);
+              if (failed === undefined) failed = peekStat;
+              hostOk = false;
+              break;
+            }
+            this.xferState.emit();
+          }
+          if (!hostOk) continue;
+
+          // Push before pull: a host that already has the msg drops the upload.
+          console.info(`sync ${label}: push`);
+          const pushStat = await syncPush(syncParams);
+          console.info(`sync ${label}: push ${Status[pushStat]}`);
+          if (pushStat !== Status.Success) {
+            console.error(`Failed to push ${label}: ${pushStat}`);
+            if (failed === undefined) failed = pushStat;
+            continue;
           }
           this.xferState.emit();
-        }
-        if (!hostOk) continue;
+          pushed.add(label);
 
-        // Push before pull: a host that already has the msg drops the upload.
-        console.info(`sync ${label}: push`);
-        const pushStat = await syncPush(syncParams);
-        console.info(`sync ${label}: push ${Status[pushStat]}`);
-        if (pushStat !== Status.Success) {
-          console.error(`Failed to push ${label}: ${pushStat}`);
-          if (failed === undefined) failed = pushStat;
-          continue;
+          // Depth-1: next pull ‖ open/exec of current pull batch.
+          console.info(`sync ${label}: pull`);
+          this.queuedHosts = [];
+          const pullStat = await syncPull(syncParams, async (hashes) => {
+            console.info(`sync ${label}: apply`);
+            this.markHostInventory(host.label, hashes);
+            await this.drainApplyQueue();
+          });
+          console.info(`sync ${label}: pull ${Status[pullStat]}`);
+          // A queue for a host already pushed needs another pass.
+          for (const queued of this.queuedHosts) {
+            if (pushed.has(queued)) again = true;
+          }
+          if (pullStat !== Status.Success && pullStat !== Status.NoChange) {
+            console.error(`Failed to pull ${label}: ${pullStat}`);
+            if (failed === undefined) failed = pullStat;
+            continue;
+          }
+          this.xferState.emit();
+          anyOk = true;
+        } catch (e) {
+          console.error(`Failed to sync ${label}`, e);
+          console.info(`sync ${label}: error`);
+          if (failed === undefined) failed = Status.InternalError;
         }
-        this.xferState.emit();
-
-        // Depth-1: next pull ‖ open/exec of current pull batch.
-        console.info(`sync ${label}: pull`);
-        const pullStat = await syncPull(syncParams, async (hashes) => {
-          console.info(`sync ${label}: apply`);
-          this.markHostInventory(host.label, hashes);
-          await this.drainApplyQueue();
-        });
-        console.info(`sync ${label}: pull ${Status[pullStat]}`);
-        if (pullStat !== Status.Success && pullStat !== Status.NoChange) {
-          console.error(`Failed to pull ${label}: ${pullStat}`);
-          if (failed === undefined) failed = pullStat;
-          continue;
-        }
-        this.xferState.emit();
-        anyOk = true;
-      } catch (e) {
-        console.error(`Failed to sync ${label}`, e);
-        console.info(`sync ${label}: error`);
-        if (failed === undefined) failed = Status.InternalError;
       }
+      if (!again) break;
     }
 
     this.emitProgress({ phase: "idle" });

@@ -21,7 +21,7 @@ import {
   stripBody,
 } from "./msgrow.ts";
 import { openDb, type PageIO, Pager } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import {
   spillChained,
   spillDrop,

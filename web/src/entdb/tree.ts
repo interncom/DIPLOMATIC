@@ -9,7 +9,7 @@ import {
   type PageIO,
   pageMagic,
 } from "../shared/blockpile/btree/pager.ts";
-import { PageSeal } from "../shared/blockpile/btree/pageseal.ts";
+import type { PageSeal } from "../shared/blockpile/btree/pageseal.ts";
 import { Ents, metaGenOff } from "../shared/blockpile/dbs/ents.ts";
 import { type IEntRecord } from "../shared/codecs/ent.ts";
 import { checksumEntRevs } from "../shared/checksum";
@@ -27,7 +27,7 @@ import {
   IOp,
   TagSpec,
 } from "../shared/types";
-import { err, ok, type ValStat } from "../shared/valstat.ts";
+import { err, ok, type StatusNOK, type ValStat } from "../shared/valstat.ts";
 import { realmLabel } from "../stores/realm";
 import { PageIDB, type PageStore } from "./pages";
 import {
@@ -66,6 +66,12 @@ export class TreeEntDB implements IEntDB {
     return ok(new TreeEntDB(trees, seal, io, store));
   }
 
+  // blocked is DatabaseError after a failed reopen.
+  #blocked(): StatusNOK | undefined {
+    if (this.#dead) return Status.DatabaseError;
+    return undefined;
+  }
+
   // close releases the tree and the page store.
   close() {
     this.trees.close();
@@ -76,7 +82,8 @@ export class TreeEntDB implements IEntDB {
   async getRow<T>(
     eid: EntityID,
   ): Promise<ValStat<IEntRow<T> | undefined>> {
-    if (this.#dead) return err(Status.DatabaseError);
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return err(blocked);
     return this.#span(async () => {
       const got = await this.#row<T>(eid);
       this.#release();
@@ -99,7 +106,8 @@ export class TreeEntDB implements IEntDB {
   async getEntities<T>(
     query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    if (this.#dead) return err(Status.DatabaseError);
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return err(blocked);
     return this.#span(() => this.#list(query));
   }
 
@@ -133,7 +141,8 @@ export class TreeEntDB implements IEntDB {
 
   // countEntities counts live ents of one type. Tombstones are not indexed.
   async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
-    if (this.#dead) return err(Status.DatabaseError);
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return err(blocked);
     return this.#span(async () => {
       const got = await this.trees.countType(type);
       this.#release();
@@ -143,7 +152,8 @@ export class TreeEntDB implements IEntDB {
 
   // checksum covers live ents and tombstones. Order does not matter.
   async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
-    if (this.#dead) return err(Status.DatabaseError);
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return err(blocked);
     return this.#span(() => this.#sum(crypto));
   }
 
@@ -176,7 +186,8 @@ export class TreeEntDB implements IEntDB {
   // pull installs the named pages. An empty list is a no-op.
   // gen is the commit those ids belong to. A newer page 0 reopens at page 0.
   async pull(ids: readonly number[], gen?: number): Promise<Status> {
-    if (this.#dead) return Status.DatabaseError;
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return blocked;
     const store = this.store;
     const io = this.io;
     if (ids.length === 0 || store === undefined || io === undefined) {
@@ -199,9 +210,10 @@ export class TreeEntDB implements IEntDB {
 
   // apply runs ops in order, then flushes. An arrow so it can be stored unbound.
   apply = async (ops: IOp[]) => {
-    if (this.#dead) {
+    const blocked = this.#blocked();
+    if (blocked !== undefined) {
       return {
-        stats: ops.map(() => Status.DatabaseError),
+        stats: ops.map(() => blocked),
         types: new Set<string>(),
         eids: [],
       };
@@ -211,7 +223,8 @@ export class TreeEntDB implements IEntDB {
 
   // clear drops every ent and tombstone. A store then writes the empty image.
   async clear(): Promise<Status> {
-    if (this.#dead) return Status.DatabaseError;
+    const blocked = this.#blocked();
+    if (blocked !== undefined) return blocked;
     const store = this.store;
     if (store === undefined || this.io === undefined) {
       return this.#clearMemory();

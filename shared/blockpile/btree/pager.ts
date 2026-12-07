@@ -2,10 +2,10 @@
 
 import { Status } from "../../consts.ts";
 import { putU32, readU32 } from "./bytes.ts";
-import { PageSeal } from "./pageseal.ts";
+import type { PageSeal } from "./pageseal.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 
-// pageBytes is the size of one pager page.
+// pageBytes is the stored size of one pager page. The cache may be shorter.
 export const pageBytes = 4096;
 
 // pageMagic marks a pager file. The bytes are "pagr".
@@ -13,9 +13,6 @@ export const pageMagic = 0x72676170;
 
 // pageHead is the pager header: magic and page count. The rest of page 0 is meta.
 export const pageHead = 8;
-
-// freeAt is the freelist head at the end of page 0. 0 means the chain is empty.
-const freeAt = pageBytes - 4;
 
 // PageIO reads and writes the file behind a pager. off is a byte offset.
 export interface PageIO {
@@ -42,6 +39,8 @@ export interface PageIO {
 export class Pager {
   #io: PageIO;
   #seal: PageSeal;
+  // plain is the cache page length. Stored reads and writes use pageBytes.
+  #plain: number;
   #pages: (Uint8Array | undefined)[] = [];
   #dirty = new Set<number>();
   #busy = new Map<number, Promise<ValStat<Uint8Array>>>();
@@ -66,6 +65,7 @@ export class Pager {
   ) {
     this.#io = io;
     this.#seal = seal;
+    this.#plain = seal.plainBytes;
     this.#count = count;
     this.#pages[0] = head;
   }
@@ -73,9 +73,14 @@ export class Pager {
   // open reads a pager file, or starts an empty one when the file is missing.
   // seal is the at-rest boundary. The caller chooses it.
   static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Pager>> {
+    // plain is the cache page. Stored pages are pageBytes.
+    const plain = seal.plainBytes;
+    if (!Number.isInteger(plain) || plain < pageHead + 4 || plain > pageBytes) {
+      return err(Status.InvalidParam);
+    }
     const [buf, st] = await io.read(0, pageBytes);
     if (st === Status.NotFound) {
-      const head = new Uint8Array(pageBytes);
+      const head = new Uint8Array(plain);
       putU32(head, 0, pageMagic);
       putU32(head, 4, 1);
       const pager = new Pager(io, seal, 1, head);
@@ -87,11 +92,11 @@ export class Pager {
     if (st !== Status.Success) return err(st);
     const [head, ost] = seal.open(0, buf);
     if (ost !== Status.Success) return err(ost);
-    if (head.byteLength !== pageBytes) return err(Status.InvalidMessage);
+    if (head.byteLength !== plain) return err(Status.InvalidMessage);
     if (readU32(head, 0) !== pageMagic) return err(Status.InvalidMessage);
     const count = readU32(head, 4);
     if (count < 1) return err(Status.InvalidMessage);
-    const top = readU32(head, freeAt);
+    const top = readU32(head, plain - 4);
     if (top !== 0 && top >= count) return err(Status.InvalidMessage);
     const pager = new Pager(io, seal, count, head);
 
@@ -118,12 +123,22 @@ export class Pager {
     return this.#count;
   }
 
+  // plainBytes is the cache page length. A cipher is shorter than pageBytes.
+  get plainBytes(): number {
+    return this.#plain;
+  }
+
+  // freeAt is the freelist head at the end of page 0. 0 means the chain is empty.
+  #freeAt(): number {
+    return this.#plain - 4;
+  }
+
   // meta is the caller region of page 0. Edit it, then dirty(0).
   // The last four bytes are the freelist head, not caller meta.
   meta(): Uint8Array | undefined {
     const head = this.#pages[0];
     if (head === undefined) return undefined;
-    return head.subarray(pageHead, freeAt);
+    return head.subarray(pageHead, this.#freeAt());
   }
 
   // page returns the cached bytes of id. A hit is not a promise.
@@ -149,7 +164,7 @@ export class Pager {
       if (buf === undefined) return err(Status.InvalidMessage);
       const [plain, ost] = this.#seal.open(id, buf);
       if (ost !== Status.Success) return err(ost);
-      if (plain === undefined || plain.byteLength !== pageBytes) {
+      if (plain === undefined || plain.byteLength !== this.#plain) {
         return err(Status.InvalidMessage);
       }
       this.#pages[id] = plain;
@@ -198,7 +213,7 @@ export class Pager {
     }
     const id = this.#count;
     this.#count++;
-    const buf = new Uint8Array(pageBytes);
+    const buf = new Uint8Array(this.#plain);
     this.#pages[id] = buf;
     this.#dirty.add(id);
     const head = this.#pages[0];
@@ -240,7 +255,7 @@ export class Pager {
   catchFree(): Status {
     const head = this.#pages[0];
     if (head === undefined) return Status.DatabaseError;
-    const top = readU32(head, freeAt);
+    const top = readU32(head, this.#freeAt());
     if (top !== 0 && top >= this.#count) return Status.InvalidMessage;
     const ids: number[] = [];
     const seen = new Set<number>();
@@ -273,7 +288,7 @@ export class Pager {
   #writeHead(): void {
     const head = this.#pages[0];
     if (head === undefined) return;
-    putU32(head, freeAt, this.#freeHead);
+    putU32(head, this.#freeAt(), this.#freeHead);
     this.#dirty.add(0);
   }
 
@@ -288,7 +303,7 @@ export class Pager {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
     const [plain, st] = this.#seal.open(id, stored);
     if (st !== Status.Success) return st;
-    if (plain === undefined || plain.byteLength !== pageBytes) {
+    if (plain === undefined || plain.byteLength !== this.#plain) {
       return Status.InvalidMessage;
     }
     if (id === 0) {
@@ -316,7 +331,7 @@ export class Pager {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
     const [plain, st] = this.#seal.open(id, page);
     if (st !== Status.Success) return st;
-    if (plain === undefined || plain.byteLength !== pageBytes) {
+    if (plain === undefined || plain.byteLength !== this.#plain) {
       return Status.InvalidMessage;
     }
     if (id === 0) {
@@ -351,6 +366,9 @@ export class Pager {
       if (buf === undefined) return Status.DatabaseError;
       const [sealed, sst] = this.#seal.seal(id, buf);
       if (sst !== Status.Success) return sst;
+      if (sealed === undefined || sealed.byteLength !== pageBytes) {
+        return Status.InvalidMessage;
+      }
       const st = this.#io.write(id * pageBytes, sealed);
       if (st !== Status.Success) return st;
     }
@@ -372,12 +390,12 @@ export class Pager {
     if (plain !== src) return plain;
     const [view, st] = await this.#io.read(id * pageBytes, pageBytes);
     if (st !== Status.Success || view === undefined) {
-      const owned = new Uint8Array(pageBytes);
+      const owned = new Uint8Array(this.#plain);
       owned.set(plain);
       return owned;
     }
     if (view.byteLength !== pageBytes) {
-      const owned = new Uint8Array(pageBytes);
+      const owned = new Uint8Array(this.#plain);
       owned.set(plain);
       return owned;
     }

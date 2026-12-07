@@ -6,13 +6,13 @@ import { Enclave } from "../src/shared/crypto/enclave";
 import { makeEID } from "../src/shared/codecs/eid";
 import type { EntityID } from "../src/shared/types";
 import { pageBytes } from "../src/shared/blockpile/btree/pager";
-import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { plainSeal, type PageSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Status } from "../src/shared/consts";
 import { err, ok, type ValStat } from "../src/shared/valstat";
 import { accountTree } from "../src/stores/tree/acct";
 import { copyMeta } from "../src/stores/tree/copy";
 import { DataTree } from "../src/stores/tree/data";
-import { APLD_APPLIED, APLD_PENDING } from "../src/types";
+import { APLD_APPLIED, APLD_ERROR, APLD_PENDING } from "../src/types";
 
 const stores = ["msgs", "hosts", "seqs", "ups", "dns", "realms"];
 
@@ -154,18 +154,16 @@ function fakeDB(
   return db as IDBDatabase;
 }
 
-// XorSeal flips each stored byte. Raw page 0 is not a plaintext header.
-class XorSeal extends PageSeal {
-  // seal masks plain. The cache buffer is not the stored buffer.
-  override seal(id: number, plain: Uint8Array): ValStat<Uint8Array> {
+// xorSeal flips each stored byte. Raw page 0 is not a plaintext header.
+const xorSeal: PageSeal = {
+  plainBytes: pageBytes,
+  seal(id, plain) {
     return mask(id, plain);
-  }
-
-  // open undoes seal.
-  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+  },
+  open(id, stored) {
     return mask(id, stored);
-  }
-}
+  },
+};
 
 // mask xors each byte with the page id.
 function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
@@ -237,7 +235,7 @@ function eidOf(): EntityID {
 describe("data-tree", () => {
   test("hosts, archive, queues, and realms survive a second open", async () => {
     const db = fakeDB("data-acct-tree", stores);
-    const seal = new PageSeal();
+    const seal = plainSeal;
     const tree = new DataTree(db, crypto, seal);
     const kept = await tree.hosts.add({
       handle: new URL("https://h.example/"),
@@ -304,7 +302,7 @@ describe("data-tree", () => {
   test("a message read loads a path and then drops it", async () => {
     const note: PageNote = { gets: 0, pages: new Map() };
     const db = fakeDB("data-acct-tree", stores, note);
-    const tree = new DataTree(db, crypto, new PageSeal());
+    const tree = new DataTree(db, crypto, plainSeal);
     const eid = eidOf();
     const small = await crypto.blake3(Uint8Array.of(1));
     const bigBody = new Uint8Array(100000);
@@ -342,7 +340,7 @@ describe("data-tree", () => {
 
   test("a sealed message page 0 opens on the next connection", async () => {
     const db = fakeDB("data-acct-tree", stores);
-    const seal = new XorSeal();
+    const seal = xorSeal;
     const tree = new DataTree(db, crypto, seal);
     const eid = eidOf();
     const hash = await crypto.blake3(Uint8Array.of(9));
@@ -362,6 +360,74 @@ describe("data-tree", () => {
     const got = await again.messages.get(hash);
     expect(got?.body).toEqual(Uint8Array.of(9));
     again.close();
+  });
+
+  test("parallel archive counts take one transaction at a time", async () => {
+    const db = fakeDB("data-acct-tree", stores);
+    let open = 0;
+    let max = 0;
+    const prev = db.transaction.bind(db);
+    db.transaction = (names: string | string[], mode?: IDBTransactionMode) => {
+      open += 1;
+      if (open > max) max = open;
+      const tx = prev(names, mode ?? "readonly");
+      let fn: (() => void) | null = null;
+      Object.defineProperty(tx, "oncomplete", {
+        configurable: true,
+        get() {
+          return fn;
+        },
+        set(next: (() => void) | null) {
+          fn = () => {
+            open -= 1;
+            if (next !== null) next();
+          };
+        },
+      });
+      return tx;
+    };
+    const tree = new DataTree(db, crypto, plainSeal);
+    const eid = eidOf();
+    const hashes = await Promise.all([
+      crypto.blake3(Uint8Array.of(1)),
+      crypto.blake3(Uint8Array.of(2)),
+      crypto.blake3(Uint8Array.of(3)),
+      crypto.blake3(Uint8Array.of(4)),
+    ]);
+    const h0 = hashes[0];
+    const h1 = hashes[1];
+    const h2 = hashes[2];
+    const h3 = hashes[3];
+    if (
+      h0 === undefined || h1 === undefined || h2 === undefined ||
+      h3 === undefined
+    ) {
+      throw new Error("hash");
+    }
+    expect(await tree.messages.add([
+      { key: h0, data: { eid, apld: APLD_APPLIED, typ: "note" } },
+      { key: h1, data: { eid, apld: APLD_APPLIED, typ: "note" } },
+      { key: h2, data: { eid, apld: APLD_PENDING, typ: "note" } },
+      { key: h3, data: { eid, apld: APLD_ERROR, typ: "note", err: 1 } },
+    ])).toEqual([
+      Status.Success,
+      Status.Success,
+      Status.Success,
+      Status.Success,
+    ]);
+    max = 0;
+    const [total, applied, pending, failed] = await Promise.all([
+      tree.messages.count(),
+      tree.messages.count(APLD_APPLIED),
+      tree.messages.count(APLD_PENDING),
+      tree.messages.count(APLD_ERROR),
+    ]);
+    expect(total).toBe(4);
+    expect(applied).toBe(2);
+    expect(pending).toBe(1);
+    expect(failed).toBe(1);
+    expect(max).toBe(1);
+    tree.close();
   });
 });
 

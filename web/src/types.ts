@@ -16,6 +16,7 @@ import type {
   IInsertParams,
   IMessageHead,
   IOp,
+  IStateManager,
   IUpdateParams,
   SerializedContent,
 } from "./shared/types";
@@ -432,9 +433,10 @@ export interface IStore<Handle extends HostHandle> {
   messages: IMessageStore;
   /**
    * Open the protocol database for `label`.
+   * An IDB store derives page ciphers from `enclave`.
    * A store with one database returns Success.
    */
-  bind(label: string): Promise<Status>;
+  bind(label: string, enclave?: Enclave): Promise<Status>;
   /**
    * Clear protocol tables (hosts, queues, messages). Does not call account.wipe.
    */
@@ -451,6 +453,9 @@ export interface IStateEmitter<T> {
 export interface IClient<Handle extends HostHandle> {
   /** Install session enclave (master seed stays inside enclave). */
   setSeed(enclave: Enclave, opts?: SetSeedOpts): Promise<Status>;
+
+  /** Points apply and refresh at state. Set it once the ent database is open. */
+  attachState(state: IStateManager): void;
 
   link(host: IHostConnectionInfo<Handle>, connect?: boolean): Promise<void>;
   unlink(label: string): Promise<void>;

@@ -5,7 +5,7 @@ import { err, ok, ValStat } from "../../valstat.ts";
 import { putTime, readTime } from "../btree/bytes.ts";
 import { BtreeFile, dropPre } from "../btree/btreefile.ts";
 import { openDb, type PageIO } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import { labelKey, readSeq, safe, seqKey, type SeqRow } from "./tabkey.ts";
 
 // Seqs maps a host, realm label, and realm index to lastSeq.

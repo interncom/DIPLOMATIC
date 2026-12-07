@@ -4,12 +4,12 @@ import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Msgs } from "../../shared/blockpile/dbs/msgs.ts";
 import { type MsgRow } from "../../shared/blockpile/dbs/msgrow.ts";
 import { pageBytes, type PageIO } from "../../shared/blockpile/btree/pager.ts";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { plainSeal } from "../../shared/blockpile/btree/pageseal.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, type ValStat } from "../../shared/valstat.ts";
 
 // plain leaves pages unchanged.
-const plain = new PageSeal();
+const plain = plainSeal;
 
 // MemIO keeps the pager file in one buffer. It is only the seed image.
 class MemIO implements PageIO {

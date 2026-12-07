@@ -7,7 +7,7 @@ import {
   type PageIO,
   pageMagic,
 } from "../../shared/blockpile/btree/pager";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal";
+import type { PageSeal } from "../../shared/blockpile/btree/pageseal";
 import { Status } from "../../shared/consts";
 import { err, ok, type ValStat } from "../../shared/valstat";
 
@@ -37,6 +37,7 @@ export type SlotHit = {
 // Held is a slot a transaction can reopen and commit.
 export type Held = {
   readonly name: string;
+  readonly seal: PageSeal;
   stale: boolean;
   view(): SlotView;
   reopen(buf: Uint8Array | undefined): Promise<Status>;
@@ -66,18 +67,18 @@ type Paged = Tree & {
   keep(): void;
 };
 
-// fileGen reads the commit count on a sealed page 0. A bad page is undefined.
+// fileGen returns the commit count on page 0. A bad page returns that status.
 export function fileGen(
   seal: PageSeal,
   page: Uint8Array,
   genOff: number,
-): number | undefined {
+): ValStat<number> {
   const [plain, st] = seal.open(0, page);
-  if (st !== Status.Success || plain === undefined) return undefined;
+  if (st !== Status.Success) return err(st);
   const at = pageHead + genOff;
-  if (at + 4 > plain.byteLength) return undefined;
-  if (readU32(plain, 0) !== pageMagic) return undefined;
-  return readU32(plain, at);
+  if (at + 4 > plain.byteLength) return err(Status.InvalidMessage);
+  if (readU32(plain, 0) !== pageMagic) return err(Status.InvalidMessage);
+  return ok(readU32(plain, at));
 }
 
 // GrowIO is the pager file image. Capacity doubles. end is the file size.
@@ -161,7 +162,7 @@ export class Slot<T extends Tree> {
     readonly genOff: number,
     private create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
     private open: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
-    private seal: PageSeal,
+    readonly seal: PageSeal,
   ) {}
 
   // view is the cache the next transaction checks against page 0.
@@ -184,9 +185,9 @@ export class Slot<T extends Tree> {
       await (empty
         ? this.create(this.io, this.seal)
         : this.open(this.io, this.seal));
-    if (st !== Status.Success || tree === undefined) {
+    if (st !== Status.Success) {
       this.stale = true;
-      return st === Status.Success ? Status.DatabaseError : st;
+      return st;
     }
     this.tree = tree;
     this.stale = false;
@@ -227,7 +228,7 @@ export class MapIO implements PageIO {
   // plainCount reads page count on a sealed page 0. A bad page is undefined.
   #plainCount(page: Uint8Array): number | undefined {
     const [plain, st] = this.seal.open(0, page);
-    if (st !== Status.Success || plain === undefined) return undefined;
+    if (st !== Status.Success) return undefined;
     if (plain.byteLength < pageHead) return undefined;
     if (readU32(plain, 0) !== pageMagic) return undefined;
     const n = readU32(plain, 4);
@@ -273,7 +274,6 @@ export class MapIO implements PageIO {
     if (load === undefined) return err(Status.StorageError);
     const [page, st] = await load(id);
     if (st !== Status.Success) return err(st);
-    if (page === undefined) return err(Status.InvalidMessage);
     const ist = this.install(id, page);
     if (ist !== Status.Success) return err(ist);
     const got = this.#pages.get(id);
@@ -361,7 +361,7 @@ export class PageSlot<T extends Paged> {
     readonly genOff: number,
     private create: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
     private open: (io: PageIO, seal: PageSeal) => Promise<ValStat<T>>,
-    private seal: PageSeal,
+    readonly seal: PageSeal,
   ) {
     this.io = new MapIO(seal);
   }
@@ -409,9 +409,9 @@ export class PageSlot<T extends Paged> {
       opened = this.open(this.io, this.seal);
     }
     const [tree, st] = await opened;
-    if (st !== Status.Success || tree === undefined) {
+    if (st !== Status.Success) {
       this.stale = true;
-      return st === Status.Success ? Status.DatabaseError : st;
+      return st;
     }
     this.tree = tree;
     this.stale = false;
@@ -502,10 +502,6 @@ export function txn<T>(
           for (const item of slots) item.stale = true;
           return err(dst);
         }
-        if (dirty === undefined) {
-          for (const item of slots) item.stale = true;
-          return err(Status.DatabaseError);
-        }
         writes.push(dirty);
       }
       return ok({ value, writes });
@@ -575,9 +571,10 @@ export function runSlots<T>(
           finish(err(Status.InvalidMessage));
           return;
         }
-        const stored = fileGen(seal, page, view.genOff);
-        if (stored === undefined) {
-          finish(err(Status.InvalidMessage));
+        const slotSeal = slots?.[i]?.seal ?? seal;
+        const [stored, gst] = fileGen(slotSeal, page, view.genOff);
+        if (gst !== Status.Success) {
+          finish(err(gst));
           return;
         }
         const hit = view.live && !view.stale && stored === view.gen;
@@ -658,7 +655,7 @@ async function apply<T>(
     end(err(st));
     return;
   }
-  if (out === undefined || out.writes.length !== stores.length) {
+  if (out.writes.length !== stores.length) {
     end(err(Status.DatabaseError));
     return;
   }
@@ -692,7 +689,13 @@ function readIDBPage(
   store: IDBObjectStore,
   id: number,
 ): Promise<ValStat<Uint8Array>> {
-  const req = store.get(id);
+  // A finished transaction throws. The walk turns that into a status.
+  let req: IDBRequest;
+  try {
+    req = store.get(id);
+  } catch {
+    return Promise.resolve(err(Status.DatabaseError));
+  }
   return new Promise((resolve) => {
     req.onerror = () => resolve(err(Status.DatabaseError));
     req.onsuccess = () => {

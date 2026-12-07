@@ -70,7 +70,7 @@ vi.mock("../src/entdb/cached", () => ({
 describe("WorkerRuntime seed gate", () => {
   test("connect does not run until setSeed adopts", async () => {
     const runtime = new WorkerRuntime(() => {});
-    await runtime.handle({
+    const bindP = runtime.handle({
       id: 0,
       op: "bind",
       label: "",
@@ -88,8 +88,10 @@ describe("WorkerRuntime seed gate", () => {
       listen: false,
       sync: false,
     });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(gate.log).toContain("bind");
+    await vi.waitFor(() => {
+      expect(gate.log).toContain("bind");
+    });
+    await bindP;
     expect(gate.log).not.toContain("msgs");
     gate.release();
     await setP;

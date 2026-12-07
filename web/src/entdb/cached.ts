@@ -68,7 +68,7 @@ import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
 import { treeEntsName } from "../stores/idb/names";
 import { EntDBMemory } from "./memory";
-import { PageSeal } from "../shared/blockpile/btree/pageseal";
+import type { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
 
@@ -93,7 +93,7 @@ function afterPaint(fn: () => void) {
 export type EntChangeListener = (types: Set<string>) => void;
 
 export type OpenEntDBOptions = {
-  /** At-rest page seal. Pass `new PageSeal()` to leave pages unchanged. */
+  /** At-rest page seal. The enclave cipher encrypts. plainSeal does not. */
   seal: PageSeal;
   /**
    * In-memory cache over IndexedDB (default true).
@@ -152,6 +152,11 @@ export async function openEntDB(opts: OpenEntDBOptions): Promise<IEntDB> {
   const name = opts?.name ?? await entsNameFor(opts?.label ?? "");
   const [durable, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
   if (st !== Status.Success) {
+    if (st === Status.DecryptionError) {
+      console.warn(
+        "[DIPLOMATIC] ents open failed; wipe the tree databases and resync",
+      );
+    }
     throw new Error(`[DIPLOMATIC] Ents open failed (${st})`);
   }
   if (opts?.cache === false) {

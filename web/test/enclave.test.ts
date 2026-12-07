@@ -101,6 +101,23 @@ const permits: Permit[] = [
       "PDK derivation hashes the master with a purpose context (BLAKE3 KDF).",
   },
   {
+    caller: "pageSeal",
+    callee: "derivation.deriveKey",
+    how: "exact",
+    src: "0de5207b092b952756705bc0fc7f250d",
+    callerSrc: "8b2480f9363074c59e0afb87e0788db4",
+    why: "To derive the page cipher key for one pager file.",
+  },
+  {
+    caller: "pageSeal",
+    callee: "NobleCrypto.blake3",
+    how: "exact",
+    src: "ac2d00162c47b0171aee8576da4a9689",
+    callerSrc: "8b2480f9363074c59e0afb87e0788db4",
+    why:
+      "PDK derivation hashes the master with a purpose context (BLAKE3 KDF).",
+  },
+  {
     caller: "spawnSyncWorker",
     callee: "spawn.postToDiplomaticWorker",
     how: "exact",
@@ -702,6 +719,15 @@ const traces: Record<string, () => void | Promise<void>> = {
     arm("spawnSyncWorker", seed);
     const w = e.spawnSyncWorker({ id: 1 });
     expect(w).toBeDefined();
+    assertPermitted();
+  },
+  async pageSeal() {
+    const seed = randomSeed();
+    const e = enclaveOf(seed);
+    arm("pageSeal", seed);
+    const [seal, st] = await e.pageSeal("ents");
+    expect(st).toBe(Status.Success);
+    expect(seal).toBeDefined();
     assertPermitted();
   },
   async bagman() {

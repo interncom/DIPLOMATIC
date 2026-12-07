@@ -173,6 +173,29 @@ describe("WorkerClient open / setSeed", () => {
     vi.restoreAllMocks();
   });
 
+  test("open does not read sealed pagers before unlock", async () => {
+    const store = new MemoryStore(crypto);
+    const locked = () => {
+      throw new Error(`[DIPLOMATIC] ${Status[Status.MissingSeed]}`);
+    };
+    store.hosts.list = locked;
+    store.uploads.count = locked;
+    store.downloads.count = locked;
+    const client = await WorkerClient.open(nullStateManager, store, {
+      syncDebounceMs: 0,
+    });
+    try {
+      const state = await client.clientState.get();
+      expect(state.hasSeed).toBe(false);
+      expect(state.hasHost).toBe(false);
+      const xfer = await client.xferState.get();
+      expect(xfer.numUploads).toBe(0);
+      expect(xfer.numDownloads).toBe(0);
+    } finally {
+      client.terminate();
+    }
+  });
+
   test("open hydrates from store without spawning a worker", async () => {
     const store = new MemoryStore(crypto);
     const client = await WorkerClient.open(nullStateManager, store, {

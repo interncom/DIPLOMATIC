@@ -4,7 +4,7 @@ import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { putU16, putU32, readU16, readU32 } from "./bytes.ts";
 import { headBytes } from "./btreenode.ts";
-import { pageBytes, Pager } from "./pager.ts";
+import { Pager } from "./pager.ts";
 
 // spillInline marks a cell whose tail is the value.
 const spillInline = 0;
@@ -20,18 +20,22 @@ export function spillChained(cell: Uint8Array): boolean {
   return (cell[0] ?? 0) === spillPage && cell.byteLength >= spillHead;
 }
 
-// room is the payload bytes in one overflow page.
-const room = pageBytes - 6;
-
 // spillMaxLen is the longest value spill will chain, in bytes.
 export const spillMaxLen = 16 << 20;
 
-// maxPages is the most pages one value may use.
-const maxPages = Math.ceil(spillMaxLen / room) + 1;
+// roomOf is the payload bytes in one overflow page.
+function roomOf(pager: Pager): number {
+  return pager.plainBytes - 6;
+}
+
+// maxPagesOf is the most pages one value may use.
+function maxPagesOf(pager: Pager): number {
+  return Math.ceil(spillMaxLen / roomOf(pager)) + 1;
+}
 
 // valMax is the longest inline cell for a key of keyLen, including the kind byte.
-function valMax(keyLen: number): number {
-  return pageBytes - headBytes - 6 - keyLen;
+function valMax(pager: Pager, keyLen: number): number {
+  return pager.plainBytes - headBytes - 6 - keyLen;
 }
 
 // spillPut returns the cell btree.put should store for raw.
@@ -43,7 +47,7 @@ export async function spillPut(
   keyLen: number,
 ): Promise<ValStat<Uint8Array>> {
   if (raw.byteLength > spillMaxLen) return err(Status.VarLimitExceeded);
-  if (1 + raw.byteLength <= valMax(keyLen)) {
+  if (1 + raw.byteLength <= valMax(pager, keyLen)) {
     const out = new Uint8Array(1 + raw.byteLength);
     out[0] = spillInline;
     out.set(raw, 1);
@@ -76,8 +80,8 @@ async function writeChain(
   pager: Pager,
   raw: Uint8Array,
 ): Promise<ValStat<number>> {
-  const n = Math.ceil(raw.byteLength / room);
-  if (n < 1 || n > maxPages) return err(Status.VarLimitExceeded);
+  const n = Math.ceil(raw.byteLength / roomOf(pager));
+  if (n < 1 || n > maxPagesOf(pager)) return err(Status.VarLimitExceeded);
   const ids: number[] = [];
   for (let i = 0; i < n; i++) ids.push(pager.alloc());
   let off = 0;
@@ -87,7 +91,7 @@ async function writeChain(
     const [page, st] = await pager.page(id);
     if (st !== Status.Success) return err(st);
     const next = i + 1 < n ? (ids[i + 1] ?? 0) : 0;
-    const take = Math.min(room, raw.byteLength - off);
+    const take = Math.min(roomOf(pager), raw.byteLength - off);
     putU32(page, 0, next);
     putU16(page, 4, take);
     page.set(raw.subarray(off, off + take), 6);
@@ -111,14 +115,16 @@ async function readChain(
   let pageId = id;
   let hops = 0;
   while (pageId !== 0 && filled < len) {
-    if (hops >= maxPages) return err(Status.InvalidMessage);
+    if (hops >= maxPagesOf(pager)) return err(Status.InvalidMessage);
     hops++;
     if (pageId < 0 || pageId >= pager.count) return err(Status.InvalidMessage);
     const [page, st] = await pager.page(pageId);
     if (st !== Status.Success) return err(st);
     const next = readU32(page, 0);
     const n = readU16(page, 4);
-    if (n > room || filled + n > len) return err(Status.InvalidMessage);
+    if (n > roomOf(pager) || filled + n > len) {
+      return err(Status.InvalidMessage);
+    }
     out.set(page.subarray(6, 6 + n), filled);
     filled += n;
     pageId = next;
@@ -178,7 +184,7 @@ export async function spillDrop(
   let id = readU32(cell, 1);
   let hops = 0;
   while (id !== 0) {
-    if (hops >= maxPages) return Status.InvalidMessage;
+    if (hops >= maxPagesOf(pager)) return Status.InvalidMessage;
     hops++;
     if (id < 0 || id >= pager.count) return Status.InvalidMessage;
     const [page, st] = await pager.page(id);
@@ -235,11 +241,11 @@ async function fillCur(cur: Cur): Promise<Status> {
     cur.page = undefined;
   }
   if (next === 0 || cur.left === 0) return Status.InvalidMessage;
-  if (cur.ids.length >= maxPages) return Status.InvalidMessage;
+  if (cur.ids.length >= maxPagesOf(cur.pager)) return Status.InvalidMessage;
   const [page, st] = await cur.pager.page(next);
   if (st !== Status.Success || page === undefined) return st;
   const n = readU16(page, 4);
-  if (n > room) return Status.InvalidMessage;
+  if (n > roomOf(cur.pager)) return Status.InvalidMessage;
   cur.id = next;
   cur.page = page;
   cur.pos = 6;

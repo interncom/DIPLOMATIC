@@ -1,4 +1,5 @@
 import { Status } from "../../shared/consts";
+import type { Enclave } from "../../shared/crypto/enclave";
 import { ICrypto } from "../../shared/types";
 import { err, ok, type ValStat } from "../../shared/valstat";
 import {
@@ -10,12 +11,29 @@ import {
   IUploadQueue,
 } from "../../types";
 import type { IRealmStore } from "../realm";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal";
 import { openTreeAccount } from "../tree/acct";
 import { copyData } from "../tree/copy";
-import { DataTree, openDataTree } from "../tree/data";
+import { DataTree, openDataTree, type PagerSeals } from "../tree/data";
 import { IDBAccountStore } from "./account";
 import { treeDataName } from "./names";
+
+// protocolSeals derives one cipher per protocol pager. The catalog is separate.
+async function protocolSeals(enclave: Enclave): Promise<ValStat<PagerSeals>> {
+  const [msgs, mst] = await enclave.pageSeal("msgs");
+  if (mst !== Status.Success) return err(mst);
+  const [hosts, hst] = await enclave.pageSeal("hosts");
+  if (hst !== Status.Success) return err(hst);
+  const [seqs, qst] = await enclave.pageSeal("seqs");
+  if (qst !== Status.Success) return err(qst);
+  const [ups, ust] = await enclave.pageSeal("ups");
+  if (ust !== Status.Success) return err(ust);
+  const [dns, dst] = await enclave.pageSeal("dns");
+  if (dst !== Status.Success) return err(dst);
+  const [realms, rst] = await enclave.pageSeal("realms");
+  if (rst !== Status.Success) return err(rst);
+  return ok({ msgs, hosts, seqs, ups, dns, realms });
+}
+
 export const ACCOUNTS_TABLE = "accounts";
 export const HOSTS_TABLE = "hosts";
 /** Host-realm cursors. Key is host, realm label, realm index. */
@@ -199,7 +217,7 @@ export class IDBStore implements IStore<URL> {
   }
 
   // Opens this account's protocol tree. A worker store is already open.
-  async bind(label: string): Promise<Status> {
+  async bind(label: string, enclave?: Enclave): Promise<Status> {
     if (this.#lookup === undefined) {
       return this.#tree === undefined ? Status.NotFound : Status.Success;
     }
@@ -209,9 +227,11 @@ export class IDBStore implements IStore<URL> {
     if (this.#tree !== undefined && this.#tree.name === name) {
       return Status.Success;
     }
-    const [tree, st] = await openDataTree(name, this.#crypto, new PageSeal());
+    if (enclave === undefined) return Status.MissingSeed;
+    const [seals, sst] = await protocolSeals(enclave);
+    if (sst !== Status.Success) return sst;
+    const [tree, st] = await openDataTree(name, this.#crypto, seals);
     if (st !== Status.Success) return st;
-    if (tree === undefined) return Status.DatabaseError;
     const cst = await copyData(tree);
     if (cst !== Status.Success) {
       tree.close();
@@ -250,11 +270,11 @@ export class IDBStore implements IStore<URL> {
   }
 }
 
-// Opens the catalog and, when the default account already has one, its data.
+// openIDBStore opens the catalog. Protocol trees wait for bind, after the seed.
 export async function openIDBStore(crypto: ICrypto) {
   await persistBestEffort();
   const [account, st] = await openTreeAccount(crypto);
-  if (st !== Status.Success || account === undefined) {
+  if (st !== Status.Success) {
     throw new Error("[DIPLOMATIC] meta-tree open failed");
   }
   const store = new IDBStore(
@@ -263,27 +283,25 @@ export async function openIDBStore(crypto: ICrypto) {
     (label) => account.dataName(label),
   );
   account.setCloser(() => store.close());
-  const home = await account.dataName("");
-  if (home !== undefined) {
-    const bst = await store.bind("");
-    if (bst !== Status.Success) {
-      console.warn(`[DIPLOMATIC] bind failed (${Status[bst]})`);
-    }
-  }
   return store;
 }
 
-// Worker protocol tree. The catalog stays on the main thread.
+// openBoundStore opens one protocol tree. The catalog stays on the main thread.
 export async function openBoundStore(
   crypto: ICrypto,
   data: string,
+  enclave: Enclave,
 ): Promise<IDBStore> {
+  const [seals, sst] = await protocolSeals(enclave);
+  if (sst !== Status.Success) {
+    throw new Error(`[DIPLOMATIC] data-tree seal failed (${Status[sst]})`);
+  }
   const [tree, st] = await openDataTree(
     treeDataName(data),
     crypto,
-    new PageSeal(),
+    seals,
   );
-  if (st !== Status.Success || tree === undefined) {
+  if (st !== Status.Success) {
     throw new Error("[DIPLOMATIC] data-tree open failed");
   }
   const cst = await copyData(tree);

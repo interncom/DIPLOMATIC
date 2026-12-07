@@ -4,7 +4,7 @@ import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { BtreeFile, getCell, putCell } from "../btree/btreefile.ts";
 import { openDb, type PageIO, Pager } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import { decodeRealm, encodeRealm, type RealmRow } from "./realmrow.ts";
 import { spillTake } from "../btree/spill.ts";
 import { labelKey, readLabel } from "./tabkey.ts";

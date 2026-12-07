@@ -2,7 +2,10 @@
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { putU32, readU32 } from "../../shared/blockpile/btree/bytes.ts";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import {
+  type PageSeal,
+  plainSeal,
+} from "../../shared/blockpile/btree/pageseal.ts";
 import {
   pageBytes,
   type PageIO,
@@ -41,18 +44,16 @@ class MemIO implements PageIO {
   close(): void {}
 }
 
-// XorSeal flips each byte with the page id. Opening it again restores the page.
-class XorSeal extends PageSeal {
-  // seal masks plain. The cache buffer is not the stored buffer.
-  override seal(id: number, plain: Uint8Array): ValStat<Uint8Array> {
+// xorSeal flips each byte with the page id. Opening it again restores the page.
+const xorSeal: PageSeal = {
+  plainBytes: pageBytes,
+  seal(id, plain) {
     return mask(id, plain);
-  }
-
-  // open undoes seal.
-  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+  },
+  open(id, stored) {
     return mask(id, stored);
-  }
-}
+  },
+};
 
 // mask xors each byte with the page id.
 function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
@@ -65,7 +66,7 @@ function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
 
 Deno.test("flush stores sealed pages and open restores them", async () => {
   const io = new MemIO();
-  const seal = new XorSeal();
+  const seal = xorSeal;
   const [pager, st] = await Pager.open(io, seal);
   if (st !== Status.Success) throw new Error("pager");
   const id = pager.alloc();
@@ -78,7 +79,7 @@ Deno.test("flush stores sealed pages and open restores them", async () => {
   assertEquals(page[0], 7);
   pager.close();
 
-  const [bare, bst] = await Pager.open(io, new PageSeal());
+  const [bare, bst] = await Pager.open(io, plainSeal);
   assertEquals(bst, Status.InvalidMessage);
   bare?.close();
 
@@ -95,7 +96,7 @@ Deno.test("flush stores sealed pages and open restores them", async () => {
 
 Deno.test("place unseals an at-rest page into the cache", async () => {
   const io = new MemIO();
-  const seal = new XorSeal();
+  const seal = xorSeal;
   const [pager, st] = await Pager.open(io, seal);
   if (st !== Status.Success) throw new Error("pager");
   assertEquals(await pager.flush(), Status.Success);
@@ -141,7 +142,7 @@ class ViewIO implements PageIO {
 }
 
 Deno.test("plaintext seal returns the same buffer", async () => {
-  const seal = new PageSeal();
+  const seal = plainSeal;
   const buf = new Uint8Array(pageBytes);
   buf[0] = 9;
   const [sealed, sst] = seal.seal(3, buf);
@@ -153,7 +154,7 @@ Deno.test("plaintext seal returns the same buffer", async () => {
 });
 
 Deno.test("place does not keep the caller's buffer", async () => {
-  const [pager, st] = await Pager.open(new MemIO(), new PageSeal());
+  const [pager, st] = await Pager.open(new MemIO(), plainSeal);
   if (st !== Status.Success || pager === undefined) throw new Error("pager");
   const stored = new Uint8Array(pageBytes);
   putU32(stored, 0, pageMagic);
@@ -169,7 +170,7 @@ Deno.test("place does not keep the caller's buffer", async () => {
 
 Deno.test("a view read is the cache slot after flush", async () => {
   const io = new ViewIO();
-  const [pager, st] = await Pager.open(io, new PageSeal());
+  const [pager, st] = await Pager.open(io, plainSeal);
   if (st !== Status.Success || pager === undefined) throw new Error("pager");
   const id = pager.alloc();
   const [page, pst] = await pager.page(id);
@@ -183,7 +184,7 @@ Deno.test("a view read is the cache slot after flush", async () => {
   assertEquals(got === undefined ? 0 : got[0], 11);
   pager.close();
 
-  const [again, ast] = await Pager.open(io, new PageSeal());
+  const [again, ast] = await Pager.open(io, plainSeal);
   if (ast !== Status.Success || again === undefined) throw new Error("open");
   const [back, bst] = await again.page(id);
   assertEquals(bst, Status.Success);

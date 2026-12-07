@@ -15,7 +15,7 @@ export function init(
 ): void {
   page.fill(0);
   page[0] = kind;
-  putU16(page, 4, pageBytes);
+  putU16(page, 4, page.byteLength);
   putU32(page, 8, side);
   putU32(page, 12, prev);
 }
@@ -204,7 +204,7 @@ export function compact(page: Uint8Array): void {
   if (n > offs.length) return;
 
   // Copy live cells to the end of scratch.
-  let lo = pageBytes;
+  let lo = page.byteLength;
   for (let i = n - 1; i >= 0; i--) {
     const off = slotAt(page, i);
     const sz = 4 + readU16(page, off) + readU16(page, off + 2);
@@ -225,7 +225,7 @@ export function compact(page: Uint8Array): void {
   for (let i = 0; i < n; i++) {
     putU16(page, headBytes + 2 * i, offs[i] ?? 0);
   }
-  if (lo < pageBytes) page.set(scratch.subarray(lo), lo);
+  if (lo < page.byteLength) page.set(scratch.subarray(lo, page.byteLength), lo);
   putU16(page, 4, lo);
 
   // Drop the copied cells so scratch does not keep them.

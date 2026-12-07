@@ -7,7 +7,7 @@ import {
   type Ring,
   type RingEntry,
 } from "../../shared/blockpile/dbs/accounts";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal";
+import { plainSeal } from "../../shared/blockpile/btree/pageseal";
 import { Status } from "../../shared/consts";
 import { asChildKey, Purpose } from "../../shared/crypto/derivation";
 import { asSealedMasterKey } from "../../shared/seed";
@@ -65,7 +65,7 @@ class TreeAcctIO implements AcctIO {
   readonly slot: Slot<Accounts>;
 
   // constructor opens the pager on db. seal leaves pages unchanged.
-  constructor(private db: IDBDatabase, private seal = new PageSeal()) {
+  constructor(private db: IDBDatabase, private seal = plainSeal) {
     this.slot = new Slot(
       pageStore,
       acctGenOff,

@@ -24,7 +24,7 @@ import {
   sideOf,
   valAt,
 } from "./btreenode.ts";
-import { pageBytes, Pager } from "./pager.ts";
+import { Pager } from "./pager.ts";
 
 // kindLeaf is a page of keys and values. kindBranch is a page of separators.
 const kindLeaf = 1;
@@ -33,8 +33,10 @@ const kindBranch = 2;
 // maxKey is the longest key, in bytes.
 const maxKey = 1024;
 
-// usable is the bytes a node's cells may occupy.
-const usable = pageBytes - headBytes;
+// usableOf is the bytes a node's cells may occupy.
+function usableOf(page: Uint8Array): number {
+  return page.byteLength - headBytes;
+}
 
 // Split is a separator pushed to the parent, and the new right page.
 type Split = { sep: Uint8Array; right: number };
@@ -109,7 +111,9 @@ export class Btree {
     edge = false,
   ): Promise<Status> {
     if (key.byteLength > maxKey) return Status.VarLimitExceeded;
-    if (cellGap(key, val) > usable) return Status.VarLimitExceeded;
+    if (cellGap(key, val) > this.#pager.plainBytes - headBytes) {
+      return Status.VarLimitExceeded;
+    }
     const [ups, st] = await this.#ins(this.#root, key, val, edge);
     if (st !== Status.Success) return st;
     return this.#lift(ups);
@@ -511,9 +515,9 @@ export class Btree {
     const left = usedGap(page, 0, mid);
     const right = usedGap(page, mid + 1, n);
     if (cmp(sep, keyAt(page, mid)) < 0) {
-      return left + need <= usable && right <= usable;
+      return left + need <= usableOf(page) && right <= usableOf(page);
     }
-    return left <= usable && right + need <= usable;
+    return left <= usableOf(page) && right + need <= usableOf(page);
   }
 
   // pushSep splits this branch at up. The new separator is the one pushed up.
@@ -624,19 +628,21 @@ export class Btree {
     if (at < 0 || at > n) return false;
     const left = usedGap(page, 0, at);
     const right = usedGap(page, at, n);
-    if (at === n) return need <= usable && left <= usable;
+    const fit = usableOf(page);
+    if (at === n) return need <= fit && left <= fit;
     if (cmp(key, keyAt(page, at)) < 0) {
-      return left + need <= usable && right <= usable;
+      return left + need <= fit && right <= fit;
     }
-    return left <= usable && right + need <= usable;
+    return left <= fit && right + need <= fit;
   }
 
   // rightRoom reports whether key and the keys from slot fit on the right.
   #rightRoom(page: Uint8Array, slot: number, need: number): boolean {
     const n = nOf(page);
     if (slot < 0 || slot > n) return false;
-    return usedGap(page, 0, slot) <= usable &&
-      usedGap(page, slot, n) + need <= usable;
+    const fit = usableOf(page);
+    return usedGap(page, 0, slot) <= fit &&
+      usedGap(page, slot, n) + need <= fit;
   }
 
   // seek finds the leaf and slot of the first key >= probe.

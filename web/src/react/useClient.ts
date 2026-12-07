@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { openEntDB } from "../entdb/cached";
-import { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { entStateManager } from "../entdb/entdb";
 import { openDiplomaticClient } from "../openClient";
 import { Clock, IClock } from "../shared/clock";
@@ -172,14 +171,23 @@ export function useClient(opts: UseClientOptions = {}) {
     let dispose: (() => void) | undefined;
 
     (async () => {
-      const entDB = await openEntDB({
-        seal: new PageSeal(),
-        optimistic,
-        verbose,
-        persist: !useWorker,
-      });
-      if (cancelled) return;
-      const entMgr = entStateManager(entDB);
+      // The ent database opens only once this hook has an enclave.
+      let entDB: IEntDB | undefined;
+      let entMgr: IStateManager = nullStateManager;
+      if (seed !== undefined) {
+        const [seal, pst] = await seed.pageSeal("ents");
+        if (pst !== Status.Success || seal === undefined) {
+          throw new Error(`pageSeal ${Status[pst]}`);
+        }
+        entDB = await openEntDB({
+          seal,
+          optimistic,
+          verbose,
+          persist: !useWorker,
+        });
+        if (cancelled) return;
+        entMgr = entStateManager(entDB);
+      }
 
       // Narrow so worker+store cannot be passed together (mirrors options union).
       const opened = useWorker
@@ -203,6 +211,7 @@ export function useClient(opts: UseClientOptions = {}) {
       }
       dispose = opened.dispose;
       const { client, mode } = opened;
+      client.attachState(entMgr);
 
       if (seed) {
         const sst = await client.setSeed(seed);

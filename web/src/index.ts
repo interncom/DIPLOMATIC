@@ -38,7 +38,7 @@ import {
   htob,
 } from "./shared/binary";
 import { Clock } from "./shared/clock";
-import { PageSeal } from "./shared/blockpile/btree/pageseal";
+import { type PageSeal, plainSeal } from "./shared/blockpile/btree/pageseal";
 import { Decoder, Encoder } from "./shared/codec";
 import { eidCodec, genSingletonEID } from "./shared/codecs/eid";
 import { encodeEnt, entCodec } from "./shared/codecs/ent";
@@ -244,8 +244,9 @@ export {
   openEntDB,
   openIDBStore,
   openTreeEntDB,
-  PageSeal,
+  type PageSeal,
   PasskeySeedStore,
+  plainSeal,
   prfCapable,
   PrfSeedStore,
   Purpose,

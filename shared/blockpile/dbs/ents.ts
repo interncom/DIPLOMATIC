@@ -9,14 +9,16 @@ import { putBE, putU32, readBE, readTime, readU32 } from "../btree/bytes.ts";
 import { Btree } from "../btree/btree.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
-import { openDb, pageBytes, type PageIO, Pager } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import { openDb, type PageIO, Pager } from "../btree/pager.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 
 // metaGenOff is the commit count, after the roots and the next row id.
 export const metaGenOff = 20;
 
 // rowMax is the longest ent record a leaf can hold. The row key is four bytes.
-const rowMax = pageBytes - headBytes - 10;
+function rowMax(pager: Pager): number {
+  return pager.plainBytes - headBytes - 10;
+}
 
 // idKey is a row-id key owned by one call. A shared buffer changes during an await.
 function idKey(rowId: number): Uint8Array {
@@ -130,7 +132,7 @@ export class Ents {
   async put(row: IEntRecord): Promise<Status> {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
-    if (raw.byteLength > rowMax) return Status.VarLimitExceeded;
+    if (raw.byteLength > rowMax(this.pager)) return Status.VarLimitExceeded;
     const fst = this.#fits(row);
     if (fst !== Status.Success) return fst;
     const [idRaw, ist] = await this.eid.get(row.eid);

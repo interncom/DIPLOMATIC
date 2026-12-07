@@ -3,7 +3,10 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { Accounts, type AcctRow } from "../../shared/blockpile/dbs/accounts.ts";
 import { type PageIO } from "../../shared/blockpile/btree/pager.ts";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import {
+  type PageSeal,
+  plainSeal,
+} from "../../shared/blockpile/btree/pageseal.ts";
 import { Dns } from "../../shared/blockpile/dbs/dns.ts";
 import { type DnRow } from "../../shared/blockpile/dbs/dnrow.ts";
 import { Hosts } from "../../shared/blockpile/dbs/hosts.ts";
@@ -23,7 +26,7 @@ import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
 // plain leaves pages unchanged.
-const plain = new PageSeal();
+const plain = plainSeal;
 
 // MemIO keeps the pager file in a buffer.
 class MemIO implements PageIO {

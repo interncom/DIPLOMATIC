@@ -257,9 +257,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     this.#account.realms = await this.store.realms.list();
   }
 
+  // attachState points apply and refresh at state.
+  attachState(state: IStateManager): void {
+    this.state = state;
+  }
+
   // Binds the protocol database, then records the open account.
   async #open(label: string, enclave: Enclave): Promise<Status> {
-    const bst = await this.store.bind(label);
+    const bst = await this.store.bind(label, enclave);
     if (bst !== Status.Success) return bst;
     this.#account = {
       label,

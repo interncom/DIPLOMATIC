@@ -6,7 +6,7 @@ import { PageIDB } from "../src/entdb/pages";
 import { openTreeEntDB, TreeEntDB } from "../src/entdb/tree";
 import { bytesEqual } from "../src/shared/binary";
 import { pageBytes, type PageIO } from "../src/shared/blockpile/btree/pager";
-import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { plainSeal, type PageSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Ents } from "../src/shared/blockpile/dbs/ents";
 import { checksumEntRevs } from "../src/shared/checksum";
 import { type IEntRecord } from "../src/shared/codecs/ent";
@@ -15,7 +15,7 @@ import { Status } from "../src/shared/consts";
 import type { EntityID, IEntRev, IOp } from "../src/shared/types";
 import { err, ok, type ValStat } from "../src/shared/valstat";
 
-const plain = new PageSeal();
+const plain = plainSeal;
 
 class MemIO implements PageIO {
   buf = new Uint8Array(0);
@@ -46,18 +46,16 @@ class MemIO implements PageIO {
   close(): void {}
 }
 
-// XorSeal flips each stored byte. Raw page 0 is not a plaintext header.
-class XorSeal extends PageSeal {
-  // seal masks plain. The cache buffer is not the stored buffer.
-  override seal(id: number, plain: Uint8Array): ValStat<Uint8Array> {
+// xorSeal flips each stored byte. Raw page 0 is not a plaintext header.
+const xorSeal: PageSeal = {
+  plainBytes: pageBytes,
+  seal(id, plain) {
     return mask(id, plain);
-  }
-
-  // open undoes seal.
-  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
+  },
+  open(id, stored) {
     return mask(id, stored);
-  }
-}
+  },
+};
 
 // mask xors each byte with the page id.
 function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
@@ -68,15 +66,20 @@ function mask(id: number, src: Uint8Array): ValStat<Uint8Array> {
   return ok(out);
 }
 
-// GateSeal fails open while failOpen is set. seal still stores plaintext.
-class GateSeal extends PageSeal {
-  failOpen = false;
-
-  // open returns DecryptionError while failOpen is set.
-  override open(id: number, stored: Uint8Array): ValStat<Uint8Array> {
-    if (this.failOpen) return err(Status.DecryptionError);
-    return super.open(id, stored);
-  }
+// gateSeal fails open while failOpen is set. seal still stores plaintext.
+function gateSeal(): PageSeal & { failOpen: boolean } {
+  const gate: PageSeal & { failOpen: boolean } = {
+    failOpen: false,
+    plainBytes: pageBytes,
+    seal(id, plain) {
+      return plainSeal.seal(id, plain);
+    },
+    open(id, stored) {
+      if (gate.failOpen) return err(Status.DecryptionError);
+      return plainSeal.open(id, stored);
+    },
+  };
+  return gate;
 }
 
 function eidOf(n: number): EntityID {
@@ -593,7 +596,7 @@ describe("TreeEntDB apply", () => {
   });
 
   test("a failed reopen after rollback stays failed", async () => {
-    const seal = new GateSeal();
+    const seal = gateSeal();
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), seal);
     expect(st).toBe(Status.Success);
@@ -1030,7 +1033,7 @@ describe("TreeEntDB peer image", () => {
   });
 
   test("a cipher seal still commits and installs peer pages", async () => {
-    const seal = new XorSeal();
+    const seal = xorSeal;
     const idb = fakePageDb([]);
     const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), seal);
     const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), seal);

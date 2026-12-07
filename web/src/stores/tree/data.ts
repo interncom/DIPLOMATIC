@@ -17,7 +17,7 @@ import {
   type MsgHit,
   type MsgRow,
 } from "../../shared/blockpile/dbs/msgrow";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal";
+import type { PageSeal } from "../../shared/blockpile/btree/pageseal";
 import { Realms } from "../../shared/blockpile/dbs/realms";
 import type { RealmRow } from "../../shared/blockpile/dbs/realmrow";
 import { Seqs } from "../../shared/blockpile/dbs/seqs";
@@ -70,11 +70,38 @@ const storeUps = "ups";
 const storeDns = "dns";
 const storeRealms = "realms";
 const storeMark = "mark";
+
+// PagerSeals is one PageSeal per protocol file.
+export type PagerSeals = {
+  msgs: PageSeal;
+  hosts: PageSeal;
+  seqs: PageSeal;
+  ups: PageSeal;
+  dns: PageSeal;
+  realms: PageSeal;
+};
+
+// sealsOf uses one seal for every file, or the seals it was given.
+function sealsOf(seal: PageSeal | PagerSeals): PagerSeals {
+  if ("open" in seal) {
+    return {
+      msgs: seal,
+      hosts: seal,
+      seqs: seal,
+      ups: seal,
+      dns: seal,
+      realms: seal,
+    };
+  }
+  return seal;
+}
 // copiedKey is the archive-copy record. It is written after the last batch.
 const copiedKey = "msgs";
 
 // DataTree is the six protocol pagers for one account.
 export class DataTree {
+  // walk is the pager walk in progress. The next one waits for it.
+  #walk: Promise<void> = Promise.resolve();
   readonly name: string;
   readonly hosts: IHostStore<URL>;
   readonly uploads: IUploadQueue;
@@ -92,50 +119,51 @@ export class DataTree {
   constructor(
     private db: IDBDatabase,
     crypto: ICrypto,
-    private seal: PageSeal,
+    seal: PageSeal | PagerSeals,
   ) {
+    const seals = sealsOf(seal);
     this.name = db.name;
     this.msgs = new PageSlot(
       storeMsgs,
       msgGenOff,
       (io, seal) => Msgs.create(io, seal),
       (io, seal) => Msgs.open(io, seal),
-      seal,
+      seals.msgs,
     );
     this.hostRows = new Slot(
       storeHosts,
       fileGenOff,
       (io, seal) => Hosts.create(io, seal),
       (io, seal) => Hosts.open(io, seal),
-      seal,
+      seals.hosts,
     );
     this.seqs = new Slot(
       storeSeqs,
       fileGenOff,
       (io, seal) => Seqs.create(io, seal),
       (io, seal) => Seqs.open(io, seal),
-      seal,
+      seals.seqs,
     );
     this.ups = new Slot(
       storeUps,
       fileGenOff,
       (io, seal) => Ups.create(io, seal),
       (io, seal) => Ups.open(io, seal),
-      seal,
+      seals.ups,
     );
     this.dns = new Slot(
       storeDns,
       fileGenOff,
       (io, seal) => Dns.create(io, seal),
       (io, seal) => Dns.open(io, seal),
-      seal,
+      seals.dns,
     );
     this.realmRows = new Slot(
       storeRealms,
       fileGenOff,
       (io, seal) => Realms.create(io, seal),
       (io, seal) => Realms.open(io, seal),
-      seal,
+      seals.realms,
     );
     this.hosts = new TreeHosts(this);
     this.uploads = new TreeUps(this);
@@ -149,7 +177,10 @@ export class DataTree {
     slots: readonly Held[],
     body: () => Promise<ValStat<T>>,
   ): Promise<ValStat<T>> {
-    return txn(this.db, slots, "readonly", this.seal, false, body);
+    const seal = slots[0]?.seal ?? this.msgs.seal;
+    return this.#after(() =>
+      txn(this.db, slots, "readonly", seal, false, body)
+    );
   }
 
   // write runs body and flushes those pagers in one transaction.
@@ -157,19 +188,32 @@ export class DataTree {
     slots: readonly Held[],
     body: () => Promise<Status>,
   ): Promise<Status> {
-    const [, st] = await txn(
-      this.db,
-      slots,
-      "readwrite",
-      this.seal,
-      true,
-      async () => {
-        const mst = await body();
-        if (mst !== Status.Success) return err(mst);
-        return ok(0);
-      },
+    const seal = slots[0]?.seal ?? this.msgs.seal;
+    const [, st] = await this.#after(() =>
+      txn(
+        this.db,
+        slots,
+        "readwrite",
+        seal,
+        true,
+        async () => {
+          const mst = await body();
+          if (mst !== Status.Success) return err(mst);
+          return ok(0);
+        },
+      )
     );
     return st;
+  }
+
+  // after runs job once the pager walk already in progress has finished.
+  #after<T>(job: () => Promise<T>): Promise<T> {
+    const prev = this.#walk;
+    const run = prev.then(job, job);
+
+    // A failed walk still lets the next one start.
+    this.#walk = run.then(() => {}, () => {});
+    return run;
   }
 
   // msgsDone reports whether the archive copy has finished.
@@ -219,7 +263,7 @@ export class DataTree {
 export async function openDataTree(
   name: string,
   crypto: ICrypto,
-  seal: PageSeal,
+  seal: PageSeal | PagerSeals,
 ): Promise<ValStat<DataTree>> {
   if (typeof indexedDB === "undefined") return err(Status.DatabaseClosed);
   try {

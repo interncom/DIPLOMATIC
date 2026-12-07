@@ -43,6 +43,7 @@ import type { BundleHost } from "../codecs/bundleHost.ts";
 import type { IKDM } from "../codecs/kdm.ts";
 import type { MasterSeed, SealedMasterKey } from "../seed.ts";
 import type { ValStat } from "../valstat.ts";
+import type { PageSeal } from "../blockpile/btree/pageseal.ts";
 import type { PDK } from "./derivation.ts";
 import type { DHKEReq, DHKEResp } from "./pairing.ts";
 import type {
@@ -82,12 +83,15 @@ import { sealPRF, unsealPRF } from "./prf.ts";
 import { deriveHostRLM, deriveRealmID, deriveRealmKey } from "./realms.ts";
 import { BagManager } from "./bagman.ts";
 import { bytesEqual } from "./binary.ts";
+import { openPage, pagePlain, sealPage } from "./page.ts";
 
 // bun --define DIP_CLI_DUMP=true to enable dumpToTTY (hexdump.ts). Absent or
 // false → NotImplemented; web/worker/pkg-cli define false so the write is DCE'd.
 declare const DIP_CLI_DUMP: boolean | undefined;
 
 const BIND_TAG_LEN = 32;
+// pageFileMaxLen is the longest pager file name, in UTF-8 bytes.
+const pageFileMaxLen = 64;
 /** Minimum PRF IKM length accepted when deriving the seal KEK. */
 const SEAL_PRF_MIN_LEN = 16;
 /** Minimum musec length (Mandatory User-Space Entropy Contribution). */
@@ -231,6 +235,37 @@ class InnerEnclave {
   ): Promise<ValStat<PDK["Fingerprint"]>> {
     const purpose = Purpose.Fingerprint;
     return await deriveKey({ parent: this.#seed, purpose, kdm });
+  }
+
+  // pageSeal returns the bag secretbox for one pager file.
+  async pageSeal(file: string): Promise<ValStat<PageSeal>> {
+    if (file.length === 0) return err(Status.InvalidParam);
+    const name = new TextEncoder().encode(file);
+    if (name.byteLength > pageFileMaxLen) return err(Status.InvalidParam);
+
+    // Index 0 is the cipher key. The file name is the label.
+    const purpose = Purpose.Page;
+    const [key, st] = await deriveKey({
+      parent: this.#seed,
+      purpose,
+      kdm: { label: file, index: 0 },
+    });
+    if (st !== Status.Success) return err(st);
+    if (key.byteLength !== hashBytes) {
+      key.fill(0);
+      return err(Status.InvalidParam);
+    }
+
+    // key stays. Reading process memory finds it. Only an HSM avoids that.
+    return ok({
+      plainBytes: pagePlain,
+      seal(id, plain) {
+        return sealPage(key, id, plain);
+      },
+      open(id, stored) {
+        return openPage(key, id, stored);
+      },
+    });
   }
 
   // Bind-tag child keyed by credId. Not a global fingerprint.
@@ -635,6 +670,11 @@ class OuterEnclave {
     kdm: Uint8Array | IKDM = nullKDM,
   ): Promise<ValStat<PDK["Fingerprint"]>> {
     return this.#inner.fingerprint(kdm);
+  }
+
+  // pageSeal returns the bag secretbox for one pager file.
+  async pageSeal(file: string): Promise<ValStat<PageSeal>> {
+    return this.#inner.pageSeal(file);
   }
 }
 

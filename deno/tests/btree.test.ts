@@ -20,14 +20,14 @@ import {
   PageIO,
   Pager,
 } from "../../shared/blockpile/btree/pager.ts";
-import { PageSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { plainSeal } from "../../shared/blockpile/btree/pageseal.ts";
 import { Ents, metaGenOff } from "../../shared/blockpile/dbs/ents.ts";
 import { Status } from "../../shared/consts.ts";
 import { EntityID } from "../../shared/types.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 
 // plain leaves pages unchanged. Tests pass it so the seal is a choice.
-const plain = new PageSeal();
+const plain = plainSeal;
 
 // kindLeaf is the header byte of a leaf. kindBranch is a branch.
 const kindLeaf = 1;

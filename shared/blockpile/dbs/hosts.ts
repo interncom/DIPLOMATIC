@@ -5,7 +5,7 @@ import { err, ok, ValStat } from "../../valstat.ts";
 import { BtreeFile, getCell, putCell } from "../btree/btreefile.ts";
 import { decodeHost, encodeHost, type HostRow } from "./hostrow.ts";
 import { openDb, type PageIO, Pager } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import { spillTake } from "../btree/spill.ts";
 import { labelKey, readLabel } from "./tabkey.ts";
 

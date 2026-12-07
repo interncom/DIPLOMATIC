@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { PageIDB } from "../src/entdb/pages";
 import { bytesEqual } from "../src/shared/binary";
 import { pageBytes, type PageIO } from "../src/shared/blockpile/btree/pager";
-import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { plainSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Msgs } from "../src/shared/blockpile/dbs/msgs";
 import { apldPending, type MsgRow } from "../src/shared/blockpile/dbs/msgrow";
 import { hashBytes, Status } from "../src/shared/consts";
@@ -163,7 +163,7 @@ function msg(n: number, bytes: Uint8Array): MsgRow {
 
 // create opens an empty protocol pager on io.
 async function create(io: MemIO): Promise<Msgs> {
-  const [msgs, st] = await Msgs.create(io, new PageSeal());
+  const [msgs, st] = await Msgs.create(io, plainSeal);
   if (st !== Status.Success || msgs === undefined) throw new Error("msgs");
   return msgs;
 }
@@ -187,7 +187,7 @@ async function load(idb: PageIDB): Promise<Msgs> {
   if (st !== Status.Success || buf === undefined) throw new Error("read");
   const io = new MemIO();
   io.buf = buf;
-  const [msgs, tst] = await Msgs.open(io, new PageSeal());
+  const [msgs, tst] = await Msgs.open(io, plainSeal);
   if (tst !== Status.Success || msgs === undefined) throw new Error("open");
   return msgs;
 }

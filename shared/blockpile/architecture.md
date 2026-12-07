@@ -9,21 +9,34 @@ no ent bytes.
 
 ## Pager
 
-`Pager` caches fixed 4096-byte pages. `release` drops a clean page other than
-page 0. A file that never releases keeps every page it has read. The cache is
-plaintext. Bytes in `PageIO` are the at-rest image. `PageSeal` is the only
-conversion between them: `flush` seals each dirty page before `write`, and
+`Pager` caches fixed-size pages. `release` drops a clean page other than page 0.
+A file that never releases keeps every page it has read. The cache is plaintext.
+Bytes in `PageIO` are the at-rest image and stay `pageBytes`. `PageSeal` is the
+only conversion between them: `flush` seals each dirty page before `write`, and
 `open`, `page`, and `place` unseal on the way into the cache. Every database
 `create` and `open` takes a `PageSeal` and passes it to the pager. The caller
-chooses it. The plaintext seal returns the buffer it was given. A cipher returns
-a new one. A read that is a view of the image becomes the cache slot, so that
-page is not copied again. Page 0 is the file header: little-endian magic
-`0x72676170` (`pagr`), a u32 page count, caller meta, then the freelist head.
-That head is a page id, or 0 when no page is free. `alloc` reuses the chain
-before it appends, and stores the new page count in the header. A free page
-stores the next free id in its first u32. `flush` writes each dirty page and
-syncs. Those ids stay dirty until the sync succeeds. A page id is its index.
-Page 0 is the header, so it is never a tree node.
+chooses it. The plaintext seal returns the buffer it was given, and that cache
+page is `pageBytes`. A cipher returns a new buffer. A read that is a view of the
+image becomes the cache slot, so that page is not copied again.
+`Enclave.pageSeal(file)` is the bag secretbox, XSalsa20-Poly1305, for that file.
+The purpose is `diplomatic.page.v1`, index 0 is the cipher key, and the file
+name is the KDM label. `pageSeal` returns `{ seal, open, plainBytes }`. `seal`
+and `open` close over the key. Each seal draws a fresh 24-byte nonce. The stored
+page is that nonce, the ciphertext, and the 16-byte Poly1305 tag, and it is
+still `pageBytes`. The cache page is shorter by those bytes so the ciphertext
+fits. A stored page does not begin with the `pagr` magic. A flipped byte fails
+the tag, and `open` returns `DecryptionError`. The catalog stays plaintext
+because it opens before the seed exists. Sealed files open after that seed
+exists. A client that already has plaintext pages wipes those tree databases and
+resyncs.
+
+Page 0 is the file header: little-endian magic `0x72676170` (`pagr`), a u32 page
+count, caller meta, then the freelist head. That head is a page id, or 0 when no
+page is free. `alloc` reuses the chain before it appends, and stores the new
+page count in the header. A free page stores the next free id in its first u32.
+`flush` writes each dirty page and syncs. Those ids stay dirty until the sync
+succeeds. A page id is its index. Page 0 is the header, so it is never a tree
+node.
 
 `Ents.flush` writes six little-endian u32s at the start of the meta region, then
 flushes:

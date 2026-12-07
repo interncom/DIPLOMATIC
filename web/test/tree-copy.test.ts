@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { btob64, btoh } from "../src/shared/binary";
 import { makeEID } from "../src/shared/codecs/eid";
 import crypto from "../src/crypto";
-import { PageSeal } from "../src/shared/blockpile/btree/pageseal";
+import { plainSeal } from "../src/shared/blockpile/btree/pageseal";
 import { Status } from "../src/shared/consts";
 import { copyFrom } from "../src/stores/tree/copy";
 import { DataTree } from "../src/stores/tree/data";
@@ -268,7 +268,7 @@ describe("copy into the tree", () => {
       realms: new Map([["inbox", { label: "inbox", index: 3, prior: [1] }]]),
       messages,
     });
-    const tree = new DataTree(pageDB("data-ab-tree"), crypto, new PageSeal());
+    const tree = new DataTree(pageDB("data-ab-tree"), crypto, plainSeal);
     expect(await copyFrom(tree, old)).toBe(Status.Success);
     expect(await tree.hosts.hasSeqs("h")).toBe(true);
     expect((await tree.hosts.get("h"))?.lastSeq).toBe(0);
@@ -313,7 +313,7 @@ describe("copy into the tree", () => {
     ]);
     const old = rowDB({ messages });
     const db = pageDB("data-ab-tree");
-    const tree = new DataTree(db, crypto, new PageSeal());
+    const tree = new DataTree(db, crypto, plainSeal);
     expect(await copyFrom(tree, old)).toBe(Status.Success);
     expect(await tree.messages.count()).toBe(1);
     const later = await crypto.blake3(Uint8Array.of(7));
@@ -349,7 +349,7 @@ describe("copy into the tree", () => {
       }],
     ]);
     const old = rowDB({ messages });
-    const tree = new DataTree(pageDB("data-ab-tree"), crypto, new PageSeal());
+    const tree = new DataTree(pageDB("data-ab-tree"), crypto, plainSeal);
     expect(await copyFrom(tree, old)).toBe(Status.InvalidMessage);
     expect(await tree.messages.count()).toBe(0);
     expect(await tree.msgsDone()).toBe(false);

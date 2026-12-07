@@ -292,8 +292,13 @@ export class WorkerClient implements IClient<URL> {
    */
   private async hydrateStateFromStore(store: IStore<URL>): Promise<void> {
     await this.loadSession(false, []);
-    const numUploads = await store.uploads.count();
-    const numDownloads = await store.downloads.count();
+    // Queues are sealed. Counts stay zero until the account is open.
+    let numUploads = 0;
+    let numDownloads = 0;
+    if (this.local.selected() !== undefined) {
+      numUploads = await store.uploads.count();
+      numDownloads = await store.downloads.count();
+    }
     this.cachedXferState = {
       numUploads,
       numDownloads,
@@ -309,7 +314,8 @@ export class WorkerClient implements IClient<URL> {
     connectedHosts?: string[],
   ): Promise<void> {
     const enclave = this.local.selected()?.enclave;
-    const hosts = await this.store.hosts.list();
+    // Hosts are sealed. They cannot be listed until the account is open.
+    const hosts = enclave === undefined ? [] : await this.store.hosts.list();
     this.cachedClientState = {
       hasSeed: enclave !== undefined,
       hasHost: Array.from(hosts).length > 0,
@@ -529,6 +535,12 @@ export class WorkerClient implements IClient<URL> {
       label: host.label,
       idx: host.idx ?? 0,
     };
+  }
+
+  // attachState points apply and refresh at state.
+  attachState(state: IStateManager): void {
+    this.state = state;
+    this.local.attachState(state);
   }
 
   /**

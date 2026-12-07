@@ -5,7 +5,7 @@ import { err, ok, ValStat } from "../../valstat.ts";
 import { BtreeFile, countAll, dropPre } from "../btree/btreefile.ts";
 import { emptyVal } from "./indexes.ts";
 import { openDb, type PageIO } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import { labelKey, upKey } from "./tabkey.ts";
 
 // Ups queues message hashes per host. The value is empty.

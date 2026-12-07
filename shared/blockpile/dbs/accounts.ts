@@ -8,7 +8,7 @@ import { putU32, readU32 } from "../btree/bytes.ts";
 import { Btree } from "../btree/btree.ts";
 import { textPrefix } from "./indexes.ts";
 import { openDb, type PageIO, Pager } from "../btree/pager.ts";
-import { PageSeal } from "../btree/pageseal.ts";
+import type { PageSeal } from "../btree/pageseal.ts";
 import { spillPut, spillTake } from "../btree/spill.ts";
 
 // acctRootOff is the accounts tree root.

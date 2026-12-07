@@ -6,7 +6,7 @@ import { IEntRecord } from "../../../shared/codecs/ent.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";
 import { ValStat } from "../../../shared/valstat.ts";
-import { PageSeal } from "../../../shared/blockpile/btree/pageseal.ts";
+import { plainSeal } from "../../../shared/blockpile/btree/pageseal.ts";
 import { Ents } from "../../../shared/blockpile/dbs/ents.ts";
 import { openPageFile } from "../../src/storage/pagefile.ts";
 
@@ -191,13 +191,13 @@ function buildSql(): void {
 // createTree creates an empty Ents.
 async function createTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await Ents.create(io, new PageSeal()), "tree");
+  return take(await Ents.create(io, plainSeal), "tree");
 }
 
 // openTree opens the Ents written by buildTree.
 async function openTree(): Promise<Ents> {
   const io = take(openPageFile(treePath), "tree");
-  return take(await Ents.open(io, new PageSeal()), "tree");
+  return take(await Ents.open(io, plainSeal), "tree");
 }
 
 // buildTree writes the fixture, including the tombstone at index 2.

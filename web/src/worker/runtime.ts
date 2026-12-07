@@ -4,7 +4,6 @@
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
-import { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { TreeEntDB } from "../entdb/tree";
 import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";
@@ -47,6 +46,12 @@ export class WorkerRuntime {
   private seedWait: Promise<void>;
   private resolveSeed: (() => void) | undefined;
   private rejectSeed: ((e: Error) => void) | undefined;
+  // armed is resolved once setSeed has built the enclave.
+  private armed: Promise<void>;
+  private resolveArmed: (() => void) | undefined;
+  private rejectArmed: ((e: Error) => void) | undefined;
+  private arming = false;
+  private seeded: Enclave | undefined;
 
   constructor(post: PostFn) {
     this.post = post;
@@ -58,8 +63,43 @@ export class WorkerRuntime {
       this.resolveSeed = resolve;
       this.rejectSeed = reject;
     });
+    this.armed = new Promise<void>((resolve, reject) => {
+      this.resolveArmed = resolve;
+      this.rejectArmed = reject;
+    });
     // A failed setSeed rejects seedWait. Nothing may be awaiting it yet.
     void this.seedWait.catch(() => {});
+    void this.armed.catch(() => {});
+  }
+
+  // arm builds the enclave before bind opens the databases.
+  private async arm(cmd: { seed: Uint8Array }): Promise<void> {
+    if (this.arming) {
+      cmd.seed.fill(0);
+      return;
+    }
+    this.arming = true;
+    try {
+      const [enclave, st] = Enclave.fromBytes(cmd.seed);
+      cmd.seed.fill(0);
+      if (st !== Status.Success) throw new WorkerStatusError(st);
+      if (enclave === undefined) {
+        throw new WorkerStatusError(Status.MissingSeed);
+      }
+      this.seeded = enclave;
+      const done = this.resolveArmed;
+      this.resolveArmed = undefined;
+      this.rejectArmed = undefined;
+      if (done) done();
+    } catch (e) {
+      cmd.seed.fill(0);
+      const rej = this.rejectArmed;
+      this.resolveArmed = undefined;
+      this.rejectArmed = undefined;
+      if (rej) rej(e instanceof Error ? e : new Error(String(e)));
+      this.failSeeded(e);
+      throw e;
+    }
   }
 
   // Opens the account databases named by the main thread. Does not open meta.
@@ -70,11 +110,20 @@ export class WorkerRuntime {
   }): Promise<void> {
     if (this.client !== undefined) return;
     try {
-      const store = await openBoundStore(crypto, cmd.data);
+      const enclave = this.seeded;
+      if (enclave === undefined) {
+        throw new WorkerStatusError(Status.MissingSeed);
+      }
+      const [seal, sst] = await enclave.pageSeal("ents");
+      if (sst !== Status.Success) throw new WorkerStatusError(sst);
+      if (seal === undefined) {
+        throw new WorkerStatusError(Status.InternalError);
+      }
+      const store = await openBoundStore(crypto, cmd.data, enclave);
       const entDB = await openEntDB({
         cache: false,
         name: cmd.ents,
-        seal: new PageSeal(),
+        seal,
       });
       const state = new StateManager(
         entDB.apply,
@@ -190,8 +239,11 @@ export class WorkerRuntime {
   }
 
   async handle(cmd: WorkerCmd): Promise<unknown> {
-    // bind opens the databases. Other cmds wait until that finishes.
+    // setSeed builds the enclave before bind opens those files.
+    if (cmd.op === "setSeed") await this.arm(cmd);
+    // bind opens the databases. It waits until the seals are armed.
     if (cmd.op === "bind") {
+      await this.armed;
       await this.bindStores(cmd);
       return undefined;
     }
@@ -202,19 +254,18 @@ export class WorkerRuntime {
     }
     const client = this.requireClient();
 
-    // adoptSeed opens the enclave. Failure rejects cmds waiting on seedWait.
+    // adoptSeed opens the account on the enclave arm already built.
     const adoptSeed = async () => {
-      if (cmd.op !== "setSeed") return undefined;
+      const enclave = this.seeded;
+      if (enclave === undefined) {
+        throw new WorkerStatusError(Status.MissingSeed);
+      }
       try {
-        const [enclave, st] = Enclave.fromBytes(cmd.seed);
-        cmd.seed.fill(0);
-        if (st !== Status.Success) throw new WorkerStatusError(st);
         const opened = await client.adopt(enclave, this.boundLabel);
         if (opened !== Status.Success) throw new WorkerStatusError(opened);
         this.markSeeded();
         return undefined;
       } catch (e) {
-        cmd.seed.fill(0);
         this.failSeeded(e);
         throw e;
       }

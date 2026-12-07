@@ -1,6 +1,5 @@
 // PageIDB stores one pager page per IndexedDB row.
 
-import { readU32 } from "../shared/blockpile/btree/bytes.ts";
 import { pageBytes } from "../shared/blockpile/btree/pager.ts";
 import { Status } from "../shared/consts";
 import { err, ok, type ValStat } from "../shared/valstat.ts";
@@ -29,8 +28,6 @@ export interface PageStore {
 
 // PageIDB is the IndexedDB page file. One transaction writes one commit.
 export class PageIDB implements PageStore {
-  #count = 0;
-
   // constructor wraps an open database.
   constructor(private db: IDBDatabase) {}
 
@@ -77,9 +74,7 @@ export class PageIDB implements PageStore {
         if (done) return;
         const cur = req.result;
         if (cur === null) {
-          const buf = packPages(pages);
-          this.#count = buf === undefined ? 0 : buf.byteLength / pageBytes;
-          finish(ok(buf));
+          finish(ok(packPages(pages)));
           return;
         }
         const page = pageOf(cur.key, cur.value, pages.length);
@@ -107,19 +102,15 @@ export class PageIDB implements PageStore {
     const req = tx.objectStore(pageStore).get(id);
     return new Promise((resolve) => {
       req.onerror = () => resolve(err(Status.DatabaseError));
-      req.onsuccess = () => resolve(this.#got(id, req.result));
+      req.onsuccess = () => resolve(this.#got(req.result));
     });
   }
 
   // got accepts one stored value. Undefined means the id is absent.
-  #got(id: number, value: unknown): ValStat<Uint8Array | undefined> {
+  #got(value: unknown): ValStat<Uint8Array | undefined> {
     if (value === undefined) return ok(undefined);
     const page = copyPage(value);
     if (page === undefined) return err(Status.InvalidMessage);
-    if (id === 0) {
-      const n = readU32(page, 4);
-      if (n >= 1) this.#count = n;
-    }
     return ok(page);
   }
 
@@ -197,8 +188,7 @@ export class PageIDB implements PageStore {
       return Promise.resolve(Status.DatabaseError);
     }
     const name = this.db.name || "ents";
-    const drop = count < this.#count ? this.#count - count : 0;
-    const total = pages.length + drop;
+    const total = pages.length;
     return new Promise((resolve) => {
       let done = false;
       const finish = (st: Status) => {
@@ -215,8 +205,10 @@ export class PageIDB implements PageStore {
         wrote += 1;
         logPages(name, wrote, total, false);
       };
+      const fail = () => {
+        failed = true;
+      };
       tx.oncomplete = () => {
-        if (!failed) this.#count = count;
         if (failed) console.info(`pages ${name}: failed`);
         else logPages(name, total, total, true);
         finish(failed ? Status.DatabaseError : Status.Success);
@@ -231,19 +223,36 @@ export class PageIDB implements PageStore {
         copy.set(page);
         const req = store.put(copy, id);
         req.onsuccess = step;
-        req.onerror = () => {
-          failed = true;
-        };
+        req.onerror = fail;
       }
-      for (let id = count; id < this.#count; id++) {
-        const req = store.delete(id);
-        req.onsuccess = step;
-        req.onerror = () => {
-          failed = true;
-        };
-      }
+
+      // Drop ids past the new length. A sealed page 0 does not tell it.
+      dropTail(store, count, fail);
     });
   }
+}
+
+// dropTail deletes every stored page id at or past count.
+function dropTail(
+  store: IDBObjectStore,
+  count: number,
+  fail: () => void,
+): void {
+  // A bare count is the lower bound for the test store. Browsers use a range.
+  const query = typeof IDBKeyRange === "undefined"
+    ? count
+    : IDBKeyRange.lowerBound(count);
+  const req = store.openCursor(query);
+  req.onerror = () => fail();
+  req.onsuccess = () => {
+    const cur = req.result;
+    if (cur === null) return;
+    const key = cur.key;
+    if (typeof key === "number" && key >= count) {
+      store.delete(key).onerror = () => fail();
+    }
+    cur.continue();
+  };
 }
 
 // logPages records one page-file write. committed means the transaction finished.

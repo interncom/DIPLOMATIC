@@ -197,9 +197,24 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
               });
               return { onerror: null };
             },
-            openCursor() {
+            openCursor(query?: number | { lower?: unknown } | null) {
               db.scans += 1;
-              const keys = [...stored.keys()].sort((a, b) => a - b);
+              // A lower bound is a tail delete. Only a full scan is held open.
+              let min = Number.NEGATIVE_INFINITY;
+              let bounded = false;
+              if (typeof query === "number") {
+                min = query;
+                bounded = true;
+              } else if (
+                query !== undefined && query !== null &&
+                typeof query.lower === "number"
+              ) {
+                min = query.lower;
+                bounded = true;
+              }
+              const keys = [...stored.keys()]
+                .filter((key) => key >= min)
+                .sort((a, b) => a - b);
               // snap is the file at cursor open. A later commit must not appear in it.
               const snap = new Map<number, Uint8Array>();
               for (const key of keys) {
@@ -239,7 +254,7 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                 } as IDBCursorWithValue;
                 req.onsuccess?.call(req, new Event("success"));
               };
-              if (db.delayScan) {
+              if (db.delayScan && !bounded) {
                 db.heldScan = true;
                 db.releaseScan = () => {
                   db.delayScan = false;
@@ -1088,6 +1103,24 @@ describe("PageIDB", () => {
     expect(sst).toBe(Status.Success);
     expect(shrunk?.byteLength).toBe(pageBytes);
     expect(shrunk?.[0]).toBe(4);
+    store.close();
+  });
+
+  test("a sealed page 0 does not invent a huge tail", async () => {
+    const head = new Uint8Array(pageBytes);
+    const view = new DataView(head.buffer);
+    view.setUint32(4, 1938515339, true);
+    const tail = new Uint8Array(pageBytes).fill(3);
+    const store = new PageIDB(fakePageDb([head, tail]));
+    const [page, st] = await store.readPage(0);
+    expect(st).toBe(Status.Success);
+    expect(page?.[4]).toBe(head[4]);
+    const next = new Uint8Array(pageBytes).fill(4);
+    expect(await store.write(1, [[0, next]])).toBe(Status.Success);
+    const [buf, bst] = await store.read();
+    expect(bst).toBe(Status.Success);
+    expect(buf?.byteLength).toBe(pageBytes);
+    expect(buf?.[0]).toBe(4);
     store.close();
   });
 

@@ -32,6 +32,29 @@ function commitGen(db: IEntDB): number {
   return db.gen();
 }
 
+type DirtyNote = { eids: Uint8Array[]; pages: number[]; gen: number };
+
+// keepDirty unions one commit into the note a drain posts once.
+function keepDirty(
+  cur: DirtyNote | undefined,
+  eids: readonly Uint8Array[],
+  pages: readonly number[],
+  gen: number,
+): DirtyNote {
+  if (cur === undefined) {
+    return { eids: eids.slice(), pages: pages.slice(), gen };
+  }
+  for (const id of eids) cur.eids.push(id);
+  const have = new Set(cur.pages);
+  for (const id of pages) {
+    if (have.has(id)) continue;
+    have.add(id);
+    cur.pages.push(id);
+  }
+  if (gen > cur.gen) cur.gen = gen;
+  return cur;
+}
+
 export class WorkerRuntime {
   private client: SyncClient<URL> | undefined;
   private store: IDBStore | undefined;
@@ -125,17 +148,33 @@ export class WorkerRuntime {
         name: cmd.ents,
         seal,
       });
+      // One dirty post per drain. Each commit still snapshots its pages.
+      let dirty: DirtyNote | undefined;
+      const postDirty = (eids: Uint8Array[], pages: number[], gen: number) => {
+        if (eids.length < 1) return;
+        this.post({ kind: "dirty", eids, pages, gen });
+      };
       const state = new StateManager(
         entDB.apply,
         () => entDB.clear(),
-        (eids) => {
+        (eids, held) => {
           if (eids.length < 1) return;
-          this.post({
-            kind: "dirty",
-            eids: eids.map((e) => e.slice()),
-            pages: committedPages(entDB),
-            gen: commitGen(entDB),
-          });
+          const pages = committedPages(entDB);
+          const gen = commitGen(entDB);
+          const copy = eids.map((e) => e.slice());
+          if (held) {
+            dirty = keepDirty(dirty, copy, pages, gen);
+            return;
+          }
+          postDirty(copy, pages, gen);
+        },
+        {
+          onDirtyFlush: () => {
+            const buf = dirty;
+            dirty = undefined;
+            if (buf === undefined) return;
+            postDirty(buf.eids, buf.pages, buf.gen);
+          },
         },
       );
       const origClear = state.clear;

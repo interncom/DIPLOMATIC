@@ -443,52 +443,58 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
   }
 
   private async doDrainApplyQueue(): Promise<Status[]> {
-    const tList = performance.now();
-    const pending = await this.store.messages.list({
-      apld: APLD_PENDING,
-      body: false,
-    });
-    if (pending.length < 1) {
-      return [];
-    }
-    const listMillis = Math.round(performance.now() - tList);
-    console.info(`sync: list ${pending.length} ${listMillis}ms`);
-    // Newest HLC first: final ent state appears early; obsolete ops still
-    // no-op in EntDB. (IDB list order by apld index is not HLC order.)
-    const ordered = sortByHlcDesc(pending, (m) => m.head);
-    const stats: Status[] = [];
-    const toUpload: Hash[] = [];
-    let from = 0;
-    while (from < ordered.length) {
-      const end = batchEnd(ordered, from);
-      const part = ordered.slice(from, end);
-      const loaded = await this.bodies(part);
-      if (loaded === undefined) {
-        while (stats.length < ordered.length) {
-          stats.push(Status.DatabaseError);
-        }
-        break;
+    // One notify for the whole drain. Each batch still commits.
+    this.state.holdNotify?.();
+    try {
+      const tList = performance.now();
+      const pending = await this.store.messages.list({
+        apld: APLD_PENDING,
+        body: false,
+      });
+      if (pending.length < 1) {
+        return [];
       }
-      const partStats = await this.applyStored(loaded);
-      for (let i = 0; i < part.length; i++) {
-        const st = partStats[i] ?? Status.InternalError;
-        stats.push(st);
-        if (st === Status.Success || st === Status.NoChange) {
-          const row = part[i];
-          if (row !== undefined) toUpload.push(row.hash);
+      const listMillis = Math.round(performance.now() - tList);
+      console.info(`sync: list ${pending.length} ${listMillis}ms`);
+      // Newest HLC first: final ent state appears early; obsolete ops still
+      // no-op in EntDB. (IDB list order by apld index is not HLC order.)
+      const ordered = sortByHlcDesc(pending, (m) => m.head);
+      const stats: Status[] = [];
+      const toUpload: Hash[] = [];
+      let from = 0;
+      while (from < ordered.length) {
+        const end = batchEnd(ordered, from);
+        const part = ordered.slice(from, end);
+        const loaded = await this.bodies(part);
+        if (loaded === undefined) {
+          while (stats.length < ordered.length) {
+            stats.push(Status.DatabaseError);
+          }
+          break;
         }
+        const partStats = await this.applyStored(loaded);
+        for (let i = 0; i < part.length; i++) {
+          const st = partStats[i] ?? Status.InternalError;
+          stats.push(st);
+          if (st === Status.Success || st === Status.NoChange) {
+            const row = part[i];
+            if (row !== undefined) toUpload.push(row.hash);
+          }
+        }
+        from = end;
       }
-      from = end;
-    }
 
-    // Fan out applied inbound msgs. noteHave already names hosts that have them.
-    if (toUpload.length > 0) {
-      const tUp = performance.now();
-      await this.enqUploads(toUpload);
-      const upMillis = Math.round(performance.now() - tUp);
-      console.info(`sync: uploads ${toUpload.length} ${upMillis}ms`);
+      // Fan out applied inbound msgs. noteHave already names hosts that have them.
+      if (toUpload.length > 0) {
+        const tUp = performance.now();
+        await this.enqUploads(toUpload);
+        const upMillis = Math.round(performance.now() - tUp);
+        console.info(`sync: uploads ${toUpload.length} ${upMillis}ms`);
+      }
+      return stats;
+    } finally {
+      this.state.releaseNotify?.();
     }
-    return stats;
   }
 
   // markHostInventory records hashes the host already has so fan-out skips it.

@@ -30,6 +30,7 @@
 //   that Promise settles — that emit would be late.
 // - SyncClient.apply kicks state.apply before applyChain (and before
 //   archive IDB) so a prior persist cannot delay the list.
+// - holdEmit during a drain gathers those paints into one releaseEmit.
 // - Regression tests: "apply notifies and serves mem before durable.apply",
 //   "apply patches mem immediately; notify is not after durable",
 //   "subscribe handlers do not block durable.apply",
@@ -179,6 +180,9 @@ export class CachedEntDB implements IEntDB {
   private persist: boolean;
   /** Optimistic applies whose durable persist has not finished. */
   private inflight = 0;
+  // quiet counts holdEmit calls. heldTypes waits for the matching release.
+  #quiet = 0;
+  #heldTypes: Set<string> | undefined;
   /** In-flight warmType per type (not on the persist/ingest chain). */
   private warmP = new Map<string, Promise<Status>>();
   /** In-flight index queries. A repeated tag list waits on the first one. */
@@ -316,15 +320,44 @@ export class CachedEntDB implements IEntDB {
       }
     });
 
-    if (types) {
-      // Persist is already queued (chain.then). Emit after paint so hide()
-      // can close the modal in this frame. setTimeout(0) loses to IDB.
-      afterPaint(() => {
-        dipLog("emit after paint");
-        this.emit(types);
-      });
-    }
+    if (types) this.#paint(types);
     return persist;
+  }
+
+  // holdEmit keeps type paints until releaseEmit. Mem still updates.
+  holdEmit(): void {
+    this.#quiet += 1;
+  }
+
+  // releaseEmit paints the types gathered since holdEmit.
+  releaseEmit(): void {
+    if (this.#quiet < 1) return;
+    this.#quiet -= 1;
+    if (this.#quiet > 0) return;
+    const types = this.#heldTypes;
+    this.#heldTypes = undefined;
+    if (types === undefined) return;
+    this.#paint(types);
+  }
+
+  // paint schedules one notify, or keeps the types while holdEmit is set.
+  #paint(types: Set<string>): void {
+    if (types.size < 1) return;
+    if (this.#quiet > 0) {
+      let held = this.#heldTypes;
+      if (held === undefined) {
+        held = new Set();
+        this.#heldTypes = held;
+      }
+      for (const t of types) held.add(t);
+      return;
+    }
+    // Persist is already queued (chain.then). Emit after paint so hide()
+    // can close the modal in this frame. setTimeout(0) loses to IDB.
+    afterPaint(() => {
+      dipLog("emit after paint");
+      this.emit(types);
+    });
   }
 
   clear() {

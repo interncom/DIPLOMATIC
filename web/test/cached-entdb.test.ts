@@ -97,6 +97,28 @@ describe("CachedEntDB", () => {
     expect(m?.[0]?.body).toEqual(d?.[0]?.body);
   });
 
+  test("holdEmit paints both types once", async () => {
+    const durable = new EntDBMemory();
+    const cache = new CachedEntDB(durable);
+    const notifies: string[][] = [];
+    cache.subscribe((types) => notifies.push([...types].sort()));
+
+    const note = await mutateOp(1, "note", new Date(1000), 0, 0, 1);
+    const task = await mutateOp(2, "task", new Date(2000), 0, 0, 2);
+    cache.holdEmit();
+    await cache.apply([note]);
+    await cache.apply([task]);
+    const [notes] = await cache.getEntities({ type: "note" });
+    const [tasks] = await cache.getEntities({ type: "task" });
+    expect(notes).toHaveLength(1);
+    expect(tasks).toHaveLength(1);
+    expect(notifies).toEqual([]);
+
+    cache.releaseEmit();
+    await waitNotifies(notifies, 1);
+    expect(notifies).toEqual([["note", "task"]]);
+  });
+
   test("after apply, mem matches durable even if durable rejects op", async () => {
     const durable = new EntDBMemory();
     const cache = new CachedEntDB(durable);

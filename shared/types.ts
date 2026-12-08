@@ -426,6 +426,13 @@ export interface IStateManager {
    */
   notify: (types: Iterable<string>) => void;
   /**
+   * Hold type notifies until releaseNotify. A drain uses this so one pull
+   * batch paints once. Mem still updates on each apply.
+   */
+  holdNotify?: () => void;
+  /** Deliver the notifies held since holdNotify. */
+  releaseNotify?: () => void;
+  /**
    * Peer wrote durable application state for these eids (e.g. sync worker).
    * With CachedEntDB: pull those eids from durable; type-level UI notifies
    * fire only if mem changed.

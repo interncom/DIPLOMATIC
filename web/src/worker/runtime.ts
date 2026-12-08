@@ -199,8 +199,9 @@ export class WorkerRuntime {
       client.clientState.listen(() => {
         void this.emitClientState();
       });
-      client.xferState.listen(() => {
-        void this.emitXferState();
+      // Post the snapshot this emit already counted. A second get scans again.
+      client.xferState.listen((state) => {
+        this.post({ kind: "xferState", state });
       });
       await this.emitXferState();
       this.post({ kind: "ready" });

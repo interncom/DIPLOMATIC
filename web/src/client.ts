@@ -207,14 +207,18 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     });
   }
 
-  /** Record phase progress and notify xferState listeners. */
+  /** Record phase progress. A phase change paints. Item ticks stay local. */
   private emitProgress = (ev: SyncProgressEvent) => {
     const prev = this.lastProgress;
     this.lastProgress = ev;
-    this.xferState.emit();
+    const same = prev.phase === ev.phase && prev.host === ev.host;
+    // Import and exec paint on every tick of the same phase.
+    if (!same || ev.phase === "import" || ev.phase === "exec") {
+      this.xferState.emit();
+    }
 
     // Log a phase or host change. Item ticks stay quiet.
-    if (prev.phase === ev.phase && prev.host === ev.host) return;
+    if (same) return;
     const who = ev.host === undefined ? "" : `${ev.host}: `;
     const n = ev.total === undefined ? "" : ` ${ev.done ?? 0}/${ev.total}`;
     console.info(`sync ${who}${ev.phase}${n}`);

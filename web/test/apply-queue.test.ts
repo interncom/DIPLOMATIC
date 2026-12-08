@@ -205,7 +205,9 @@ describe("MemoryMessageStore apply queue", () => {
     expect(failed[0].hash).toEqual(hashOf(4));
     expect(failed[0].err).toBe(Status.InvalidMessage);
     // get coerces unset → APLD_PENDING
-    expect((await store.messages.get(hashOf(3)))?.apld).toBe(APLD_PENDING);
+    expect((await store.messages.get([hashOf(3)]))[0]?.apld).toBe(
+      APLD_PENDING,
+    );
     expect(await store.messages.list()).toHaveLength(4);
     expect(await store.messages.count()).toBe(4);
     expect(await store.messages.count(APLD_PENDING)).toBe(2);
@@ -219,7 +221,7 @@ describe("MemoryMessageStore apply queue", () => {
     await storePending(store, { hash: h, eid: eidOf(10) });
     await store.messages.markApplied([h]);
     expect(await store.messages.list({ apld: APLD_PENDING })).toHaveLength(0);
-    expect((await store.messages.get(h))?.apld).toBe(APLD_APPLIED);
+    expect((await store.messages.get([h]))[0]?.apld).toBe(APLD_APPLIED);
   });
 
   test("markFailed flips pending to e and stores err", async () => {
@@ -228,7 +230,7 @@ describe("MemoryMessageStore apply queue", () => {
     await storePending(store, { hash: h, eid: eidOf(11) });
     await store.messages.markFailed([{ key: h, err: Status.InvalidMessage }]);
     expect(await store.messages.list({ apld: APLD_PENDING })).toHaveLength(0);
-    const row = await store.messages.get(h);
+    const row = (await store.messages.get([h]))[0];
     expect(row?.apld).toBe(APLD_ERROR);
     expect(row?.err).toBe(Status.InvalidMessage);
   });
@@ -255,10 +257,10 @@ describe("MemoryMessageStore apply queue", () => {
     const store = new MemoryStore<IProtoHost>(libsodiumCrypto);
     const h = hashOf(30);
     await storePending(store, { hash: h, eid: eidOf(30) });
-    const pending = await store.messages.get(h);
+    const pending = (await store.messages.get([h]))[0];
     expect(pending?.apld).toBe(APLD_PENDING);
     await store.messages.markApplied([h]);
-    expect((await store.messages.get(h))?.apld).toBe(APLD_APPLIED);
+    expect((await store.messages.get([h]))[0]?.apld).toBe(APLD_APPLIED);
   });
 });
 
@@ -423,8 +425,8 @@ describe("SyncClient apply queue", () => {
     expect(call).toBe(1);
 
     expect(await store.messages.list({ apld: APLD_PENDING })).toHaveLength(0);
-    expect((await store.messages.get(h1))?.apld).toBe(APLD_APPLIED);
-    const failed = await store.messages.get(h2);
+    expect((await store.messages.get([h1]))[0]?.apld).toBe(APLD_APPLIED);
+    const failed = (await store.messages.get([h2]))[0];
     expect(failed?.apld).toBe(APLD_ERROR);
     expect(failed?.err).toBe(Status.InvalidMessage);
   });

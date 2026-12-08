@@ -710,7 +710,7 @@ export async function syncPush<Handle extends HostHandle>(
   const ready: Ready[] = [];
   const realmRows = await store.realms.list();
   for (const msgHeadEncHash of pending) {
-    const storedMsg = await store.messages.get(msgHeadEncHash);
+    const storedMsg = (await store.messages.get([msgHeadEncHash]))[0];
     if (!storedMsg) {
       done += 1;
       continue;
@@ -727,7 +727,7 @@ export async function syncPush<Handle extends HostHandle>(
   });
 
   for (const item of ready) {
-    const storedMsg = await store.messages.get(item.hash);
+    const storedMsg = (await store.messages.get([item.hash]))[0];
     if (!storedMsg) {
       done += 1;
       continue;

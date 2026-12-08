@@ -58,6 +58,51 @@ function isRec(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object";
 }
 
+// msgRow reads one messages select. A missing or odd row is undefined.
+function msgRow(v: unknown): {
+  hash: string;
+  eid: Uint8Array;
+  off: number | null;
+  ctr: number | null;
+  typ: string | null;
+  body: Uint8Array | null;
+  apld: number;
+  err: number | null;
+  rlm: string | null;
+} | undefined {
+  if (!isRec(v)) return undefined;
+  const hash = v.hash;
+  const eid = v.eid;
+  const off = v.off;
+  const ctr = v.ctr;
+  const typ = v.typ;
+  const body = v.body;
+  const apld = v.apld;
+  const errN = v.err;
+  const rlm = v.rlm;
+  if (typeof hash !== "string" || !(eid instanceof Uint8Array)) {
+    return undefined;
+  }
+  if (off !== null && typeof off !== "number") return undefined;
+  if (ctr !== null && typeof ctr !== "number") return undefined;
+  if (typ !== null && typeof typ !== "string") return undefined;
+  if (body !== null && !(body instanceof Uint8Array)) return undefined;
+  if (typeof apld !== "number") return undefined;
+  if (errN !== null && typeof errN !== "number") return undefined;
+  if (rlm !== null && typeof rlm !== "string") return undefined;
+  return {
+    hash,
+    eid,
+    off,
+    ctr,
+    typ,
+    body,
+    apld,
+    err: errN,
+    rlm,
+  };
+}
+
 // Host cursors. A missing row is cursor 0.
 function readCursors(
   db: Database,
@@ -576,22 +621,27 @@ class SqliteMessageStore implements IMessageStore {
     );
   }
 
-  async get(key: Hash): Promise<IStoredMessage | undefined> {
-    const row = this.db.prepare(
+  // get returns rows for these keys, in order. One read loads the whole list.
+  async get(keys: readonly Hash[]): Promise<(IStoredMessage | undefined)[]> {
+    if (keys.length < 1) return [];
+    const found: ReturnType<typeof msgRow>[] = [];
+    const q = this.db.prepare(
       "SELECT hash, eid, off, ctr, typ, body, apld, err, rlm FROM messages WHERE hash = ?",
-    ).get(btob64(key)) as {
-      hash: string;
-      eid: Uint8Array;
-      off: number | null;
-      ctr: number | null;
-      typ: string | null;
-      body: Uint8Array | null;
-      apld: number;
-      err: number | null;
-      rlm: string | null;
-    } | null;
-    if (!row) return undefined;
-    return await this.rowToStored(row, key);
+    );
+    this.db.transaction(() => {
+      for (const key of keys) found.push(msgRow(q.get(btob64(key))));
+    })();
+    const out: (IStoredMessage | undefined)[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const row = found[i];
+      const key = keys[i];
+      if (row === undefined || key === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      out.push(await this.rowToStored(row, key));
+    }
+    return out;
   }
 
   async has(keys: readonly Hash[]): Promise<boolean[]> {

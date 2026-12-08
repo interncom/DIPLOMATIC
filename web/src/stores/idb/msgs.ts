@@ -67,22 +67,35 @@ export class IDBMessageStore implements IMessageStore {
     });
   }
 
-  async get(key: Hash): Promise<IStoredMessage | undefined> {
+  // get returns rows for these keys, in order. One read loads the whole list.
+  async get(keys: readonly Hash[]): Promise<(IStoredMessage | undefined)[]> {
+    if (keys.length < 1) return [];
     const tx = this.db.transaction(MESSAGES_TABLE, "readonly");
     const store = tx.objectStore(MESSAGES_TABLE);
-    return new Promise<IStoredMessage | undefined>((resolve, reject) => {
-      const b64 = btob64(key);
-      const req = store.get(b64);
-      req.onsuccess = async () => {
-        const data = req.result;
-        if (data) {
-          resolve(await toStoredMessage(key, data, this.crypto));
-        } else {
-          resolve(undefined);
-        }
-      };
-      req.onerror = () => reject(req.error);
-    });
+    const raw = new Array<IStoredMessageData | undefined>(keys.length);
+    await Promise.all(
+      keys.map((key, i) =>
+        new Promise<void>((resolve, reject) => {
+          const req = store.get(btob64(key));
+          req.onsuccess = () => {
+            raw[i] = req.result;
+            resolve();
+          };
+          req.onerror = () => reject(req.error);
+        })
+      ),
+    );
+    const out: (IStoredMessage | undefined)[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const data = raw[i];
+      const key = keys[i];
+      if (data === undefined || key === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      out.push(await toStoredMessage(key, data, this.crypto));
+    }
+    return out;
   }
 
   async has(keys: readonly Hash[]): Promise<boolean[]> {

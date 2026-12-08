@@ -403,7 +403,8 @@ export async function toStoredMessage(
 }
 export interface IMessageStore {
   add: (messages: IStorableMessage[]) => Promise<Status[]>;
-  get: (key: Hash) => Promise<IStoredMessage | undefined>;
+  /** Stored rows for these keys, in order. A missing key is undefined. */
+  get: (keys: readonly Hash[]) => Promise<(IStoredMessage | undefined)[]>;
   /** Which keys are stored, in the same order. Does not read bodies. */
   has: (keys: readonly Hash[]) => Promise<boolean[]>;
   del: (keys: Iterable<Hash>) => Promise<void>;

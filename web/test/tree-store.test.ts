@@ -222,7 +222,11 @@ describe("data-tree", () => {
     ).toEqual([Status.Success]);
     const miss = await crypto.blake3(Uint8Array.of(8));
     expect(await tree.messages.has([hash, miss])).toEqual([true, false]);
-    const got = await tree.messages.get(hash);
+    const loaded = await tree.messages.get([miss, hash]);
+    expect(loaded[0]).toBeUndefined();
+    expect(loaded[1]?.body).toEqual(Uint8Array.of(9));
+    expect(loaded[1]?.head.hsh).toEqual(hash);
+    const got = (await tree.messages.get([hash]))[0];
     expect(got?.body).toEqual(Uint8Array.of(9));
     expect(got?.apld).toBe(APLD_PENDING);
     await tree.messages.markApplied([hash]);
@@ -243,13 +247,58 @@ describe("data-tree", () => {
 
     const again = new DataTree(db, crypto, seal);
     expect((await again.hosts.get("h"))?.lastSeq).toBe(4);
-    expect((await again.messages.get(hash))?.apld).toBe(APLD_APPLIED);
+    expect((await again.messages.get([hash]))[0]?.apld).toBe(APLD_APPLIED);
     expect(await again.uploads.count()).toBe(1);
     expect(await again.downloads.count()).toBe(1);
     const realm = await again.realms.get("inbox");
     expect(realm?.index).toBe(3);
     expect(realm?.prior).toEqual([1]);
     again.close();
+    tree.close();
+  });
+
+  test("loading several messages is one read", async () => {
+    const db = fakeDB("data-acct-tree", stores);
+    let n = 0;
+    const prev = db.transaction.bind(db);
+    db.transaction = (names: string | string[], mode?: IDBTransactionMode) => {
+      n += 1;
+      return prev(names, mode);
+    };
+    const tree = new DataTree(db, crypto, plainSeal);
+    const eid = eidOf();
+    const a = await crypto.blake3(Uint8Array.of(1));
+    const b = await crypto.blake3(Uint8Array.of(2));
+    const miss = await crypto.blake3(Uint8Array.of(3));
+    expect(
+      await tree.messages.add([
+        {
+          key: a,
+          data: {
+            eid,
+            apld: APLD_PENDING,
+            typ: "note",
+            body: Uint8Array.of(1),
+          },
+        },
+        {
+          key: b,
+          data: {
+            eid,
+            apld: APLD_PENDING,
+            typ: "note",
+            body: Uint8Array.of(2),
+          },
+        },
+      ]),
+    ).toEqual([Status.Success, Status.Success]);
+    n = 0;
+    const rows = await tree.messages.get([b, miss, a]);
+    expect(n).toBe(1);
+    expect(rows[0]?.body).toEqual(Uint8Array.of(2));
+    expect(rows[1]).toBeUndefined();
+    expect(rows[2]?.body).toEqual(Uint8Array.of(1));
+    expect(rows[0]?.head.hsh).toEqual(b);
     tree.close();
   });
 
@@ -276,14 +325,14 @@ describe("data-tree", () => {
     ).toEqual([Status.Success]);
     const stored = note.pages.get("msgs")?.size ?? 0;
     const before = note.gets;
-    const got = await tree.messages.get(small);
+    const got = (await tree.messages.get([small]))[0];
     expect(got?.body).toEqual(Uint8Array.of(1));
     const reads = note.gets - before;
     expect(reads).toBeGreaterThan(1);
     expect(reads).toBeLessThan(stored);
     expect(tree.msgs.io.resident()).toBe(1);
     const again = note.gets;
-    await tree.messages.get(small);
+    await tree.messages.get([small]);
     expect(note.gets - again).toBeGreaterThan(1);
     const heads = await tree.messages.list({ body: false });
     const wide = heads.find((row) => row.head.len === 100000);
@@ -311,7 +360,7 @@ describe("data-tree", () => {
     ).toEqual([Status.Success]);
     tree.close();
     const again = new DataTree(db, crypto, seal);
-    const got = await again.messages.get(hash);
+    const got = (await again.messages.get([hash]))[0];
     expect(got?.body).toEqual(Uint8Array.of(9));
     again.close();
   });

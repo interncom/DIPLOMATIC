@@ -152,12 +152,12 @@ describe("realm label on ents and messages", () => {
       key: hash,
       data: emptyRow,
     }]);
-    expect((await store.messages.get(hash))?.rlm).toBeUndefined();
+    expect((await store.messages.get([hash]))[0]?.rlm).toBeUndefined();
     await store.messages.add([{
       key: hash,
       data: { eid, apld: APLD_PENDING, rlm: inbox },
     }]);
-    expect((await store.messages.get(hash))?.rlm).toBe("inbox");
+    expect((await store.messages.get([hash]))[0]?.rlm).toBe("inbox");
   });
 
   test("an import omits rlm on the default realm", async () => {

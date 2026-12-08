@@ -426,13 +426,16 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     return this.enqueueApplyJob(() => this.doDrainApplyQueue());
   }
 
-  // bodies loads each head. A missing row is undefined.
+  // bodies loads these heads in one read. A missing row is undefined.
   private async bodies(
     heads: readonly IStoredMessage[],
   ): Promise<IStoredMessage[] | undefined> {
+    const keys: Hash[] = [];
+    for (const head of heads) keys.push(head.hash);
+    const rows = await this.store.messages.get(keys);
+    if (rows.length !== heads.length) return undefined;
     const out: IStoredMessage[] = [];
-    for (const head of heads) {
-      const row = await this.store.messages.get(head.hash);
+    for (const row of rows) {
       if (row === undefined) return undefined;
       out.push(row);
     }
@@ -560,9 +563,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
   private async doApplyHashes(hashes: Hash[]): Promise<Status[]> {
     const loaded: IStoredMessage[] = [];
-    for (const h of hashes) {
-      const m = await this.store.messages.get(h);
-      if (m) loaded.push(m);
+    for (const m of await this.store.messages.get(hashes)) {
+      if (m !== undefined) loaded.push(m);
     }
     const applied = await this.applyStored(loaded);
     const byHash = new Map<string, Status>();

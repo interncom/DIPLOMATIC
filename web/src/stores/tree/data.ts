@@ -723,18 +723,39 @@ class TreeMsgs implements IMessageStore {
     return results;
   }
 
-  async get(key: Hash): Promise<IStoredMessage | undefined> {
-    const [row, st] = await this.data.read(
+  // get returns rows for these keys, in order. A missing key is undefined.
+  async get(keys: readonly Hash[]): Promise<(IStoredMessage | undefined)[]> {
+    if (keys.length < 1) return [];
+
+    // Read every row in one transaction. Hashing waits until it commits.
+    const [rows, st] = await this.data.read(
       [this.data.msgs],
-      async (): Promise<ValStat<MsgRow | undefined>> => {
+      async (): Promise<ValStat<(MsgRow | undefined)[]>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return await msgs.get(key);
+        const found: (MsgRow | undefined)[] = [];
+        for (const key of keys) {
+          const [row, gst] = await msgs.get(key);
+          if (gst !== Status.Success) return err(gst);
+          found.push(row);
+        }
+        return ok(found);
       },
     );
-    if (st !== Status.Success) die(st);
-    if (row === undefined) return undefined;
-    return hitMsg({ hash: key, row }, this.crypto, true);
+    if (st !== Status.Success || rows === undefined) die(st);
+
+    // Hash each body now that the archive read has finished.
+    const out: (IStoredMessage | undefined)[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const row = rows[i];
+      if (key === undefined || row === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      out.push(await hitMsg({ hash: key, row }, this.crypto, true));
+    }
+    return out;
   }
 
   // has reports which keys are stored. One read checks the whole list.

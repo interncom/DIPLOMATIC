@@ -131,8 +131,8 @@ function idleTables(): Tables {
       async add(rows) {
         return rows.map(() => Status.DatabaseError);
       },
-      async get() {
-        return undefined;
+      async get(keys) {
+        return keys.map(() => undefined);
       },
       async has(keys) {
         return keys.map(() => false);

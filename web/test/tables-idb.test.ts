@@ -206,9 +206,9 @@ describe("protocol pager in IndexedDB", () => {
     expect(st).toBe(Status.Success);
     if (got === undefined || got.body === undefined) throw new Error("get");
     expect(bytesEqual(got.body, bytes)).toBe(true);
-    const [has, hst] = await again.has(hash(1));
+    const [has, hst] = await again.has([hash(1), hash(2)]);
     expect(hst).toBe(Status.Success);
-    expect(has).toBe(true);
+    expect(has).toEqual([true, false]);
     const [last, lst] = await again.last(Uint8Array.of(1, 0));
     expect(lst).toBe(Status.Success);
     expect(last?.row.ctr).toBe(1);
@@ -247,9 +247,9 @@ describe("protocol pager in IndexedDB", () => {
     expect(bytesEqual(c.body, big)).toBe(true);
     expect(await again.del([hash(3)])).toBe(Status.Success);
     expect(await again.flush()).toBe(Status.Success);
-    const [gone, gst] = await again.has(hash(3));
+    const [gone, gst] = await again.has([hash(3), hash(1)]);
     expect(gst).toBe(Status.Success);
-    expect(gone).toBe(false);
+    expect(gone).toEqual([false, true]);
     const [kept, kst] = await again.get(hash(1));
     expect(kst).toBe(Status.Success);
     if (kept?.body === undefined) throw new Error("kept");

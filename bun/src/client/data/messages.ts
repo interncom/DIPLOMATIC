@@ -143,13 +143,20 @@ export class SqlMessages implements IMessageStore {
     return this.#stored(key, item, true);
   }
 
-  async has(key: Hash): Promise<boolean> {
-    const item = row(
-      this.db,
-      "SELECT 1 AS n FROM messages WHERE hash = ?",
-      key,
-    );
-    return item !== undefined;
+  async has(keys: readonly Hash[]): Promise<boolean[]> {
+    if (keys.length < 1) return [];
+    const hits: boolean[] = [];
+    this.db.transaction(() => {
+      for (const key of keys) {
+        const item = row(
+          this.db,
+          "SELECT 1 AS n FROM messages WHERE hash = ?",
+          key,
+        );
+        hits.push(item !== undefined);
+      }
+    })();
+    return hits;
   }
 
   async del(keys: Iterable<Hash>) {

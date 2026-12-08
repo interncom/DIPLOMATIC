@@ -45,8 +45,10 @@ export class MemoryMessageStore implements IMessageStore {
     return undefined;
   }
 
-  async has(key: Hash) {
-    return this.messages.has(btob64(key));
+  async has(keys: readonly Hash[]) {
+    const hits: boolean[] = [];
+    for (const key of keys) hits.push(this.messages.has(btob64(key)));
+    return hits;
   }
 
   async list(opts?: ListMsgsOpts): Promise<IStoredMessage[]> {

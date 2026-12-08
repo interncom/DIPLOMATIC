@@ -594,11 +594,14 @@ class SqliteMessageStore implements IMessageStore {
     return await this.rowToStored(row, key);
   }
 
-  async has(key: Hash) {
-    const row = this.db.prepare(
-      "SELECT 1 AS o FROM messages WHERE hash = ?",
-    ).get(btob64(key)) as { o: number } | null;
-    return row !== null;
+  async has(keys: readonly Hash[]): Promise<boolean[]> {
+    if (keys.length < 1) return [];
+    const hits: boolean[] = [];
+    const q = this.db.prepare("SELECT 1 AS o FROM messages WHERE hash = ?");
+    this.db.transaction(() => {
+      for (const key of keys) hits.push(q.get(btob64(key)) != null);
+    })();
+    return hits;
   }
 
   async list(opts?: ListMsgsOpts): Promise<IStoredMessage[]> {

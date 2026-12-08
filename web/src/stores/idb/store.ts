@@ -134,8 +134,8 @@ function idleTables(): Tables {
       async get() {
         return undefined;
       },
-      async has() {
-        return false;
+      async has(keys) {
+        return keys.map(() => false);
       },
       async del() {},
       async list() {

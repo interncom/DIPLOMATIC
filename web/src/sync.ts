@@ -12,11 +12,11 @@ import { Decoder, encodeStruct } from "./shared/codec";
 import { type IKDM, kdmEq } from "./shared/codecs/kdm";
 import { IMessageHead, messageHeadCodec } from "./shared/codecs/messageHead";
 import { IBagPeekItem } from "./shared/codecs/peekItem";
-import { notifItemCodec } from "./shared/codecs/notifItem";
+import { type IBagNotifItem, notifItemCodec } from "./shared/codecs/notifItem";
 import { Status } from "./shared/consts";
 import type { BagManager } from "./shared/crypto/bagman";
 import { nullKDM } from "./shared/crypto/derivation";
-import { decryptPeekItem } from "./shared/sync";
+import { decryptPeekItem, type IDecryptedBagPeekItem } from "./shared/sync";
 import {
   cursorOf,
   realmKDM,
@@ -508,19 +508,30 @@ function freshDrop(): Drop {
   return { ups: [], dns: new Map() };
 }
 
-// takeHead classifies one opened bag head and notes any queue drop.
-async function takeHead<Handle extends HostHandle>(
+// archiveHas reports which hashes the archive stores, in the same order.
+async function archiveHas<Handle extends HostHandle>(
   store: Pick<IStore<Handle>, "messages">,
+  hashes: readonly Hash[],
+): Promise<ValStat<boolean[]>> {
+  const hits = await store.messages.has(hashes);
+  if (hits.length !== hashes.length) return err(Status.DatabaseError);
+  return ok(hits);
+}
+
+// takeHead classifies one opened bag head and notes any queue drop.
+// have means the archive already stores this head.
+function takeHead(
   hostLabel: string,
   realm: IKDM,
   item: OpenedHead,
+  have: boolean,
   seen: Set<string>,
   drop: Drop,
-): Promise<HeadFate> {
+): HeadFate {
   const key = btob64(item.headEncHash);
 
   // This head is already in the archive.
-  if (await store.messages.has(item.headEncHash)) {
+  if (have) {
     noteDrop(drop, hostLabel, realm, item, true);
     return { fate: "have" };
   }
@@ -585,7 +596,8 @@ export async function syncPeek<Handle extends HostHandle>(
     },
   );
 
-  // Queue one download for each fresh head.
+  // One archive read for every opened head.
+  const openedHeads: OpenedHead[] = [];
   for (const [opened, stat] of heads) {
     if (stat !== Status.Success) {
       // TODO: record failures. Maybe retry later.
@@ -593,11 +605,26 @@ export async function syncPeek<Handle extends HostHandle>(
       console.error("peek: decrypting item head", stat);
       continue;
     }
-    const taken = await takeHead(
-      store,
+    openedHeads.push(opened);
+  }
+  const [have, haveSt] = await archiveHas(
+    store,
+    openedHeads.map((head) => head.headEncHash),
+  );
+  if (haveSt !== Status.Success) return haveSt;
+
+  // Queue one download for each fresh head.
+  for (let i = 0; i < openedHeads.length; i++) {
+    const opened = openedHeads[i];
+    const hit = have?.[i];
+    if (opened === undefined || hit === undefined) {
+      return Status.DatabaseError;
+    }
+    const taken = takeHead(
       host.label,
       realm,
       opened,
+      hit,
       seen,
       drop,
     );
@@ -880,6 +907,15 @@ export async function handleNotif<Handle extends HostHandle>(
   }> = [];
   let needPull = false;
 
+  // NotifOpen is one decrypted notification, ready to classify.
+  type NotifOpen = {
+    item: IBagNotifItem;
+    bagMgr: BagManager;
+    realm: IKDM;
+    peek: IDecryptedBagPeekItem;
+    opened: OpenedHead;
+  };
+  const ready: NotifOpen[] = [];
   for (const item of notifItems) {
     const bagMgr = conn.bagMgrs().find((bagMgr) =>
       bytesEqual(bagMgr.rlm, item.rlm)
@@ -899,17 +935,43 @@ export async function handleNotif<Handle extends HostHandle>(
       console.error("Failed decrypting notif", Status[s2]);
       continue;
     }
-
     const headEncHash = await crypto.blake3(peekItem.headEnc);
+    ready.push({
+      item,
+      bagMgr,
+      realm,
+      peek: peekItem,
+      opened: {
+        seq: item.seq,
+        kdm: peekItem.kdm,
+        headEnc: peekItem.headEnc,
+        headEncHash,
+      },
+    });
+  }
+
+  // One archive read for every opened head.
+  const [have, haveSt] = await archiveHas(
+    store,
+    ready.map((row) => row.opened.headEncHash),
+  );
+  if (haveSt !== Status.Success) {
+    console.error("notif: archive", Status[haveSt]);
+    return;
+  }
+
+  for (let i = 0; i < ready.length; i++) {
+    const row = ready[i];
+    const hit = have?.[i];
+    if (row === undefined || hit === undefined) {
+      console.error("notif: archive", Status[Status.DatabaseError]);
+      return;
+    }
+    const { item, bagMgr, realm, peek: peekItem, opened } = row;
+    const headEncHash = opened.headEncHash;
 
     // Classify this head against the archive and this batch.
-    const opened: OpenedHead = {
-      seq: item.seq,
-      kdm: peekItem.kdm,
-      headEnc: peekItem.headEnc,
-      headEncHash,
-    };
-    const taken = await takeHead(store, label, realm, opened, seen, drop);
+    const taken = takeHead(label, realm, opened, hit, seen, drop);
     if (taken.fate === "have") {
       known.push(headEncHash);
     } else if (taken.fate === "bad") {
@@ -1135,13 +1197,26 @@ export async function reconcileHost<Handle extends HostHandle>(
   const seen = new Set<string>();
   const drop = freshDrop();
 
+  // One archive read for every distinct head.
+  const aggs = [...byMsg.values()];
+  const [have, haveSt] = await archiveHas(
+    store,
+    aggs.map((agg) => agg.hash),
+  );
+  if (haveSt !== Status.Success) return err(haveSt);
+
   // A head we lack counts as missing. Queue it when pull is on.
-  for (const agg of byMsg.values()) {
-    const taken = await takeHead(
-      store,
+  for (let i = 0; i < aggs.length; i++) {
+    const agg = aggs[i];
+    const hit = have?.[i];
+    if (agg === undefined || hit === undefined) {
+      return err(Status.DatabaseError);
+    }
+    const taken = takeHead(
       host.label,
       agg.realm,
       agg.sample,
+      hit,
       seen,
       drop,
     );

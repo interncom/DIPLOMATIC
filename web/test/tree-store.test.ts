@@ -220,7 +220,8 @@ describe("data-tree", () => {
         },
       }]),
     ).toEqual([Status.Success]);
-    expect(await tree.messages.has(hash)).toBe(true);
+    const miss = await crypto.blake3(Uint8Array.of(8));
+    expect(await tree.messages.has([hash, miss])).toEqual([true, false]);
     const got = await tree.messages.get(hash);
     expect(got?.body).toEqual(Uint8Array.of(9));
     expect(got?.apld).toBe(APLD_PENDING);

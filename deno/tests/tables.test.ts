@@ -122,9 +122,9 @@ Deno.test("messages are stored and loaded by hash", async () => {
   assertEquals(got.body, Uint8Array.of(1, 2));
   assertEquals(got.rlm, "home");
   assertEquals(got.apld, apldPending);
-  const [has, hst] = await msgs.has(key);
+  const [has, hst] = await msgs.has([key, hash(9), key]);
   assertEquals(hst, Status.Success);
-  assertEquals(has, true);
+  assertEquals(has, [true, false, true]);
   const [miss, mst] = await msgs.get(hash(9));
   assertEquals(mst, Status.Success);
   assertEquals(miss, undefined);

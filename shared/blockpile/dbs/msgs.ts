@@ -195,11 +195,15 @@ export class Msgs {
     return ok(hit?.row);
   }
 
-  // has reports whether hash is stored. It does not read the body.
-  async has(hash: Uint8Array): Promise<ValStat<boolean>> {
-    const [id, st] = await this.#idOf(hash);
-    if (st !== Status.Success) return err(st);
-    return ok(id !== undefined);
+  // has reports which hashes are stored, in order. Bodies are not read.
+  async has(hashes: readonly Uint8Array[]): Promise<ValStat<boolean[]>> {
+    const hits: boolean[] = [];
+    for (const hash of hashes) {
+      const [id, st] = await this.#idOf(hash);
+      if (st !== Status.Success) return err(st);
+      hits.push(id !== undefined);
+    }
+    return ok(hits);
   }
 
   // del removes each hash. A missing hash is success.

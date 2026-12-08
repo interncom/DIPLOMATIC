@@ -737,17 +737,19 @@ class TreeMsgs implements IMessageStore {
     return hitMsg({ hash: key, row }, this.crypto, true);
   }
 
-  async has(key: Hash): Promise<boolean> {
-    const [yes, st] = await this.data.read(
+  // has reports which keys are stored. One read checks the whole list.
+  async has(keys: readonly Hash[]): Promise<boolean[]> {
+    if (keys.length < 1) return [];
+    const [hits, st] = await this.data.read(
       [this.data.msgs],
-      async (): Promise<ValStat<boolean>> => {
+      async (): Promise<ValStat<boolean[]>> => {
         const msgs = this.data.msgs.tree;
         if (msgs === undefined) return err(Status.DatabaseError);
-        return await msgs.has(key);
+        return await msgs.has(keys);
       },
     );
-    if (st !== Status.Success || yes === undefined) die(st);
-    return yes;
+    if (st !== Status.Success || hits === undefined) die(st);
+    return hits;
   }
 
   async del(keys: Iterable<Hash>): Promise<void> {

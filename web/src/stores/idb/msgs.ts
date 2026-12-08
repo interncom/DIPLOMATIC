@@ -85,9 +85,24 @@ export class IDBMessageStore implements IMessageStore {
     });
   }
 
-  async has(key: Hash) {
-    const result = await this.get(key);
-    return result !== undefined;
+  async has(keys: readonly Hash[]): Promise<boolean[]> {
+    if (keys.length < 1) return [];
+    const tx = this.db.transaction(MESSAGES_TABLE, "readonly");
+    const store = tx.objectStore(MESSAGES_TABLE);
+    const hits = new Array<boolean>(keys.length);
+    await Promise.all(
+      keys.map((key, i) =>
+        new Promise<void>((resolve, reject) => {
+          const req = store.count(btob64(key));
+          req.onsuccess = () => {
+            hits[i] = req.result > 0;
+            resolve();
+          };
+          req.onerror = () => reject(req.error);
+        })
+      ),
+    );
+    return hits;
   }
 
   async list(opts?: ListMsgsOpts): Promise<IStoredMessage[]> {

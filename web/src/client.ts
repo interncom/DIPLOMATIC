@@ -443,6 +443,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
   }
 
   private async doDrainApplyQueue(): Promise<Status[]> {
+    const tList = performance.now();
     const pending = await this.store.messages.list({
       apld: APLD_PENDING,
       body: false,
@@ -450,6 +451,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     if (pending.length < 1) {
       return [];
     }
+    const listMillis = Math.round(performance.now() - tList);
+    console.info(`sync: list ${pending.length} ${listMillis}ms`);
     // Newest HLC first: final ent state appears early; obsolete ops still
     // no-op in EntDB. (IDB list order by apld index is not HLC order.)
     const ordered = sortByHlcDesc(pending, (m) => m.head);
@@ -479,7 +482,12 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     }
 
     // Fan out applied inbound msgs. noteHave already names hosts that have them.
-    if (toUpload.length > 0) await this.enqUploads(toUpload);
+    if (toUpload.length > 0) {
+      const tUp = performance.now();
+      await this.enqUploads(toUpload);
+      const upMillis = Math.round(performance.now() - tUp);
+      console.info(`sync: uploads ${toUpload.length} ${upMillis}ms`);
+    }
     return stats;
   }
 
@@ -592,8 +600,16 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       ...m.head,
       bod: m.body,
     }));
+    // ents is the ent apply, including its page reads, seal, and commit.
+    const tEnts = performance.now();
     const stats = await this.state.apply(msgs);
+    const entMillis = Math.round(performance.now() - tEnts);
+    console.info(`sync: ents ${stored.length} ${entMillis}ms`);
+    // mark is the apld letter update after that apply.
+    const tMark = performance.now();
     await this.markApplyStats(stored.map((m) => m.hash), stats);
+    const markMillis = Math.round(performance.now() - tMark);
+    console.info(`sync: mark ${stored.length} ${markMillis}ms`);
     return stats;
   }
 

@@ -728,6 +728,7 @@ class TreeMsgs implements IMessageStore {
     if (keys.length < 1) return [];
 
     // Read every row in one transaction. Hashing waits until it commits.
+    const tRead = performance.now();
     const [rows, st] = await this.data.read(
       [this.data.msgs],
       async (): Promise<ValStat<(MsgRow | undefined)[]>> => {
@@ -743,8 +744,14 @@ class TreeMsgs implements IMessageStore {
       },
     );
     if (st !== Status.Success || rows === undefined) die(st);
+    // A batch read logs the archive fetch apart from the body hash.
+    if (keys.length > 1) {
+      const readMillis = Math.round(performance.now() - tRead);
+      console.info(`sync: rows ${keys.length} ${readMillis}ms`);
+    }
 
     // Hash each body now that the archive read has finished.
+    const tHash = performance.now();
     const out: (IStoredMessage | undefined)[] = [];
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
@@ -754,6 +761,10 @@ class TreeMsgs implements IMessageStore {
         continue;
       }
       out.push(await hitMsg({ hash: key, row }, this.crypto, true));
+    }
+    if (keys.length > 1) {
+      const hashMillis = Math.round(performance.now() - tHash);
+      console.info(`sync: hash ${keys.length} ${hashMillis}ms`);
     }
     return out;
   }

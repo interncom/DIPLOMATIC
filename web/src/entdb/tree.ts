@@ -262,6 +262,13 @@ export class TreeEntDB implements IEntDB {
     return this.trees.plant(pages);
   }
 
+  // logReads prints page fetches since resetReads and clears the count.
+  #logReads(): void {
+    const reads = this.io?.takeReads();
+    if (reads === undefined || reads.n < 1) return;
+    console.info(`pages: read ${reads.n} ${reads.millis}ms`);
+  }
+
   // release drops cached pages when this is the last walk using them.
   #release(): void {
     const io = this.io;
@@ -280,10 +287,18 @@ export class TreeEntDB implements IEntDB {
 
   // applyMemory mutates this tree. A failed commit reopens at page 0.
   async #applyMemory(ops: IOp[]) {
+    this.io?.resetReads();
+    const tTree = performance.now();
     const result = await this.#span(() => this.#mutate(ops));
     if (!result.changed) {
       this.#release();
       return { stats: result.stats, types: result.types, eids: result.eids };
+    }
+    // tree is the ent edit. read is the page fetches inside it.
+    if (this.io !== undefined) {
+      const treeMillis = Math.round(performance.now() - tTree);
+      console.info(`pages: tree ${treeMillis}ms`);
+      this.#logReads();
     }
     const fst = await this.#persist();
     if (fst !== Status.Success) {
@@ -422,12 +437,17 @@ export class TreeEntDB implements IEntDB {
     const store = this.store;
     const disk = io !== undefined && store !== undefined;
     if (disk) console.info("pages: flush");
+    const tSeal = performance.now();
     const st = await this.trees.flush();
     if (st !== Status.Success) {
       if (disk) console.info(`pages: flush ${Status[st]}`);
       return st;
     }
     if (io === undefined || store === undefined) return Status.Success;
+
+    // seal is the time spent sealing the dirty ent pages.
+    const sealMillis = Math.round(performance.now() - tSeal);
+    console.info(`pages: seal ${sealMillis}ms`);
     const ids = io.dirtyIds();
     console.info(`pages: dirty ${ids.length}`);
     const wst = await store.write(io.num(), io.copyDirty());
@@ -691,6 +711,9 @@ class StoreIO implements PageIO {
   #walk = 0;
   // stamp counts cached-page replacements. A prime overlapping one is dropped.
   #stamp = 0;
+  // readN counts page fetches since resetReads. readMillis is their time.
+  #readN = 0;
+  #readMillis = 0;
   #image: Uint8Array | undefined;
   #priming:
     | Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>>
@@ -866,7 +889,10 @@ class StoreIO implements PageIO {
     const id = off / pageBytes;
     const hit = this.#pages.get(id);
     if (hit !== undefined) return ok(hit);
+    const tRead = performance.now();
     const [page, st] = await this.#fetch(id);
+    this.#readN += 1;
+    this.#readMillis += performance.now() - tRead;
     if (st !== Status.Success) return err(st);
     if (page === undefined) {
       if (id === 0 && !this.#known) return err(Status.NotFound);
@@ -883,6 +909,21 @@ class StoreIO implements PageIO {
   // fetch reads one page. Each read has its own transaction.
   #fetch(id: number): Promise<ValStat<Uint8Array | undefined>> {
     return this.store.readPage(id);
+  }
+
+  // resetReads starts a new count of page fetches.
+  resetReads(): void {
+    this.#readN = 0;
+    this.#readMillis = 0;
+  }
+
+  // takeReads returns page fetches since resetReads and clears the count.
+  takeReads(): { n: number; millis: number } {
+    const n = this.#readN;
+    const millis = Math.round(this.#readMillis);
+    this.#readN = 0;
+    this.#readMillis = 0;
+    return { n, millis };
   }
 
   // hold keeps page. Page 0 records the file length.

@@ -48,6 +48,8 @@ export type Held = {
   disarm?(): void;
   // keep drops every page but 0 after the commit is copied out.
   keep?(): void;
+  // takeReads returns page reads since arm and clears the count.
+  takeReads?(): { n: number; millis: number };
 };
 
 type Changed<T> = {
@@ -198,13 +200,16 @@ export class Slot<T extends Tree> {
   async commit(): Promise<ValStat<Dirty>> {
     if (this.tree === undefined) return err(Status.DatabaseError);
     const before = this.io.end / pageBytes;
+    const tSeal = performance.now();
     const st = await this.tree.flush();
     if (st !== Status.Success) return err(st);
     const count = this.io.end / pageBytes;
     if (!Number.isInteger(count) || !Number.isInteger(before)) {
       return err(Status.DatabaseError);
     }
-    return ok({ count, before, pages: this.io.takeDirty() });
+    const pages = this.io.takeDirty();
+    logSeal(this.name, pages.length, tSeal);
+    return ok({ count, before, pages });
   }
 
   // close releases the pager.
@@ -354,6 +359,9 @@ export class PageSlot<T extends Paged> {
   io: MapIO;
   tree: T | undefined;
   stale = false;
+  // readN counts page fetches since arm. readMillis is their time.
+  #readN = 0;
+  #readMillis = 0;
 
   // constructor names the store and the openers. create runs on an empty file.
   constructor(
@@ -379,7 +387,23 @@ export class PageSlot<T extends Paged> {
 
   // arm reads missing pages from store while this transaction is open.
   arm(store: IDBObjectStore): void {
-    this.io.arm((id) => readIDBPage(store, id));
+    this.#readN = 0;
+    this.#readMillis = 0;
+    this.io.arm((id) =>
+      readIDBPage(store, id, (millis) => {
+        this.#readN += 1;
+        this.#readMillis += millis;
+      })
+    );
+  }
+
+  // takeReads returns page reads since arm and clears the count.
+  takeReads(): { n: number; millis: number } {
+    const n = this.#readN;
+    const millis = Math.round(this.#readMillis);
+    this.#readN = 0;
+    this.#readMillis = 0;
+    return { n, millis };
   }
 
   // disarm drops that reader. Loaded pages stay until keep.
@@ -427,6 +451,7 @@ export class PageSlot<T extends Paged> {
   async commit(): Promise<ValStat<Dirty>> {
     if (this.tree === undefined) return err(Status.DatabaseError);
     const before = this.io.num();
+    const tSeal = performance.now();
     const st = await this.tree.flush();
     if (st !== Status.Success) return err(st);
     const count = this.io.num();
@@ -434,6 +459,7 @@ export class PageSlot<T extends Paged> {
       return err(Status.DatabaseError);
     }
     const pages = this.io.takeDirty();
+    logSeal(this.name, pages.length, tSeal);
     this.tree.keep();
     this.io.keep();
     return ok({ count, before, pages });
@@ -480,7 +506,9 @@ export function txn<T>(
         if (rst !== Status.Success) return err(rst);
         hit.hit = true;
       }
+      const tTree = performance.now();
       const [value, st] = await body();
+      const treeMillis = Math.round(performance.now() - tTree);
       if (st !== Status.Success) {
         if (write) {
           for (const slot of slots) slot.stale = true;
@@ -494,8 +522,16 @@ export function txn<T>(
         return ok({ value, writes: slots.map(() => undefined) });
       }
 
-      // Flush each pager. A tree that did not change writes no pages.
+      // tree is the edit before pages are sealed. read is fetches inside it.
       const names = slots.map((slot) => slot.name).join(",");
+      for (const slot of slots) {
+        const reads = slot.takeReads?.();
+        if (reads === undefined || reads.n < 1) continue;
+        console.info(`pages ${slot.name}: read ${reads.n} ${reads.millis}ms`);
+      }
+      console.info(`pages ${names}: tree ${treeMillis}ms`);
+
+      // Flush each pager. A tree that did not change writes no pages.
       const writes: (Dirty | undefined)[] = [];
       for (const slot of slots) {
         const [dirty, dst] = await slot.commit();
@@ -627,16 +663,26 @@ export function runSlots<T>(
 
 const pageLogEvery = 50;
 
+// logSeal prints the time spent sealing dirty pages.
+function logSeal(name: string, pages: number, t0: number): void {
+  if (pages < 1) return;
+  const millis = Math.round(performance.now() - t0);
+  console.info(`pages ${name}: seal ${millis}ms`);
+}
+
 // logPages records one page-file write. committed means the transaction finished.
+// millis is how long the queued puts waited to land.
 function logPages(
   name: string,
   done: number,
   total: number,
   committed: boolean,
+  millis?: number,
 ): void {
   if (total < 1) return;
   if (committed) {
-    console.info(`pages ${name}: committed ${done}/${total}`);
+    const took = millis === undefined ? "" : ` ${millis}ms`;
+    console.info(`pages ${name}: committed ${done}/${total}${took}`);
     return;
   }
   if (done > 1 && done < total && done % pageLogEvery !== 0) return;
@@ -705,6 +751,7 @@ async function apply<T>(
     total += write.pages.length + drop;
   }
   if (total >= 1) console.info(`pages ${label}: commit`);
+  const tPut = performance.now();
   logPages(label, 0, total, false);
 
   // step means one accepted page. Log the first, every 50, and the last.
@@ -747,17 +794,21 @@ async function apply<T>(
     if (stopped) return;
 
     // committed means the transaction finished and the pages are on disk.
-    logPages(label, total, total, true);
+    const putMillis = Math.round(performance.now() - tPut);
+    logPages(label, total, total, true, putMillis);
     end(ok(out.value));
   };
 }
 
 // readIDBPage reads one page. The get is issued before this promise waits.
+// took receives the fetch time. It runs before the promise resolves.
 function readIDBPage(
   store: IDBObjectStore,
   id: number,
+  took?: (millis: number) => void,
 ): Promise<ValStat<Uint8Array>> {
   // A finished transaction throws. The walk turns that into a status.
+  const tRead = performance.now();
   let req: IDBRequest;
   try {
     req = store.get(id);
@@ -767,6 +818,7 @@ function readIDBPage(
   return new Promise((resolve) => {
     req.onerror = () => resolve(err(Status.DatabaseError));
     req.onsuccess = () => {
+      if (took !== undefined) took(performance.now() - tRead);
       const page = copyPage(req.result);
       if (page === undefined) resolve(err(Status.InvalidMessage));
       else resolve(ok(page));

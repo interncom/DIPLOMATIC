@@ -199,6 +199,7 @@ export class PageIDB implements PageStore {
       const store = tx.objectStore(pageStore);
       let failed = false;
       let wrote = 0;
+      const tPut = performance.now();
 
       // Log puts as IndexedDB accepts them. committed is the durable commit.
       const step = () => {
@@ -209,8 +210,9 @@ export class PageIDB implements PageStore {
         failed = true;
       };
       tx.oncomplete = () => {
-        if (failed) console.info(`pages ${name}: failed`);
-        else logPages(name, total, total, true);
+        const putMillis = Math.round(performance.now() - tPut);
+        if (failed) console.info(`pages ${name}: failed ${putMillis}ms`);
+        else logPages(name, total, total, true, putMillis);
         finish(failed ? Status.DatabaseError : Status.Success);
       };
       tx.onerror = () => {
@@ -256,15 +258,18 @@ function dropTail(
 }
 
 // logPages records one page-file write. committed means the transaction finished.
+// millis is how long the queued puts waited to land.
 function logPages(
   name: string,
   done: number,
   total: number,
   committed: boolean,
+  millis?: number,
 ): void {
   if (total < 1) return;
   if (committed) {
-    console.info(`pages ${name}: committed ${done}/${total}`);
+    const took = millis === undefined ? "" : ` ${millis}ms`;
+    console.info(`pages ${name}: committed ${done}/${total}${took}`);
     return;
   }
   if (done > 1 && done < total && done % pageLogEvery !== 0) return;

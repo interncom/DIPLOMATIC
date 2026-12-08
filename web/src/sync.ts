@@ -274,6 +274,7 @@ export async function openPulled<Handle extends HostHandle>(
   const toStore: IStorableMessage[] = [];
   // Group seqs by host and realm so each downloads.deq is one store call.
   const deqGroups = new Map<string, DeqGroup>();
+  const tOpen = performance.now();
 
   for (const { dl, bodyCph } of items) {
     const { head, kdm, seq, host } = dl;
@@ -311,9 +312,20 @@ export async function openPulled<Handle extends HostHandle>(
     noteDeq(deqGroups, host, seq, dl.realm);
   }
 
+  // decrypt is bag open, including the body hash check.
+  const who = items[0].dl.host;
+  const openMillis = Math.round(performance.now() - tOpen);
+  console.info(`sync ${who}: decrypt ${items.length} ${openMillis}ms`);
+
+  const tAdd = performance.now();
   const statsStore = await store.messages.add(toStore);
+  const addMillis = Math.round(performance.now() - tAdd);
+  console.info(`sync ${who}: archive ${toStore.length} ${addMillis}ms`);
   // TODO: return batch status codes from deq too.
+  const tDeq = performance.now();
   await flushDeq(store, deqGroups);
+  const deqMillis = Math.round(performance.now() - tDeq);
+  console.info(`sync ${who}: deq ${items.length} ${deqMillis}ms`);
 
   for (let i = 0; i < statsStore.length; i++) {
     const st = statsStore[i];
@@ -796,12 +808,23 @@ export async function syncPull<Handle extends HostHandle>(
 
   let nextPull = pullBodies(conn, batches[0]);
 
+  // pullT0 is when this pull started. wait is how long the loop stalled on it.
+  let pullT0 = performance.now();
+
   for (let i = 0; i < batches.length; i++) {
+    const tWait = performance.now();
     const [pulled, pullStat] = await nextPull;
     if (pullStat !== Status.Success) {
       return pullStat;
     }
-    done += batches[i].length;
+    const now = performance.now();
+    const pullMillis = Math.round(now - pullT0);
+    const waitMillis = Math.round(now - tWait);
+    const n = batches[i].length;
+    console.info(
+      `sync ${host.label}: pull ${n} ${pullMillis}ms wait ${waitMillis}ms`,
+    );
+    done += n;
     if (onProgress) {
       onProgress({ phase: "pull", host: host.label, done, total });
     }
@@ -810,6 +833,7 @@ export async function syncPull<Handle extends HostHandle>(
     const nxt = batches[i + 1];
     if (nxt) {
       nextPull = pullBodies(conn, nxt);
+      pullT0 = performance.now();
     }
 
     if (onProgress) {

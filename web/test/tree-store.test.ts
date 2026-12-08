@@ -13,7 +13,7 @@ import { accountTree } from "../src/stores/tree/acct";
 import { DataTree } from "../src/stores/tree/data";
 import { APLD_APPLIED, APLD_ERROR, APLD_PENDING } from "../src/types";
 
-const stores = ["msgs", "hosts", "seqs", "ups", "dns", "realms"];
+const stores = ["msgs", "hosts", "seqs", "uplds", "dnlds", "realms"];
 
 // PageNote counts get requests and keeps the page maps those requests read.
 type PageNote = {

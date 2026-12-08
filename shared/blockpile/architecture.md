@@ -207,7 +207,7 @@ reopens that image. The commit itself writes the dirty pages.
 Each protocol table is its own pager, separate from the ent file and from the
 others. Wiping one file leaves the rest. The browser keeps those files in
 IndexedDB. `treeDataName` is `${data}-tree`: one database, one object store per
-table (`msgs`, `hosts`, `seqs`, `ups`, `dns`, `realms`). `treeMetaName` is
+table (`msgs`, `hosts`, `seqs`, `uplds`, `dnlds`, `realms`). `treeMetaName` is
 `meta-tree`, the catalog pager. A commit reads page 0, reloads the file when its
 commit count moved, mutates, and writes the dirty pages in that same
 transaction, so the main thread and the worker do not tear a pager. The message

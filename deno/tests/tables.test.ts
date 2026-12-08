@@ -7,7 +7,7 @@ import {
   type PageSeal,
   plainSeal,
 } from "../../shared/blockpile/btree/pageseal.ts";
-import { Dns } from "../../shared/blockpile/dbs/dns.ts";
+import { Dnlds } from "../../shared/blockpile/dbs/dnlds.ts";
 import { type DnRow } from "../../shared/blockpile/dbs/dnrow.ts";
 import { Hosts } from "../../shared/blockpile/dbs/hosts.ts";
 import { type HostRow } from "../../shared/blockpile/dbs/hostrow.ts";
@@ -20,7 +20,7 @@ import {
 } from "../../shared/blockpile/dbs/msgrow.ts";
 import { Realms } from "../../shared/blockpile/dbs/realms.ts";
 import { Seqs } from "../../shared/blockpile/dbs/seqs.ts";
-import { Ups } from "../../shared/blockpile/dbs/ups.ts";
+import { Uplds } from "../../shared/blockpile/dbs/uplds.ts";
 import { Ents } from "../../shared/blockpile/dbs/ents.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
@@ -302,30 +302,30 @@ Deno.test("a flush reopens the message pager", async () => {
 
 Deno.test("a missing upload deq does not rewrite the pager", async () => {
   const io = new MemIO();
-  const [ups, st] = await Ups.create(io, plain);
-  if (st !== Status.Success || ups === undefined) throw new Error("ups");
-  assertEquals(await ups.enq("h", [hash(1)]), Status.Success);
-  assertEquals(await ups.flush(), Status.Success);
-  const gen = ups.gen();
+  const [uplds, st] = await Uplds.create(io, plain);
+  if (st !== Status.Success || uplds === undefined) throw new Error("uplds");
+  assertEquals(await uplds.enq("h", [hash(1)]), Status.Success);
+  assertEquals(await uplds.flush(), Status.Success);
+  const gen = uplds.gen();
   const before = io.buf.slice();
-  assertEquals(await ups.deq("h", [hash(2)]), Status.Success);
-  assertEquals(await ups.flush(), Status.Success);
-  assertEquals(ups.gen(), gen);
+  assertEquals(await uplds.deq("h", [hash(2)]), Status.Success);
+  assertEquals(await uplds.flush(), Status.Success);
+  assertEquals(uplds.gen(), gen);
   assertEquals(io.buf, before);
-  assertEquals(await ups.deq("h", [hash(1)]), Status.Success);
-  assertEquals(await ups.flush(), Status.Success);
-  assertEquals(ups.gen(), gen + 1);
-  const [n, cst] = await ups.count();
+  assertEquals(await uplds.deq("h", [hash(1)]), Status.Success);
+  assertEquals(await uplds.flush(), Status.Success);
+  assertEquals(uplds.gen(), gen + 1);
+  const [n, cst] = await uplds.count();
   assertEquals(cst, Status.Success);
   assertEquals(n, 0);
-  ups.close();
+  uplds.close();
 });
 
 Deno.test("hosts, cursors, and queues are separate pagers", async () => {
   const hosts = await openOne(Hosts.create);
   const seqs = await openOne(Seqs.create);
-  const ups = await openOne(Ups.create);
-  const dns = await openOne(Dns.create);
+  const uplds = await openOne(Uplds.create);
+  const dnlds = await openOne(Dnlds.create);
   const host: HostRow = {
     label: "h",
     handle: "https://host.example/a",
@@ -347,7 +347,7 @@ Deno.test("hosts, cursors, and queues are separate pagers", async () => {
   const [seq, sst] = await seqs.get("h", "home", 1);
   assertEquals(sst, Status.Success);
   assertEquals(seq, 8);
-  assertEquals(await ups.enq("h", [hash(1), hash(2)]), Status.Success);
+  assertEquals(await uplds.enq("h", [hash(1), hash(2)]), Status.Success);
   const dn: DnRow = {
     host: "h",
     seq: 4,
@@ -359,9 +359,9 @@ Deno.test("hosts, cursors, and queues are separate pagers", async () => {
     len: 2,
     hsh: hash(1),
   };
-  assertEquals(await dns.put(dn), Status.Success);
+  assertEquals(await dnlds.put(dn), Status.Success);
   assertEquals(
-    await dns.put({ ...dn, seq: 9, label: "home", index: 1 }),
+    await dnlds.put({ ...dn, seq: 9, label: "home", index: 1 }),
     Status.Success,
   );
   const [got, gst] = await hosts.get("h");
@@ -369,14 +369,14 @@ Deno.test("hosts, cursors, and queues are separate pagers", async () => {
   assertEquals(got.clockOffset, -40);
   assertEquals(got.sub?.stat.usage, 2);
   assertEquals(got.sub?.dyn.quota, 0);
-  const [queued, ust] = await ups.list("h");
+  const [queued, ust] = await uplds.list("h");
   if (ust !== Status.Success) throw new Error("up");
   assertEquals(queued.length, 2);
-  assertEquals(await ups.deq("h", [hash(1)]), Status.Success);
-  const [n, cst] = await ups.count();
+  assertEquals(await uplds.deq("h", [hash(1)]), Status.Success);
+  const [n, cst] = await uplds.count();
   assertEquals(cst, Status.Success);
   assertEquals(n, 1);
-  const [rows, dst] = await dns.list();
+  const [rows, dst] = await dnlds.list();
   if (dst !== Status.Success) throw new Error("dn");
   assertEquals(rows.length, 2);
   const named = rows.find((row) => row.seq === 9);
@@ -384,27 +384,27 @@ Deno.test("hosts, cursors, and queues are separate pagers", async () => {
   assertEquals(named?.index, 1);
   const plain = rows.find((row) => row.seq === 4);
   assertEquals(plain?.label, undefined);
-  assertEquals(await dns.del("h", [4]), Status.Success);
+  assertEquals(await dnlds.del("h", [4]), Status.Success);
   assertEquals(await hosts.del("h"), Status.Success);
   const [kept, kst] = await seqs.has("h");
   assertEquals(kst, Status.Success);
   assertEquals(kept, true);
   assertEquals(await seqs.drop("h"), Status.Success);
-  assertEquals(await ups.drop("h"), Status.Success);
-  assertEquals(await dns.drop("h"), Status.Success);
-  const [left, lst] = await dns.list();
+  assertEquals(await uplds.drop("h"), Status.Success);
+  assertEquals(await dnlds.drop("h"), Status.Success);
+  const [left, lst] = await dnlds.list();
   if (lst !== Status.Success) throw new Error("left");
   assertEquals(left.length, 0);
   const [still, qst] = await seqs.has("h");
   assertEquals(qst, Status.Success);
   assertEquals(still, false);
-  const [noUp, nst] = await ups.count();
+  const [noUp, nst] = await uplds.count();
   assertEquals(nst, Status.Success);
   assertEquals(noUp, 0);
   hosts.close();
   seqs.close();
-  ups.close();
-  dns.close();
+  uplds.close();
+  dnlds.close();
 });
 
 Deno.test("wiping messages leaves realms and the ent file", async () => {

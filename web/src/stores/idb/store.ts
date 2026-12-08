@@ -24,13 +24,13 @@ async function protocolSeals(enclave: Enclave): Promise<ValStat<PagerSeals>> {
   if (hst !== Status.Success) return err(hst);
   const [seqs, qst] = await enclave.pageSeal("seqs");
   if (qst !== Status.Success) return err(qst);
-  const [ups, ust] = await enclave.pageSeal("ups");
+  const [uplds, ust] = await enclave.pageSeal("uplds");
   if (ust !== Status.Success) return err(ust);
-  const [dns, dst] = await enclave.pageSeal("dns");
+  const [dnlds, dst] = await enclave.pageSeal("dnlds");
   if (dst !== Status.Success) return err(dst);
   const [realms, rst] = await enclave.pageSeal("realms");
   if (rst !== Status.Success) return err(rst);
-  return ok({ msgs, hosts, seqs, ups, dns, realms });
+  return ok({ msgs, hosts, seqs, uplds, dnlds, realms });
 }
 
 export const ACCOUNTS_TABLE = "accounts";

@@ -1,4 +1,4 @@
-// Dns stores the download queue, one pager of its own.
+// Dnlds stores the download queue, one pager of its own.
 
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
@@ -9,26 +9,26 @@ import type { PageSeal } from "../btree/pageseal.ts";
 import { spillTake } from "../btree/spill.ts";
 import { dnKey, labelKey, readDnKey } from "./tabkey.ts";
 
-// Dns queues downloads under host, realm, and seq.
-export class Dns {
+// Dnlds queues downloads under host, realm, and seq.
+export class Dnlds {
   // constructor wraps the tree file.
   private constructor(private file: BtreeFile, private pager: Pager) {}
 
   // create allocates an empty download tree.
-  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Dns>> {
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Dnlds>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Dns(file, pager));
+      return ok(new Dnlds(file, pager));
     });
   }
 
   // open returns the tree flush stored.
-  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Dns>> {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Dnlds>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Dns(file, pager));
+      return ok(new Dnlds(file, pager));
     });
   }
 

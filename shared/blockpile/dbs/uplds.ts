@@ -1,4 +1,4 @@
-// Ups stores the upload queue, one pager of its own.
+// Uplds stores the upload queue, one pager of its own.
 
 import { hashBytes, Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
@@ -8,26 +8,26 @@ import { openDb, type PageIO } from "../btree/pager.ts";
 import type { PageSeal } from "../btree/pageseal.ts";
 import { labelKey, upKey } from "./tabkey.ts";
 
-// Ups queues message hashes per host. The value is empty.
-export class Ups {
+// Uplds queues message hashes per host. The value is empty.
+export class Uplds {
   // constructor wraps the tree file.
   private constructor(private file: BtreeFile) {}
 
   // create allocates an empty upload tree.
-  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Ups>> {
+  static async create(io: PageIO, seal: PageSeal): Promise<ValStat<Uplds>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.create(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Ups(file));
+      return ok(new Uplds(file));
     });
   }
 
   // open returns the tree flush stored.
-  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Ups>> {
+  static async open(io: PageIO, seal: PageSeal): Promise<ValStat<Uplds>> {
     return openDb(io, seal, async (pager) => {
       const [file, st] = await BtreeFile.open(pager);
       if (st !== Status.Success) return err(st);
-      return ok(new Ups(file));
+      return ok(new Uplds(file));
     });
   }
 

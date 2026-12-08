@@ -5,7 +5,7 @@ import { fileGenOff } from "../../shared/blockpile/btree/btreefile";
 import { Decoder } from "../../shared/codec";
 import { eidCodec, makeEID } from "../../shared/codecs/eid";
 import type { IKDM } from "../../shared/codecs/kdm";
-import { Dns } from "../../shared/blockpile/dbs/dns";
+import { Dnlds } from "../../shared/blockpile/dbs/dnlds";
 import type { DnRow } from "../../shared/blockpile/dbs/dnrow";
 import { Hosts } from "../../shared/blockpile/dbs/hosts";
 import type { HostRow } from "../../shared/blockpile/dbs/hostrow";
@@ -22,7 +22,7 @@ import { Realms } from "../../shared/blockpile/dbs/realms";
 import type { RealmRow } from "../../shared/blockpile/dbs/realmrow";
 import { Seqs } from "../../shared/blockpile/dbs/seqs";
 import type { SeqRow } from "../../shared/blockpile/dbs/tabkey";
-import { Ups } from "../../shared/blockpile/dbs/ups";
+import { Uplds } from "../../shared/blockpile/dbs/uplds";
 import { hashBytes, Status } from "../../shared/consts";
 import { nullKDM } from "../../shared/crypto/derivation";
 import type {
@@ -61,13 +61,13 @@ import { type IRealm, type IRealmStore, realmLabel } from "../realm";
 import { advanceRealm } from "../realm";
 import { Held, PageSlot, Slot, txn } from "./file";
 
-const dataTreeVersion = 2;
+const dataTreeVersion = 3;
 
 const storeMsgs = "msgs";
 const storeHosts = "hosts";
 const storeSeqs = "seqs";
-const storeUps = "ups";
-const storeDns = "dns";
+const storeUplds = "uplds";
+const storeDnlds = "dnlds";
 const storeRealms = "realms";
 
 // PagerSeals is one PageSeal per protocol file.
@@ -75,8 +75,8 @@ export type PagerSeals = {
   msgs: PageSeal;
   hosts: PageSeal;
   seqs: PageSeal;
-  ups: PageSeal;
-  dns: PageSeal;
+  uplds: PageSeal;
+  dnlds: PageSeal;
   realms: PageSeal;
 };
 
@@ -87,8 +87,8 @@ function sealsOf(seal: PageSeal | PagerSeals): PagerSeals {
       msgs: seal,
       hosts: seal,
       seqs: seal,
-      ups: seal,
-      dns: seal,
+      uplds: seal,
+      dnlds: seal,
       realms: seal,
     };
   }
@@ -108,8 +108,8 @@ export class DataTree {
   readonly msgs: PageSlot<Msgs>;
   readonly hostRows: Slot<Hosts>;
   readonly seqs: Slot<Seqs>;
-  readonly ups: Slot<Ups>;
-  readonly dns: Slot<Dns>;
+  readonly uplds: Slot<Uplds>;
+  readonly dnlds: Slot<Dnlds>;
   readonly realmRows: Slot<Realms>;
 
   // constructor binds the open database. Stores are created on the first use.
@@ -141,19 +141,19 @@ export class DataTree {
       (io, seal) => Seqs.open(io, seal),
       seals.seqs,
     );
-    this.ups = new Slot(
-      storeUps,
+    this.uplds = new Slot(
+      storeUplds,
       fileGenOff,
-      (io, seal) => Ups.create(io, seal),
-      (io, seal) => Ups.open(io, seal),
-      seals.ups,
+      (io, seal) => Uplds.create(io, seal),
+      (io, seal) => Uplds.open(io, seal),
+      seals.uplds,
     );
-    this.dns = new Slot(
-      storeDns,
+    this.dnlds = new Slot(
+      storeDnlds,
       fileGenOff,
-      (io, seal) => Dns.create(io, seal),
-      (io, seal) => Dns.open(io, seal),
-      seals.dns,
+      (io, seal) => Dnlds.create(io, seal),
+      (io, seal) => Dnlds.open(io, seal),
+      seals.dnlds,
     );
     this.realmRows = new Slot(
       storeRealms,
@@ -163,8 +163,8 @@ export class DataTree {
       seals.realms,
     );
     this.hosts = new TreeHosts(this);
-    this.uploads = new TreeUps(this);
-    this.downloads = new TreeDns(this);
+    this.uploads = new TreeUplds(this);
+    this.downloads = new TreeDnlds(this);
     this.messages = new TreeMsgs(this, crypto);
     this.realms = new TreeRealms(this);
   }
@@ -223,8 +223,8 @@ export class DataTree {
     this.msgs.close();
     this.hostRows.close();
     this.seqs.close();
-    this.ups.close();
-    this.dns.close();
+    this.uplds.close();
+    this.dnlds.close();
     this.realmRows.close();
     this.db.close();
   }
@@ -247,13 +247,17 @@ export async function openDataTree(
 
 // upgradeDataTree creates a store per protocol pager.
 function upgradeDataTree(db: IDBDatabase): void {
+  // Drop the version-2 queue stores. Queues rebuild on the next sync.
+  for (const old of ["ups", "dns"]) {
+    if (db.objectStoreNames.contains(old)) db.deleteObjectStore(old);
+  }
   for (
     const name of [
       storeMsgs,
       storeHosts,
       storeSeqs,
-      storeUps,
-      storeDns,
+      storeUplds,
+      storeDnlds,
       storeRealms,
     ]
   ) {
@@ -498,37 +502,37 @@ function cursorsOf(rows: SeqRow[]): RealmCursor[] {
   return out;
 }
 
-// TreeUps is the upload queue.
-class TreeUps implements IUploadQueue {
+// TreeUplds is the upload queue.
+class TreeUplds implements IUploadQueue {
   constructor(private data: DataTree) {}
 
   async enq(host: string, hshs: Iterable<Hash>): Promise<void> {
     const hashes = [...hshs];
-    const st = await this.data.write([this.data.ups], async () => {
-      const ups = this.data.ups.tree;
-      if (ups === undefined) return Status.DatabaseError;
-      return await ups.enq(host, hashes);
+    const st = await this.data.write([this.data.uplds], async () => {
+      const uplds = this.data.uplds.tree;
+      if (uplds === undefined) return Status.DatabaseError;
+      return await uplds.enq(host, hashes);
     });
     if (st !== Status.Success) die(st);
   }
 
   async deq(host: string, hshs: Iterable<Hash>): Promise<void> {
     const hashes = [...hshs];
-    const st = await this.data.write([this.data.ups], async () => {
-      const ups = this.data.ups.tree;
-      if (ups === undefined) return Status.DatabaseError;
-      return await ups.deq(host, hashes);
+    const st = await this.data.write([this.data.uplds], async () => {
+      const uplds = this.data.uplds.tree;
+      if (uplds === undefined) return Status.DatabaseError;
+      return await uplds.deq(host, hashes);
     });
     if (st !== Status.Success) die(st);
   }
 
   async list(host: string): Promise<Hash[]> {
     const [raw, st] = await this.data.read(
-      [this.data.ups],
+      [this.data.uplds],
       async (): Promise<ValStat<Uint8Array[]>> => {
-        const ups = this.data.ups.tree;
-        if (ups === undefined) return err(Status.DatabaseError);
-        return await ups.list(host);
+        const uplds = this.data.uplds.tree;
+        if (uplds === undefined) return err(Status.DatabaseError);
+        return await uplds.list(host);
       },
     );
     if (st !== Status.Success || raw === undefined) die(st);
@@ -543,11 +547,11 @@ class TreeUps implements IUploadQueue {
 
   async count(): Promise<number> {
     const [n, st] = await this.data.read(
-      [this.data.ups],
+      [this.data.uplds],
       async (): Promise<ValStat<number>> => {
-        const ups = this.data.ups.tree;
-        if (ups === undefined) return err(Status.DatabaseError);
-        return await ups.count();
+        const uplds = this.data.uplds.tree;
+        if (uplds === undefined) return err(Status.DatabaseError);
+        return await uplds.count();
       },
     );
     if (st !== Status.Success || n === undefined) die(st);
@@ -555,17 +559,17 @@ class TreeUps implements IUploadQueue {
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.ups], async () => {
-      const ups = this.data.ups.tree;
-      if (ups === undefined) return Status.DatabaseError;
-      return await ups.wipe();
+    const st = await this.data.write([this.data.uplds], async () => {
+      const uplds = this.data.uplds.tree;
+      if (uplds === undefined) return Status.DatabaseError;
+      return await uplds.wipe();
     });
     if (st !== Status.Success) die(st);
   }
 }
 
-// TreeDns is the download queue.
-class TreeDns implements IDownloadQueue {
+// TreeDnlds is the download queue.
+class TreeDnlds implements IDownloadQueue {
   constructor(private data: DataTree) {}
 
   async enq(msgs: Iterable<IDownloadMessage>): Promise<void> {
@@ -575,11 +579,11 @@ class TreeDns implements IDownloadQueue {
       if (row === undefined) die(Status.InvalidParam);
       rows.push(row);
     }
-    const st = await this.data.write([this.data.dns], async () => {
-      const dns = this.data.dns.tree;
-      if (dns === undefined) return Status.DatabaseError;
+    const st = await this.data.write([this.data.dnlds], async () => {
+      const dnlds = this.data.dnlds.tree;
+      if (dnlds === undefined) return Status.DatabaseError;
       for (const row of rows) {
-        const pst = await dns.put(row);
+        const pst = await dnlds.put(row);
         if (pst !== Status.Success) return pst;
       }
       return Status.Success;
@@ -591,21 +595,21 @@ class TreeDns implements IDownloadQueue {
     const list = [...seqs];
     const label = realm === undefined || realm.label === "" ? "" : realm.label;
     const index = realm === undefined ? 0 : realm.index;
-    const st = await this.data.write([this.data.dns], async () => {
-      const dns = this.data.dns.tree;
-      if (dns === undefined) return Status.DatabaseError;
-      return await dns.del(host, list, label, index);
+    const st = await this.data.write([this.data.dnlds], async () => {
+      const dnlds = this.data.dnlds.tree;
+      if (dnlds === undefined) return Status.DatabaseError;
+      return await dnlds.del(host, list, label, index);
     });
     if (st !== Status.Success) die(st);
   }
 
   async list(): Promise<IDownloadMessage[]> {
     const [rows, st] = await this.data.read(
-      [this.data.dns],
+      [this.data.dnlds],
       async (): Promise<ValStat<DnRow[]>> => {
-        const dns = this.data.dns.tree;
-        if (dns === undefined) return err(Status.DatabaseError);
-        return await dns.list();
+        const dnlds = this.data.dnlds.tree;
+        if (dnlds === undefined) return err(Status.DatabaseError);
+        return await dnlds.list();
       },
     );
     if (st !== Status.Success || rows === undefined) die(st);
@@ -620,11 +624,11 @@ class TreeDns implements IDownloadQueue {
 
   async count(): Promise<number> {
     const [n, st] = await this.data.read(
-      [this.data.dns],
+      [this.data.dnlds],
       async (): Promise<ValStat<number>> => {
-        const dns = this.data.dns.tree;
-        if (dns === undefined) return err(Status.DatabaseError);
-        return await dns.count();
+        const dnlds = this.data.dnlds.tree;
+        if (dnlds === undefined) return err(Status.DatabaseError);
+        return await dnlds.count();
       },
     );
     if (st !== Status.Success || n === undefined) die(st);
@@ -632,10 +636,10 @@ class TreeDns implements IDownloadQueue {
   }
 
   async wipe(): Promise<void> {
-    const st = await this.data.write([this.data.dns], async () => {
-      const dns = this.data.dns.tree;
-      if (dns === undefined) return Status.DatabaseError;
-      return await dns.wipe();
+    const st = await this.data.write([this.data.dnlds], async () => {
+      const dnlds = this.data.dnlds.tree;
+      if (dnlds === undefined) return Status.DatabaseError;
+      return await dnlds.wipe();
     });
     if (st !== Status.Success) die(st);
   }

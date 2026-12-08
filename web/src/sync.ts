@@ -468,8 +468,8 @@ function downloadFor(
 
 // Drop is queued work a peeked head should leave.
 type Drop = {
-  ups: Hash[];
-  dns: Map<string, DeqGroup>;
+  uplds: Hash[];
+  dnlds: Map<string, DeqGroup>;
 };
 
 // noteDrop records one head the host already stored, or a repeat in this batch.
@@ -480,8 +480,8 @@ function noteDrop(
   item: OpenedHead,
   upload: boolean,
 ) {
-  if (upload) drop.ups.push(item.headEncHash);
-  noteDeq(drop.dns, host, item.seq, realm);
+  if (upload) drop.uplds.push(item.headEncHash);
+  noteDeq(drop.dnlds, host, item.seq, realm);
 }
 
 // flushDrop removes queued rows noteDrop recorded. A miss does not write.
@@ -490,22 +490,22 @@ async function flushDrop<Handle extends HostHandle>(
   host: string,
   drop: Drop,
 ): Promise<void> {
-  if (drop.ups.length > 0) {
+  if (drop.uplds.length > 0) {
     const want = new Set<string>();
-    for (const hash of drop.ups) want.add(btob64(hash));
+    for (const hash of drop.uplds) want.add(btob64(hash));
     const hit: Hash[] = [];
     for (const hash of await store.uploads.list(host)) {
       if (want.has(btob64(hash))) hit.push(hash);
     }
     if (hit.length > 0) await store.uploads.deq(host, hit);
   }
-  if (drop.dns.size < 1) return;
+  if (drop.dnlds.size < 1) return;
   const have = new Set<string>();
   for (const row of await store.downloads.list()) {
     const realm = row.realm ?? nullKDM;
     have.add(`${row.host}\0${realmKey(realm)}\0${row.seq}`);
   }
-  for (const g of drop.dns.values()) {
+  for (const g of drop.dnlds.values()) {
     const key = realmKey(g.realm ?? nullKDM);
     const seqs: number[] = [];
     for (const seq of g.seqs) {
@@ -517,7 +517,7 @@ async function flushDrop<Handle extends HostHandle>(
 
 // freshDrop is an empty drop for one peek or notification batch.
 function freshDrop(): Drop {
-  return { ups: [], dns: new Map() };
+  return { uplds: [], dnlds: new Map() };
 }
 
 // archiveHas reports which hashes the archive stores, in the same order.

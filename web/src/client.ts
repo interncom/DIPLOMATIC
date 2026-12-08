@@ -560,8 +560,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
   // dropHostQueues removes this host's upload and download rows.
   private async dropHostQueues(label: string) {
     // Clear this host's uploads in one deq.
-    const ups = await this.store.uploads.list(label);
-    await this.store.uploads.deq(label, ups);
+    const uplds = await this.store.uploads.list(label);
+    await this.store.uploads.deq(label, uplds);
 
     // Downloads are keyed by realm, so deq each realm's seqs.
     const groups = new Map<string, { realm?: IKDM; seqs: number[] }>();

@@ -236,25 +236,28 @@ be wiped without these.
 
 The message key is a 4-byte row id. A new message takes the next id and appends.
 The value starts with the 32-byte hash, then the archive row: eid, off, ctr,
-type, body, the apld letter, and the realm label. `f` is pending, `t` is
-applied, and `e` is an error. A value that fits in the leaf stays there. A
-longer body is a chain of overflow pages. Those pages are not reused. A hash
-already stored is left as it is. A delete drops that row id and does not reuse
-it.
+type, body, and the realm label. The apld letter is not in that row. `f` is
+pending, `t` is applied, and `e` is an error. A value that fits in the leaf
+stays there. A longer body is a chain of overflow pages. Those pages are not
+reused. A hash already stored is left as it is. A delete drops that row id and
+does not reuse it.
 
 The hash index maps the hash to that row id, so a point read is one index
 descent and one row read. `has` stops at the index. The eid index key is the
 eid, the counter, the offset, then the row id, so the newest message for an eid
 is the last key of that prefix. The apld index key is the letter and the row id.
-`count` and a filtered `list` walk that prefix. Marking a message keeps its row
-id and moves the apld key.
+Its value is empty, or the error status as a varint. `count` and a filtered
+`list` walk that prefix. A point read probes pending, then applied, then error.
+Marking a message keeps its row id and moves the apld key. It does not rewrite
+the row. An insert passes edge. A mark does not, because that key is not the
+right edge.
 
 | Tree     | Key                                        | Value                   | `edge` |
 | -------- | ------------------------------------------ | ----------------------- | ------ |
 | msg      | 4-byte row id                              | hash, then archive row  | yes    |
 | hash     | 32-byte hash                               | 4-byte row id           | no     |
 | msg eid  | eid, 8-byte ctr, 8-byte off, 4-byte id     | empty                   | yes    |
-| msg apld | apld letter, 4-byte row id                 | empty                   | yes    |
+| msg apld | apld letter, 4-byte row id                 | empty, or error varint  | yes    |
 | host     | length byte, label                         | handle, idx, clock, sub | no     |
 | seq      | host label, realm label, 4-byte index      | 8-byte lastSeq          | no     |
 | up       | host label, 32-byte hash                   | empty                   | no     |

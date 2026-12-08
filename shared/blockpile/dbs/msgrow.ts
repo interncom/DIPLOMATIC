@@ -4,7 +4,7 @@ import { Decoder, decodeVarInt, Encoder } from "../../codec.ts";
 import { Status } from "../../consts.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 import { putBE } from "../btree/bytes.ts";
-import { prefixEnd } from "./indexes.ts";
+import { emptyVal, prefixEnd } from "./indexes.ts";
 import { spillMaxLen, type SpillPull } from "../btree/spill.ts";
 import {
   be32,
@@ -30,9 +30,8 @@ const errMaxLen = 5;
 
 const flagTyp = 1;
 const flagBody = 2;
-const flagErr = 4;
-const flagRlm = 8;
-const msgFlags = 15;
+const flagRlm = 4;
+const msgFlags = flagTyp | flagBody | flagRlm;
 
 // MsgRow is one archived message. The hash is stored ahead of these bytes.
 export type MsgRow = {
@@ -96,6 +95,36 @@ export function apldKey(apld: number, rowId: number): Uint8Array {
   return out;
 }
 
+// MsgPacked means a decoded message. Its apld letter lives in the index.
+type MsgPacked = Omit<MsgRow, "apld" | "err">;
+
+// apldVal is the value stored under an apld key. An error code is a varint.
+export function apldVal(apld: number, code?: number): ValStat<Uint8Array> {
+  if (!isApld(apld)) return err(Status.InvalidParam);
+  if (code !== undefined && !safe(code)) return err(Status.InvalidParam);
+  if (apld !== apldError || code === undefined) return ok(emptyVal);
+  const enc = new Encoder();
+  const st = enc.writeVarInt(code, errMaxLen);
+  if (st !== Status.Success) return err(st);
+  return ok(enc.result());
+}
+
+// readApldVal reads the error code in an apld value. Empty means there is none.
+export function readApldVal(
+  apld: number,
+  val: Uint8Array,
+): ValStat<number | undefined> {
+  if (val.byteLength === 0) return ok(undefined);
+  if (val.byteLength > errMaxLen) return err(Status.VarLimitExceeded);
+  if (apld !== apldError) return err(Status.InvalidMessage);
+  const [res, st] = decodeVarInt(val);
+  if (st !== Status.Success || res === undefined) return err(bad(st));
+  if (res.bytesRead !== val.byteLength) return err(Status.InvalidMessage);
+  const num = typeof res.value === "bigint" ? Number(res.value) : res.value;
+  if (!safe(num)) return err(Status.InvalidMessage);
+  return ok(num);
+}
+
 // stripBody returns row without its body.
 export function stripBody(row: MsgRow): MsgRow {
   const next: MsgRow = {
@@ -112,9 +141,8 @@ export function stripBody(row: MsgRow): MsgRow {
   return next;
 }
 
-// encodeMsg packs a message. The hash is not in the value.
+// encodeMsg packs a message. The hash and the apld letter are not in the value.
 export function encodeMsg(row: MsgRow): ValStat<Uint8Array> {
-  if (!isApld(row.apld)) return err(Status.InvalidParam);
   if (row.eid.byteLength < 1 || row.eid.byteLength > eidMaxLen) {
     return err(Status.InvalidParam);
   }
@@ -122,14 +150,12 @@ export function encodeMsg(row: MsgRow): ValStat<Uint8Array> {
   if (row.body !== undefined && row.body.byteLength > spillMaxLen) {
     return err(Status.VarLimitExceeded);
   }
-  if (row.err !== undefined && !safe(row.err)) return err(Status.InvalidParam);
   let flags = 0;
   if (row.typ.length > 0) flags |= flagTyp;
   if (row.body !== undefined && row.body.byteLength > 0) flags |= flagBody;
-  if (row.apld === apldError && row.err !== undefined) flags |= flagErr;
   if (row.rlm !== undefined && row.rlm.length > 0) flags |= flagRlm;
   const enc = new Encoder();
-  enc.writeBytes(Uint8Array.of(row.apld, flags));
+  enc.writeBytes(Uint8Array.of(flags));
   let st = enc.writeVarBytes(row.eid, eidMaxLen);
   if (st !== Status.Success) return err(st);
   st = enc.writeVarInt(row.off, numMaxLen);
@@ -144,10 +170,6 @@ export function encodeMsg(row: MsgRow): ValStat<Uint8Array> {
     st = enc.writeVarBytes(row.body, spillMaxLen);
     if (st !== Status.Success) return err(st);
   }
-  if ((flags & flagErr) !== 0 && row.err !== undefined) {
-    st = enc.writeVarInt(row.err, errMaxLen);
-    if (st !== Status.Success) return err(st);
-  }
   if ((flags & flagRlm) !== 0 && row.rlm !== undefined) {
     st = enc.writeVarString(row.rlm, rlmMaxLen);
     if (st !== Status.Success) return err(st);
@@ -155,16 +177,13 @@ export function encodeMsg(row: MsgRow): ValStat<Uint8Array> {
   return ok(enc.result());
 }
 
-// decodeMsg reads a message value.
-export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
+// decodeMsg reads a message value. The apld letter is not in these bytes.
+export function decodeMsg(raw: Uint8Array): ValStat<MsgPacked> {
   const dec = new Decoder(raw);
-  const [head, hst] = dec.readBytes(2);
+  const [head, hst] = dec.readBytes(1);
   if (hst !== Status.Success) return err(hst);
-  const apld = head[0] ?? 0;
-  const flags = head[1] ?? 0;
-  if (!isApld(apld) || (flags & ~msgFlags) !== 0) {
-    return err(Status.InvalidMessage);
-  }
+  const flags = head[0] ?? 0;
+  if ((flags & ~msgFlags) !== 0) return err(Status.InvalidMessage);
   const [eid, est] = dec.readVarBytes(eidMaxLen);
   if (est !== Status.Success) return err(est);
   if (eid.byteLength < 1) return err(Status.InvalidMessage);
@@ -176,7 +195,7 @@ export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
   if (cst !== Status.Success || !safe(ctr)) {
     return err(cst === Status.Success ? Status.InvalidMessage : cst);
   }
-  const row: MsgRow = { eid, off, ctr, typ: "", apld };
+  const row: MsgPacked = { eid, off, ctr, typ: "" };
   if ((flags & flagTyp) !== 0) {
     const [typ, st] = dec.readVarString(typMaxLen);
     if (st !== Status.Success) return err(st);
@@ -186,13 +205,6 @@ export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
     const [body, st] = dec.readVarBytes(spillMaxLen);
     if (st !== Status.Success) return err(st);
     row.body = body;
-  }
-  if ((flags & flagErr) !== 0) {
-    const [code, st] = dec.readVarInt(errMaxLen);
-    if (st !== Status.Success || !safe(code)) {
-      return err(st === Status.Success ? Status.InvalidMessage : st);
-    }
-    row.err = code;
   }
   if ((flags & flagRlm) !== 0) {
     const [rlm, st] = dec.readVarString(rlmMaxLen);
@@ -204,16 +216,13 @@ export function decodeMsg(raw: Uint8Array): ValStat<MsgRow> {
 }
 
 // decodeHead reads a message and skips its body bytes. len is that size.
-export async function decodeHead(pull: SpillPull): Promise<ValStat<MsgRow>> {
-  const [head, hst] = await pull.take(2);
+export async function decodeHead(pull: SpillPull): Promise<ValStat<MsgPacked>> {
+  const [head, hst] = await pull.take(1);
   if (hst !== Status.Success || head === undefined) {
     return err(bad(hst));
   }
-  const apld = head[0] ?? 0;
-  const flags = head[1] ?? 0;
-  if (!isApld(apld) || (flags & ~msgFlags) !== 0) {
-    return err(Status.InvalidMessage);
-  }
+  const flags = head[0] ?? 0;
+  if ((flags & ~msgFlags) !== 0) return err(Status.InvalidMessage);
   const [eid, est] = await pullBytes(pull, eidMaxLen);
   if (est !== Status.Success || eid === undefined) return err(bad(est));
   if (eid.byteLength < 1) return err(Status.InvalidMessage);
@@ -221,7 +230,7 @@ export async function decodeHead(pull: SpillPull): Promise<ValStat<MsgRow>> {
   if (ost !== Status.Success || !safe(off)) return err(bad(ost));
   const [ctr, cst] = await pullVar(pull, numMaxLen);
   if (cst !== Status.Success || !safe(ctr)) return err(bad(cst));
-  const row: MsgRow = { eid, off, ctr, typ: "", apld };
+  const row: MsgPacked = { eid, off, ctr, typ: "" };
   if ((flags & flagTyp) !== 0) {
     const [typ, st] = await pullText(pull, typMaxLen);
     if (st !== Status.Success || typ === undefined) return err(bad(st));
@@ -234,11 +243,6 @@ export async function decodeHead(pull: SpillPull): Promise<ValStat<MsgRow>> {
     const skipped = await pull.skip(len);
     if (skipped !== Status.Success) return err(skipped);
     if (len > 0) row.len = len;
-  }
-  if ((flags & flagErr) !== 0) {
-    const [code, st] = await pullVar(pull, errMaxLen);
-    if (st !== Status.Success || !safe(code)) return err(bad(st));
-    row.err = code;
   }
   if ((flags & flagRlm) !== 0) {
     const [rlm, st] = await pullText(pull, rlmMaxLen);

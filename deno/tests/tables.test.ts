@@ -180,12 +180,89 @@ Deno.test("apld filters list and count, and mark moves the row", async () => {
   if (kst !== Status.Success) throw new Error("keys");
   assertEquals(keys.length, 2);
   assertEquals(await msgs.del([hash(2)]), Status.Success);
+  const [badN, bnst] = await msgs.count(apldError);
+  assertEquals(bnst, Status.Success);
+  assertEquals(badN, 0);
   const [left, lst] = await msgs.count();
   assertEquals(lst, Status.Success);
   assertEquals(left, 1);
   const [gone, gst] = await msgs.last(eid(2));
   assertEquals(gst, Status.Success);
   assertEquals(gone, undefined);
+});
+
+Deno.test("mark moves the apld letter without copying the body", async () => {
+  const { io, msgs } = await openMsgs();
+  const body = new Uint8Array(5000);
+  body[0] = 4;
+  body[4999] = 5;
+  const row = msg(1, 1);
+  row.body = body;
+  assertEquals(await msgs.put(hash(1), row), Status.Success);
+  assertEquals(await msgs.flush(), Status.Success);
+  const before = io.buf.byteLength;
+  assertEquals(
+    await msgs.mark([hash(1), hash(9)], apldApplied),
+    Status.Success,
+  );
+  assertEquals(await msgs.flush(), Status.Success);
+  assertEquals(io.buf.byteLength, before);
+  const [got, st] = await msgs.get(hash(1));
+  if (st !== Status.Success || got === undefined) throw new Error("get");
+  assertEquals(got.apld, apldApplied);
+  assertEquals(got.err, undefined);
+  assertEquals(got.body, body);
+  const [all, lst] = await msgs.list({ body: false });
+  if (lst !== Status.Success) throw new Error("list");
+  assertEquals(all.length, 1);
+  assertEquals(all[0]?.row.apld, apldApplied);
+  assertEquals(all[0]?.row.len, 5000);
+  assertEquals(all[0]?.row.body, undefined);
+  assertEquals(
+    await msgs.mark([hash(1)], apldError, Status.InvalidMessage),
+    Status.Success,
+  );
+  assertEquals(await msgs.flush(), Status.Success);
+  assertEquals(io.buf.byteLength, before);
+  const [bad, bst] = await msgs.get(hash(1));
+  if (bst !== Status.Success || bad === undefined) throw new Error("bad");
+  assertEquals(bad.apld, apldError);
+  assertEquals(bad.err, Status.InvalidMessage);
+  assertEquals(bad.body, body);
+  assertEquals(
+    await msgs.mark([hash(1)], apldError, Status.HashMismatch),
+    Status.Success,
+  );
+  assertEquals(await msgs.flush(), Status.Success);
+  assertEquals(io.buf.byteLength, before);
+  const [errs, est] = await msgs.list({ apld: apldError });
+  if (est !== Status.Success) throw new Error("errs");
+  assertEquals(errs.length, 1);
+  assertEquals(errs[0]?.row.err, Status.HashMismatch);
+  assertEquals(errs[0]?.row.body, body);
+  assertEquals(
+    await msgs.mark([hash(1)], apldError, Status.HashMismatch),
+    Status.Success,
+  );
+  assertEquals(await msgs.flush(), Status.Success);
+  assertEquals(io.buf.byteLength, before);
+  msgs.close();
+  const again = await reopenMsgs(io);
+  const [kept, kst] = await again.get(hash(1));
+  if (kst !== Status.Success || kept === undefined) throw new Error("kept");
+  assertEquals(kept.apld, apldError);
+  assertEquals(kept.err, Status.HashMismatch);
+  assertEquals(kept.body, body);
+  const born = msg(2, 1);
+  born.apld = apldError;
+  born.err = Status.InvalidMessage;
+  assertEquals(await again.put(hash(2), born), Status.Success);
+  const [other, ost] = await again.get(hash(2));
+  if (ost !== Status.Success || other === undefined) throw new Error("other");
+  assertEquals(other.apld, apldError);
+  assertEquals(other.err, Status.InvalidMessage);
+  assertEquals(other.body, Uint8Array.of(2, 1));
+  again.close();
 });
 
 Deno.test("a body larger than a leaf round-trips", async () => {

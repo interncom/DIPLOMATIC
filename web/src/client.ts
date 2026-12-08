@@ -38,8 +38,10 @@ import { CoalesceTail, Debounced, defaultSyncDebounceMs } from "./coalesce";
 import { dipLog } from "./verbose";
 import { sortByHlcDesc } from "./hlc";
 import {
+  defaultImportProgressEvery,
   defaultPeekProgressEvery,
   idleProgress,
+  shouldEmitImportProgress,
   SyncProgressEvent,
 } from "./progress";
 import {
@@ -83,14 +85,20 @@ import {
   WipeOpts,
 } from "./types";
 
-// batchEnd is the index after this archive batch. A batch is 100 messages or 100KB.
+// batchMaxNum is the most messages one apply commits.
+const batchMaxNum = 100;
+
+// batchMaxBytes is the most body bytes one apply commits.
+const batchMaxBytes = 100 * 1024;
+
+// batchEnd is the index after this archive batch.
 function batchEnd(ordered: readonly IStoredMessage[], from: number): number {
   let totalBytes = 0;
   let count = 0;
   let end = from;
   for (
     let i = from;
-    i < ordered.length && count < 100 && totalBytes < 100 * 1024;
+    i < ordered.length && count < batchMaxNum && totalBytes < batchMaxBytes;
     i++
   ) {
     const row = ordered[i];
@@ -212,8 +220,15 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     const prev = this.lastProgress;
     this.lastProgress = ev;
     const same = prev.phase === ev.phase && prev.host === ev.host;
-    // Import and exec paint on every tick of the same phase.
-    if (!same || ev.phase === "import" || ev.phase === "exec") {
+    // Exec paints each batch. Import paints on a message stride.
+    const importTick = ev.phase === "import" && shouldEmitImportProgress(
+      prev.phase === "import" ? prev.done ?? 0 : 0,
+      prev.phase === "import" ? prev.total ?? 0 : 0,
+      ev.done ?? 0,
+      ev.total ?? 0,
+      defaultImportProgressEvery,
+    );
+    if (!same || ev.phase === "exec" || importTick) {
       this.xferState.emit();
     }
 
@@ -453,30 +468,22 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       const tList = performance.now();
       const pending = await this.store.messages.list({
         apld: APLD_PENDING,
-        body: false,
+        body: true,
       });
       if (pending.length < 1) {
         return [];
       }
       const listMillis = Math.round(performance.now() - tList);
       console.info(`sync: list ${pending.length} ${listMillis}ms`);
-      // Newest HLC first: final ent state appears early; obsolete ops still
-      // no-op in EntDB. (IDB list order by apld index is not HLC order.)
-      const ordered = sortByHlcDesc(pending, (m) => m.head);
+
+      // Index order. The notify waits until this drain ends.
       const stats: Status[] = [];
       const toUpload: Hash[] = [];
       let from = 0;
-      while (from < ordered.length) {
-        const end = batchEnd(ordered, from);
-        const part = ordered.slice(from, end);
-        const loaded = await this.bodies(part);
-        if (loaded === undefined) {
-          while (stats.length < ordered.length) {
-            stats.push(Status.DatabaseError);
-          }
-          break;
-        }
-        const partStats = await this.applyStored(loaded);
+      while (from < pending.length) {
+        const end = batchEnd(pending, from);
+        const part = pending.slice(from, end);
+        const partStats = await this.applyStored(part);
         for (let i = 0; i < part.length; i++) {
           const st = partStats[i] ?? Status.InternalError;
           stats.push(st);
@@ -1380,46 +1387,64 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       });
     };
 
-    // Apply and drop the batch. A later bad body leaves earlier msgs stored.
-    const flush = async (): Promise<Status> => {
+    // writeP is the archive commit in flight. The next chunk decrypts over it.
+    let writeP: Promise<Status> = Promise.resolve(Status.Success);
+
+    // start commits this batch as one pull-sized chunk.
+    const start = () => {
       const realm = batchRealm;
       const msgs = batch;
-      if (realm === undefined || msgs.length < 1) return Status.Success;
+      if (realm === undefined || msgs.length < 1) return;
       batch = [];
       batchBytes = 0;
-      console.time(`import: applying [${done}, ${done + msgs.length}]`);
-      const statsBatch = await this.apply(msgs, {
-        enqueueUpload: true,
-        triggerUpload: false,
-        realm,
-      });
-      console.timeEnd(`import: applying [${done}, ${done + msgs.length}]`);
-      for (let i = 0; i < msgs.length; i++) {
-        const stat = statsBatch[i];
-        if (stat !== Status.Success && stat !== Status.NoChange) {
-          console.warn(
-            `failed to import msg ${done + i}: ${Status[stat]}`,
-          );
+      const from = done;
+      writeP = writeP.then(async (prev) => {
+        if (prev !== Status.Success) return prev;
+        console.time(`import: applying [${from}, ${from + msgs.length}]`);
+        const statsBatch = await this.apply(msgs, {
+          enqueueUpload: true,
+          triggerUpload: false,
+          realm,
+        });
+        console.timeEnd(`import: applying [${from}, ${from + msgs.length}]`);
+        for (let i = 0; i < msgs.length; i++) {
+          const stat = statsBatch[i];
+          if (stat !== Status.Success && stat !== Status.NoChange) {
+            console.warn(
+              `failed to import msg ${from + i}: ${Status[stat]}`,
+            );
+          }
         }
-      }
-      done += msgs.length;
-      publish();
+        done += msgs.length;
+        publish();
+        return Status.Success;
+      });
+    };
+
+    // wait lets the in-flight commit finish, then starts the batch now full.
+    const wait = async (): Promise<Status> => {
+      const prev = await writeP;
+      if (prev !== Status.Success) return prev;
+      start();
       return Status.Success;
     };
 
     let st = Status.Success;
+    // One entity paint for the file. Mem still updates on each batch.
+    this.state.holdNotify?.();
     try {
       st = await Exim.eachMsg(bytes, crypto, key, async (realm, msg, at) => {
         bytesDone = at;
         if (batchRealm !== undefined && !kdmEq(batchRealm, realm)) {
-          const flushed = await flush();
+          const flushed = await wait();
           if (flushed !== Status.Success) return flushed;
         }
         batchRealm = realm;
         batch.push(msg);
         batchBytes += msg.head.len;
-        if (batch.length >= 100 || batchBytes >= 100 * 1024) {
-          return await flush();
+        if (batchBytes >= defaultMaxPullBytes) {
+          const flushed = await wait();
+          if (flushed !== Status.Success) return flushed;
         }
         return Status.Success;
       }, async (rows) => {
@@ -1441,11 +1466,15 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
         publish();
         return Status.Success;
       });
-      await flush();
+      const queued = await wait();
+      if (st === Status.Success) st = queued;
+      const committed = await writeP;
+      if (st === Status.Success) st = committed;
     } finally {
       key.fill(0);
       bytes = new Uint8Array(0);
       console.timeEnd("import");
+      this.state.releaseNotify?.();
     }
 
     this.emitProgress({ phase: "idle" });

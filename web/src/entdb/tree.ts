@@ -747,7 +747,7 @@ class StoreIO implements PageIO {
     return this.#walk;
   }
 
-  // prime reads the whole file once. Later lookups use that image.
+  // prime reads the fixed pages once. An overflow page is read with its record.
   prime(): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
     // A dirty file is mid-commit. Planting this read would replace it.
     if (this.#dirty.size > 0) return Promise.resolve(ok(undefined));
@@ -774,24 +774,47 @@ class StoreIO implements PageIO {
     this.#pages.set(0, kept);
   }
 
-  // imageOf cursors every page into one buffer and splits out views.
-  // A file that is not one page per id is loaded a page at a time.
+  // imageOf reads each fixed page once. An overflow page stays on disk.
   async #imageOf(): Promise<
     ValStat<Array<readonly [number, Uint8Array]> | undefined>
   > {
     const stamp = this.#stamp;
-    const [buf, st] = await this.store.read();
+    const [rows, st] = await this.store.entries();
     this.#priming = undefined;
-    if (st === Status.InvalidMessage) return await this.#loadComposite(stamp);
     if (st !== Status.Success) return err(st);
     // The file changed while this cursor ran. Keep the pages already stored.
     if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
-    if (buf === undefined || buf.byteLength === 0) {
-      return ok(undefined);
+    if (rows.length === 0) return ok(undefined);
+    const buf = this.#pack(rows);
+    if (buf !== undefined) return this.#setImage(buf);
+    return this.#loadComposite(rows);
+  }
+
+  // pack joins a dense file of fixed pages. A hole or a longer page is undefined.
+  #pack(rows: Array<readonly [number, Uint8Array]>): Uint8Array | undefined {
+    const head = rows[0];
+    if (head === undefined || head[0] !== 0) return undefined;
+    const n = this.#fileCount(head[1]);
+    if (n !== rows.length) return undefined;
+    const buf = new Uint8Array(n * pageBytes);
+    for (let i = 0; i < n; i++) {
+      const row = rows[i];
+      if (
+        row === undefined || row[0] !== i || row[1].byteLength !== pageBytes
+      ) {
+        return undefined;
+      }
+      buf.set(row[1], i * pageBytes);
     }
-    if (buf.byteLength % pageBytes !== 0) return err(Status.InvalidMessage);
+    return buf;
+  }
+
+  // setImage keeps one buffer and a view of each page.
+  #setImage(
+    buf: Uint8Array,
+  ): ValStat<Array<readonly [number, Uint8Array]>> {
     const n = buf.byteLength / pageBytes;
-    const head = buf.slice(0, pageBytes);
+    const head = buf.subarray(0, pageBytes);
     this.#pages.set(0, head);
     this.#count = n;
     this.#known = true;
@@ -805,14 +828,10 @@ class StoreIO implements PageIO {
     return ok(pages);
   }
 
-  // loadComposite loads pages that are not one packed image. A hole stays absent.
-  async #loadComposite(
-    stamp: number,
-  ): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
-    const [rows, st] = await this.store.entries();
-    if (st !== Status.Success) return err(st);
-    if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
-    if (rows.length === 0) return ok(undefined);
+  // loadComposite installs fixed pages that are not one packed image. A hole stays absent.
+  #loadComposite(
+    rows: Array<readonly [number, Uint8Array]>,
+  ): ValStat<Array<readonly [number, Uint8Array]>> {
     let head: Uint8Array | undefined;
     for (const [id, page] of rows) {
       if (id === 0) head = page;

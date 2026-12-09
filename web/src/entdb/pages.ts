@@ -69,7 +69,7 @@ export class PageIDB implements PageStore {
     });
   }
 
-  // entries lists stored pages in id order. A missing id is left out.
+  // entries lists fixed pages in id order. A longer page is left out.
   entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>> {
     return new Promise((resolve) => {
       let done = false;
@@ -102,11 +102,21 @@ export class PageIDB implements PageStore {
           return;
         }
         const key = cur.key;
-        const page = copyPage(cur.value);
         if (typeof key !== "number" || !Number.isInteger(key) || key < 0) {
           finish(err(Status.InvalidMessage));
           return;
         }
+        // An overflow page is not part of the fixed-page image.
+        const len = storedLen(cur.value);
+        if (len === undefined) {
+          finish(err(Status.InvalidMessage));
+          return;
+        }
+        if (len !== pageBytes) {
+          cur.continue();
+          return;
+        }
+        const page = copyPage(cur.value);
         if (page === undefined) {
           finish(err(Status.InvalidMessage));
           return;
@@ -323,6 +333,14 @@ function packPages(pages: Uint8Array[]): Uint8Array | undefined {
   const buf = new Uint8Array(pages.length * pageBytes);
   for (let i = 0; i < pages.length; i++) buf.set(pages[i], i * pageBytes);
   return buf;
+}
+
+// storedLen is the byte length of one stored page. Anything else is undefined.
+function storedLen(value: unknown): number | undefined {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    return value.byteLength;
+  }
+  return undefined;
 }
 
 // copyPage copies one stored page. IndexedDB may reuse the value buffer.

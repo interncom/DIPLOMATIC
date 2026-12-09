@@ -436,14 +436,16 @@ export class Ents {
     return new Decoder(cell).readStruct(entRowCodec);
   }
 
-  // overflowRow reads one overflow page and decodes it.
+  // overflowRow reads one overflow page and decodes it, then drops that page from the cache.
   async #overflowRow(
     ptr: { id: number; len: number },
   ): Promise<ValStat<IEntRecord>> {
     const got = this.pager.readOverflow(ptr.id, ptr.len);
     const [page, st] = got instanceof Promise ? await got : got;
     if (st !== Status.Success) return err(st);
-    return new Decoder(page).readStruct(entRowCodec);
+    const decoded = new Decoder(page).readStruct(entRowCodec);
+    this.pager.release(ptr.id);
+    return decoded;
   }
 
   // eachOverflow visits the ent on an overflow page. bad records the decode failure.

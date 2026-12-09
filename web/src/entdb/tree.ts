@@ -159,10 +159,14 @@ export class TreeEntDB implements IEntDB {
 
   // sum is checksum inside one read transaction.
   async #sum(crypto: ICrypto): Promise<ValStat<Hash>> {
-    const pst = await this.#prime();
-    if (pst !== Status.Success) {
-      this.#release();
-      return err(pst);
+    const io = this.io;
+    // A hole is an overflow span. The walk opens each record, body included.
+    if (io !== undefined && await io.filled()) {
+      const pst = await this.#prime();
+      if (pst !== Status.Success) {
+        this.#release();
+        return err(pst);
+      }
     }
     const revs: IEntRev[] = [];
     const st = await this.trees.each((ent) => {
@@ -745,6 +749,13 @@ class StoreIO implements PageIO {
   // walks is how many reads are using this file right now.
   walks(): number {
     return this.#walk;
+  }
+
+  // filled means every page id is stored. An overflow span leaves a hole.
+  async filled(): Promise<boolean> {
+    const [n, st] = await this.store.count();
+    if (st !== Status.Success) return false;
+    return n === this.#count;
   }
 
   // prime reads the fixed pages once. An overflow page is read with its record.

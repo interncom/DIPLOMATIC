@@ -15,6 +15,7 @@ const pageIdbVersion = 3;
 // PageStore is the pager file. read loads a uniform file. entries lists each page.
 export interface PageStore {
   read(): Promise<ValStat<Uint8Array | undefined>>;
+  count(): Promise<ValStat<number>>;
   entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
   readPage(id: number): Promise<ValStat<Uint8Array | undefined>>;
   readSome(
@@ -66,6 +67,21 @@ export class PageIDB implements PageStore {
         pages.push(row[1]);
       }
       return ok(packPages(pages));
+    });
+  }
+
+  // count is the number of stored page rows. It does not read them.
+  count(): Promise<ValStat<number>> {
+    let tx: IDBTransaction;
+    try {
+      tx = this.db.transaction(pageStore, "readonly");
+    } catch {
+      return Promise.resolve(err(Status.DatabaseError));
+    }
+    const req = tx.objectStore(pageStore).count();
+    return new Promise((resolve) => {
+      req.onerror = () => resolve(err(Status.DatabaseError));
+      req.onsuccess = () => resolve(ok(req.result));
     });
   }
 

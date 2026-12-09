@@ -190,6 +190,22 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
               });
               return req;
             },
+            count() {
+              const req: {
+                result: number;
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = { result: 0, onsuccess: null, onerror: null };
+              ops.push(() => {
+                if (fail) {
+                  req.onerror?.();
+                  return;
+                }
+                req.result = isLog ? log.size : stored.size;
+                req.onsuccess?.();
+              });
+              return req;
+            },
             delete(key: number) {
               ops.push(() => {
                 if (isLog) log.delete(key);
@@ -561,8 +577,10 @@ describe("TreeEntDB apply", () => {
     const [ent, est] = await reader.getEnt<Uint8Array>(wide);
     expect(est).toBe(Status.Success);
     expect(ent?.body).toEqual(body);
+    idb.scans = 0;
     const [sum, sst] = await reader.checksum(libsodiumCrypto);
     const [peer, pst] = await writer.checksum(libsodiumCrypto);
+    expect(idb.scans).toBe(0);
     expect(sst).toBe(Status.Success);
     expect(pst).toBe(Status.Success);
     expect(bytesEqual(sum ?? new Uint8Array(), peer ?? new Uint8Array())).toBe(

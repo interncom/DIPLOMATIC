@@ -113,11 +113,20 @@ export class TreeEntDB implements IEntDB {
 
   // list is getEntities inside one read transaction.
   async #list<T>(query: EntitiesQuery): Promise<ValStat<IEntity<T>[]>> {
+    const tList = performance.now();
+    this.io?.resetReads();
+    // A dense file is one cursor. Overflow pages of other types stay unread.
+    let primeMillis: number | undefined;
     if (!("tag" in query) && !("updatedAt" in query)) {
-      const pst = await this.#prime();
-      if (pst !== Status.Success) {
-        this.#release();
-        return err(pst);
+      const io = this.io;
+      if (io !== undefined && await io.filled()) {
+        const tPrime = performance.now();
+        const pst = await this.#prime();
+        primeMillis = Math.round(performance.now() - tPrime);
+        if (pst !== Status.Success) {
+          this.#release();
+          return err(pst);
+        }
       }
     }
     const [ents, st] = await this.#ofQuery(query);
@@ -136,6 +145,12 @@ export class TreeEntDB implements IEntDB {
       out.push(liveEnt(ent, body));
     }
     this.#release();
+    const listMillis = Math.round(performance.now() - tList);
+    const mode = primeMillis === undefined ? "walk" : `prime ${primeMillis}ms`;
+    console.info(
+      `pages: list ${query.type} ${out.length} ${listMillis}ms ${mode}`,
+    );
+    this.#logReads();
     return ok(out);
   }
 

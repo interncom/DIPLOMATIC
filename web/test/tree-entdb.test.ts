@@ -994,6 +994,48 @@ describe("TreeEntDB list and checksum", () => {
     db.close();
   });
 
+  test("a type list skips a scan when another type overflowed", async () => {
+    const idb = fakePageDb([]);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(st).toBe(Status.Success);
+    if (st !== Status.Success) return;
+    const blob = new Uint8Array(20_000);
+    blob[0] = 7;
+    blob[19_999] = 9;
+    const note = Uint8Array.of(3);
+    expect((await db.apply([
+      { eid: a, off: 1000, ctr: 1, type: "blob", body: blob },
+      { eid: b, off: 1000, ctr: 1, type: "note", body: note },
+    ])).stats).toEqual([Status.Success, Status.Success]);
+    idb.scans = 0;
+    const [notes, nst] = await db.getEntities<Uint8Array>({ type: "note" });
+    expect(nst).toBe(Status.Success);
+    expect(notes?.map((ent) => ent.body)).toEqual([note]);
+    expect(idb.scans).toBe(0);
+    const [blobs, bst] = await db.getEntities<Uint8Array>({ type: "blob" });
+    expect(bst).toBe(Status.Success);
+    expect(blobs?.[0]?.body).toEqual(blob);
+    expect(idb.scans).toBe(0);
+    db.close();
+  });
+
+  test("a dense type list still scans the file once", async () => {
+    const idb = fakePageDb([]);
+    const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(st).toBe(Status.Success);
+    if (st !== Status.Success) return;
+    expect((await db.apply([
+      op(a, 0, "note", 1),
+      op(b, 100, "note", 2),
+    ])).stats).toEqual([Status.Success, Status.Success]);
+    idb.scans = 0;
+    const [notes, nst] = await db.getEntities<Uint8Array>({ type: "note" });
+    expect(nst).toBe(Status.Success);
+    expect(nums(notes)).toEqual([1, 2]);
+    expect(idb.scans).toBe(1);
+    db.close();
+  });
+
   test("a body-less update advances the existing row", async () => {
     const { trees } = await treeWith([]);
     const db = new TreeEntDB(trees, plain);

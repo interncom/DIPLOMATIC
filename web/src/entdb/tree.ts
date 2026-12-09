@@ -45,6 +45,8 @@ export class TreeEntDB implements IEntDB {
   #pages: number[] = [];
   // dead means a failed commit could not be reopened. Later calls stay failed.
   #dead = false;
+  // later drops cached pages on the next turn so the following list can reuse them.
+  #later: ReturnType<typeof setTimeout> | undefined = undefined;
 
   // constructor wraps an open tree. io loads pages. store saves them.
   constructor(
@@ -74,6 +76,8 @@ export class TreeEntDB implements IEntDB {
 
   // close releases the tree and the page store.
   close() {
+    if (this.#later !== undefined) clearTimeout(this.#later);
+    this.#later = undefined;
     this.trees.close();
     if (this.store !== undefined) this.store.close();
   }
@@ -115,11 +119,11 @@ export class TreeEntDB implements IEntDB {
   async #list<T>(query: EntitiesQuery): Promise<ValStat<IEntity<T>[]>> {
     const tList = performance.now();
     this.io?.resetReads();
-    // A dense file is one cursor. Overflow pages of other types stay unread.
+    // One request reads the fixed pages. Overflow pages stay in their own store.
     let primeMillis: number | undefined;
     if (!("tag" in query) && !("updatedAt" in query)) {
       const io = this.io;
-      if (io !== undefined && await io.filled()) {
+      if (io !== undefined) {
         const tPrime = performance.now();
         const pst = await this.#prime();
         primeMillis = Math.round(performance.now() - tPrime);
@@ -144,7 +148,7 @@ export class TreeEntDB implements IEntDB {
       }
       out.push(liveEnt(ent, body));
     }
-    this.#release();
+    this.#release(true);
     const listMillis = Math.round(performance.now() - tList);
     const mode = primeMillis === undefined ? "walk" : `prime ${primeMillis}ms`;
     console.info(
@@ -288,12 +292,32 @@ export class TreeEntDB implements IEntDB {
     console.info(`pages: read ${reads.n} ${reads.millis}ms`);
   }
 
-  // release drops cached pages when this is the last walk using them.
-  #release(): void {
+  // cool drops cached pages once no walk is using them. A busy file waits a turn.
+  #cool(): void {
+    this.#later = undefined;
+    if (this.#dead) return;
     const io = this.io;
-    if (io !== undefined && io.walks() > 1) return;
+    if (io !== undefined && io.walks() > 0) {
+      this.#later = setTimeout(() => this.#cool(), 0);
+      return;
+    }
     this.trees.keep();
     io?.cool();
+  }
+
+  // release drops cached pages when this is the last walk. defer waits one turn.
+  #release(defer = false): void {
+    const io = this.io;
+    if (io !== undefined && io.walks() > 1) return;
+    if (!defer) {
+      if (this.#later !== undefined) clearTimeout(this.#later);
+      this.#later = undefined;
+      this.trees.keep();
+      io?.cool();
+      return;
+    }
+    if (this.#later !== undefined) return;
+    this.#later = setTimeout(() => this.#cool(), 0);
   }
 
   // span holds the loaded pages until fn returns, then drops that hold.
@@ -730,6 +754,8 @@ class StoreIO implements PageIO {
   #walk = 0;
   // stamp counts cached-page replacements. A prime overlapping one is dropped.
   #stamp = 0;
+  // fixed means the fixed pages were read. A hole no longer forces another cursor.
+  #fixed = false;
   // readN counts page fetches since resetReads. readMillis is their time.
   #readN = 0;
   #readMillis = 0;
@@ -777,7 +803,7 @@ class StoreIO implements PageIO {
   prime(): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
     // A dirty file is mid-commit. Planting this read would replace it.
     if (this.#dirty.size > 0) return Promise.resolve(ok(undefined));
-    if (!this.#known || this.#pages.size >= this.#count) {
+    if (this.#fixed || !this.#known || this.#pages.size >= this.#count) {
       return Promise.resolve(ok(undefined));
     }
     const inflight = this.#priming;
@@ -790,6 +816,7 @@ class StoreIO implements PageIO {
   // cool drops the full image. Page 0 stays.
   cool(): void {
     if (this.#walk > 1 || this.#dirty.size > 0) return;
+    this.#fixed = false;
     const head = this.#pages.get(0);
     this.#pages.clear();
     this.#image = undefined;
@@ -805,10 +832,13 @@ class StoreIO implements PageIO {
     ValStat<Array<readonly [number, Uint8Array]> | undefined>
   > {
     const stamp = this.#stamp;
+    const tScan = performance.now();
     const [rows, st] = await this.store.entries();
+    const scanMillis = Math.round(performance.now() - tScan);
     this.#priming = undefined;
     if (st !== Status.Success) return err(st);
-    // The file changed while this cursor ran. Keep the pages already stored.
+    console.info(`pages: scan ${rows.length} ${scanMillis}ms`);
+    // The file changed while this read ran. Keep the pages already stored.
     if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
     if (rows.length === 0) return ok(undefined);
     const buf = this.#pack(rows);
@@ -844,6 +874,7 @@ class StoreIO implements PageIO {
     this.#pages.set(0, head);
     this.#count = n;
     this.#known = true;
+    this.#fixed = true;
     this.#image = buf;
     const pages: Array<readonly [number, Uint8Array]> = [[0, head]];
     for (let id = 1; id < n; id++) {
@@ -873,6 +904,7 @@ class StoreIO implements PageIO {
     }
     this.#count = n;
     this.#known = true;
+    this.#fixed = true;
     this.#image = undefined;
     return ok(pages);
   }
@@ -968,7 +1000,7 @@ class StoreIO implements PageIO {
       return ok(hit);
     }
     const tRead = performance.now();
-    const [page, st] = await this.#fetch(id);
+    const [page, st] = await this.#fetch(id, len);
     this.#readN += 1;
     this.#readMillis += performance.now() - tRead;
     if (st !== Status.Success) return err(st);
@@ -985,9 +1017,9 @@ class StoreIO implements PageIO {
     if (!this.#undo.has(id)) this.#undo.set(id, page.slice());
   }
 
-  // fetch reads one page. Each read has its own transaction.
-  #fetch(id: number): Promise<ValStat<Uint8Array | undefined>> {
-    return this.store.readPage(id);
+  // fetch reads one page. A length other than pageBytes is an overflow page.
+  #fetch(id: number, len: number): Promise<ValStat<Uint8Array | undefined>> {
+    return this.store.readPage(id, len);
   }
 
   // resetReads starts a new count of page fetches.

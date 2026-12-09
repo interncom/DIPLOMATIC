@@ -122,6 +122,7 @@ type FakeDb = IDBDatabase & {
 // fakePageDb stores pages in a map. fail aborts a read. failWrite aborts a write.
 function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
   const stored = new Map<number, Uint8Array>();
+  const over = new Map<number, Uint8Array>();
   const log = new Map<number, number[]>();
   for (let i = 0; i < pages.length; i++) {
     const page = pages[i];
@@ -152,11 +153,43 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
         },
         objectStore(name?: string) {
           const isLog = name === "log";
+          const isOver = name === "overflow";
+          const bag = isOver ? over : stored;
+          // held is a full-file read paused until the test releases it.
+          const held: Array<() => void> = [];
+          const arm = (result: unknown) => {
+            const req: {
+              result: unknown;
+              onsuccess: (() => void) | null;
+              onerror: (() => void) | null;
+            } = { result: undefined, onsuccess: null, onerror: null };
+            const run = () => {
+              if (fail) {
+                req.onerror?.();
+                return;
+              }
+              req.result = result;
+              req.onsuccess?.();
+            };
+            if (db.delayScan) {
+              db.heldScan = true;
+              held.push(run);
+              db.releaseScan = () => {
+                db.delayScan = false;
+                const batch = held.splice(0);
+                for (const step of batch) ops.push(step);
+                pump();
+              };
+              return req;
+            }
+            ops.push(run);
+            return req;
+          };
           return {
             clear() {
               ops.push(() => {
                 if (isLog) log.clear();
-                else stored.clear();
+                else bag.clear();
               });
             },
             put(val: Uint8Array | number[], key: number) {
@@ -168,7 +201,7 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                 if (!(val instanceof Uint8Array)) return;
                 const copy = new Uint8Array(val.byteLength);
                 copy.set(val);
-                stored.set(key, copy);
+                bag.set(key, copy);
                 db.writes += 1;
               });
               return { onerror: null as (() => void) | null };
@@ -185,7 +218,7 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                   return;
                 }
                 db.gets += 1;
-                req.result = isLog ? log.get(key) : stored.get(key);
+                req.result = isLog ? log.get(key) : bag.get(key);
                 req.onsuccess?.();
               });
               return req;
@@ -201,7 +234,7 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                   req.onerror?.();
                   return;
                 }
-                req.result = isLog ? log.size : stored.size;
+                req.result = isLog ? log.size : bag.size;
                 req.onsuccess?.();
               });
               return req;
@@ -209,9 +242,25 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
             delete(key: number) {
               ops.push(() => {
                 if (isLog) log.delete(key);
-                else stored.delete(key);
+                else bag.delete(key);
               });
               return { onerror: null };
+            },
+            getAllKeys() {
+              const ids = [...bag.keys()].sort((a, b) => a - b);
+              return arm(ids);
+            },
+            getAll() {
+              db.scans += 1;
+              const vals: Uint8Array[] = [];
+              for (const key of [...bag.keys()].sort((a, b) => a - b)) {
+                const value = bag.get(key);
+                if (value === undefined) continue;
+                const copy = new Uint8Array(value.byteLength);
+                copy.set(value);
+                vals.push(copy);
+              }
+              return arm(vals);
             },
             openCursor(query?: number | { lower?: unknown } | null) {
               db.scans += 1;
@@ -228,13 +277,13 @@ function fakePageDb(pages: Uint8Array[], fail = false): FakeDb {
                 min = query.lower;
                 bounded = true;
               }
-              const keys = [...stored.keys()]
+              const keys = [...bag.keys()]
                 .filter((key) => key >= min)
                 .sort((a, b) => a - b);
               // snap is the file at cursor open. A later commit must not appear in it.
               const snap = new Map<number, Uint8Array>();
               for (const key of keys) {
-                const value = stored.get(key);
+                const value = bag.get(key);
                 if (value === undefined) continue;
                 const copy = new Uint8Array(value.byteLength);
                 copy.set(value);
@@ -994,7 +1043,7 @@ describe("TreeEntDB list and checksum", () => {
     db.close();
   });
 
-  test("a type list skips a scan when another type overflowed", async () => {
+  test("a type list reads fixed pages once when another type overflowed", async () => {
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
@@ -1011,11 +1060,11 @@ describe("TreeEntDB list and checksum", () => {
     const [notes, nst] = await db.getEntities<Uint8Array>({ type: "note" });
     expect(nst).toBe(Status.Success);
     expect(notes?.map((ent) => ent.body)).toEqual([note]);
-    expect(idb.scans).toBe(0);
+    expect(idb.scans).toBe(1);
     const [blobs, bst] = await db.getEntities<Uint8Array>({ type: "blob" });
     expect(bst).toBe(Status.Success);
     expect(blobs?.[0]?.body).toEqual(blob);
-    expect(idb.scans).toBe(0);
+    expect(idb.scans).toBe(1);
     db.close();
   });
 

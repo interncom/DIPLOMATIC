@@ -6,18 +6,20 @@ import { err, ok, type ValStat } from "../shared/valstat.ts";
 import { openAt } from "../stores/idb/idbutil";
 
 const pageStore = "pages";
+const overflowStore = "overflow";
 const logStore = "log";
 const pageLogEvery = 50;
 
 // pageIdbVersion is the schema of this database. It does not match EntIDB.
-const pageIdbVersion = 3;
+// Version 4 keeps a page that is not pageBytes in the overflow store.
+const pageIdbVersion = 4;
 
 // PageStore is the pager file. read loads a uniform file. entries lists each page.
 export interface PageStore {
   read(): Promise<ValStat<Uint8Array | undefined>>;
   count(): Promise<ValStat<number>>;
   entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
-  readPage(id: number): Promise<ValStat<Uint8Array | undefined>>;
+  readPage(id: number, len?: number): Promise<ValStat<Uint8Array | undefined>>;
   readSome(
     ids: readonly number[],
   ): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
@@ -85,7 +87,7 @@ export class PageIDB implements PageStore {
     });
   }
 
-  // entries lists fixed pages in id order. A longer page is left out.
+  // entries loads the fixed pages in one request. A longer page is left out.
   entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>> {
     return new Promise((resolve) => {
       let done = false;
@@ -103,58 +105,60 @@ export class PageIDB implements PageStore {
         finish(err(Status.DatabaseError));
         return;
       }
-      const rows: Array<readonly [number, Uint8Array]> = [];
-      const req = tx.objectStore(pageStore).openCursor();
-      tx.onerror = () => finish(err(Status.DatabaseError));
-      req.onerror = (ev) => {
+      const store = tx.objectStore(pageStore);
+      const keysReq = store.getAllKeys();
+      const valsReq = store.getAll();
+      let keys: unknown[] | undefined;
+      let vals: unknown[] | undefined;
+      const fail = (ev: Event) => {
         ev.preventDefault();
         finish(err(Status.DatabaseError));
       };
-      req.onsuccess = () => {
-        if (done) return;
-        const cur = req.result;
-        if (cur === null) {
-          finish(ok(rows));
-          return;
-        }
-        const key = cur.key;
-        if (typeof key !== "number" || !Number.isInteger(key) || key < 0) {
+      tx.onerror = () => finish(err(Status.DatabaseError));
+      keysReq.onerror = fail;
+      valsReq.onerror = fail;
+      // join pairs the two results. Either request may land first.
+      const join = () => {
+        if (keys === undefined || vals === undefined) return;
+        finish(fixedRows(keys, vals));
+      };
+      keysReq.onsuccess = () => {
+        const got: unknown = keysReq.result;
+        if (!Array.isArray(got)) {
           finish(err(Status.InvalidMessage));
           return;
         }
-        // An overflow page is not part of the fixed-page image.
-        const len = storedLen(cur.value);
-        if (len === undefined) {
+        keys = listOf(got);
+        join();
+      };
+      valsReq.onsuccess = () => {
+        const got: unknown = valsReq.result;
+        if (!Array.isArray(got)) {
           finish(err(Status.InvalidMessage));
           return;
         }
-        if (len !== pageBytes) {
-          cur.continue();
-          return;
-        }
-        const page = copyPage(cur.value);
-        if (page === undefined) {
-          finish(err(Status.InvalidMessage));
-          return;
-        }
-        rows.push([key, page]);
-        cur.continue();
+        vals = listOf(got);
+        join();
       };
     });
   }
 
-  // readPage loads one page. Undefined means that id is not stored.
-  readPage(id: number): Promise<ValStat<Uint8Array | undefined>> {
+  // readPage loads one page. A length other than pageBytes is the overflow store.
+  readPage(
+    id: number,
+    len = pageBytes,
+  ): Promise<ValStat<Uint8Array | undefined>> {
     if (!Number.isInteger(id) || id < 0) {
       return Promise.resolve(err(Status.InvalidMessage));
     }
+    const name = len === pageBytes ? pageStore : overflowStore;
     let tx: IDBTransaction;
     try {
-      tx = this.db.transaction(pageStore, "readonly");
+      tx = this.db.transaction(name, "readonly");
     } catch {
       return Promise.resolve(err(Status.DatabaseError));
     }
-    const req = tx.objectStore(pageStore).get(id);
+    const req = tx.objectStore(name).get(id);
     return new Promise((resolve) => {
       req.onerror = () => resolve(err(Status.DatabaseError));
       req.onsuccess = () => resolve(this.#got(req.result));
@@ -180,7 +184,7 @@ export class PageIDB implements PageStore {
     }
     let tx: IDBTransaction;
     try {
-      tx = this.db.transaction(pageStore, "readonly");
+      tx = this.db.transaction([pageStore, overflowStore], "readonly");
     } catch {
       return Promise.resolve(err(Status.DatabaseError));
     }
@@ -197,30 +201,45 @@ export class PageIDB implements PageStore {
         finish(ok([]));
         return;
       }
-      const store = tx.objectStore(pageStore);
+      const fixed = tx.objectStore(pageStore);
+      const over = tx.objectStore(overflowStore);
       const pages: Array<readonly [number, Uint8Array]> = [];
       let left = ids.length;
       let bad = false;
+      // take records one stored page. A missing or unreadable page fails the read.
+      const take = (id: number, value: unknown) => {
+        const page = copyPage(value);
+        if (page === undefined) bad = true;
+        else pages.push([id, page]);
+        left -= 1;
+        if (left > 0) return;
+        if (bad) finish(err(Status.InvalidMessage));
+        else finish(ok(pages));
+      };
       tx.onerror = () => finish(err(Status.DatabaseError));
       for (const id of ids) {
-        const req = store.get(id);
+        const req = fixed.get(id);
         req.onerror = () => {
           bad = true;
         };
         req.onsuccess = () => {
-          const page = copyPage(req.result);
-          if (page === undefined) bad = true;
-          else pages.push([id, page]);
-          left -= 1;
-          if (left > 0) return;
-          if (bad) finish(err(Status.InvalidMessage));
-          else finish(ok(pages));
+          if (req.result !== undefined) {
+            take(id, req.result);
+            return;
+          }
+          const more = over.get(id);
+          more.onerror = () => {
+            bad = true;
+          };
+          more.onsuccess = () => {
+            take(id, more.result);
+          };
         };
       }
     });
   }
 
-  // write puts pages and deletes ids at or past count, in one transaction.
+  // write puts each page in the fixed or overflow store and drops the tail.
   write(
     count: number,
     pages: ReadonlyArray<readonly [number, Uint8Array]>,
@@ -240,7 +259,7 @@ export class PageIDB implements PageStore {
     }
     let tx: IDBTransaction;
     try {
-      tx = this.db.transaction(pageStore, "readwrite");
+      tx = this.db.transaction([pageStore, overflowStore], "readwrite");
     } catch {
       return Promise.resolve(Status.DatabaseError);
     }
@@ -253,7 +272,8 @@ export class PageIDB implements PageStore {
         done = true;
         resolve(st);
       };
-      const store = tx.objectStore(pageStore);
+      const fixed = tx.objectStore(pageStore);
+      const over = tx.objectStore(overflowStore);
       let failed = false;
       let wrote = 0;
       const tPut = performance.now();
@@ -280,13 +300,19 @@ export class PageIDB implements PageStore {
       for (const [id, page] of pages) {
         const copy = new Uint8Array(page.byteLength);
         copy.set(page);
-        const req = store.put(copy, id);
+        // A page that is not pageBytes is an overflow record.
+        const long = copy.byteLength !== pageBytes;
+        const dest = long ? over : fixed;
+        const other = long ? fixed : over;
+        const req = dest.put(copy, id);
         req.onsuccess = step;
         req.onerror = fail;
+        other.delete(id).onerror = fail;
       }
 
       // Drop ids past the new length. A sealed page 0 does not tell it.
-      dropTail(store, count, fail);
+      dropTail(fixed, count, fail);
+      dropTail(over, count, fail);
     });
   }
 }
@@ -333,14 +359,45 @@ function logPages(
   console.info(`pages ${name}: write ${done}/${total}`);
 }
 
-// upgradePages creates the page store. A commit log from an older schema is dropped.
+// upgradePages creates the page stores. A long page lives in the overflow store.
 function upgradePages(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains(pageStore)) {
     db.createObjectStore(pageStore);
   }
-  if (db.objectStoreNames.contains(logStore)) {
-    db.deleteObjectStore(logStore);
+  if (!db.objectStoreNames.contains(overflowStore)) {
+    db.createObjectStore(overflowStore);
   }
+  if (db.objectStoreNames.contains(logStore)) db.deleteObjectStore(logStore);
+}
+
+// listOf copies an array so its elements are not an untyped request result.
+function listOf(got: unknown[]): unknown[] {
+  const out: unknown[] = [];
+  for (let i = 0; i < got.length; i++) out.push(got[i]);
+  return out;
+}
+
+// fixedRows pairs keys with pageBytes values. A longer value is left out.
+function fixedRows(
+  keys: readonly unknown[],
+  vals: readonly unknown[],
+): ValStat<Array<readonly [number, Uint8Array]>> {
+  if (keys.length !== vals.length) return err(Status.InvalidMessage);
+  const rows: Array<readonly [number, Uint8Array]> = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (typeof key !== "number" || !Number.isInteger(key) || key < 0) {
+      return err(Status.InvalidMessage);
+    }
+    const value = vals[i];
+    const len = storedLen(value);
+    if (len === undefined) return err(Status.InvalidMessage);
+    if (len !== pageBytes) continue;
+    const page = copyPage(value);
+    if (page === undefined) return err(Status.InvalidMessage);
+    rows.push([key, page]);
+  }
+  return ok(rows);
 }
 
 // packPages joins pages in order. No pages is an empty file.

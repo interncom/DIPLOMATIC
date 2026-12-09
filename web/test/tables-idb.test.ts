@@ -45,6 +45,7 @@ class MemIO implements PageIO {
 // fakePageDb is an IndexedDB stand-in that keeps one page per key.
 function fakePageDb(): IDBDatabase {
   const stored = new Map<number, Uint8Array>();
+  const over = new Map<number, Uint8Array>();
   const db = {
     close() {},
     transaction() {
@@ -52,19 +53,20 @@ function fakePageDb(): IDBDatabase {
       const tx = {
         oncomplete: null as (() => void) | null,
         onerror: null as (() => void) | null,
-        objectStore() {
+        objectStore(name?: string) {
+          const bag = name === "overflow" ? over : stored;
           return {
             put(val: Uint8Array, key: number) {
               ops.push(() => {
                 const copy = new Uint8Array(val.byteLength);
                 copy.set(val);
-                stored.set(key, copy);
+                bag.set(key, copy);
               });
               return { onerror: null as (() => void) | null };
             },
             delete(key: number) {
               ops.push(() => {
-                stored.delete(key);
+                bag.delete(key);
               });
               return { onerror: null as (() => void) | null };
             },
@@ -75,13 +77,45 @@ function fakePageDb(): IDBDatabase {
                 onerror: (() => void) | null;
               } = { result: undefined, onsuccess: null, onerror: null };
               ops.push(() => {
-                req.result = stored.get(key);
+                req.result = bag.get(key);
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            getAllKeys() {
+              const req: {
+                result: number[];
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = { result: [], onsuccess: null, onerror: null };
+              ops.push(() => {
+                req.result = [...bag.keys()].sort((a, b) => a - b);
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            getAll() {
+              const req: {
+                result: Uint8Array[];
+                onsuccess: (() => void) | null;
+                onerror: (() => void) | null;
+              } = { result: [], onsuccess: null, onerror: null };
+              ops.push(() => {
+                const vals: Uint8Array[] = [];
+                for (const key of [...bag.keys()].sort((a, b) => a - b)) {
+                  const value = bag.get(key);
+                  if (value === undefined) continue;
+                  const copy = new Uint8Array(value.byteLength);
+                  copy.set(value);
+                  vals.push(copy);
+                }
+                req.result = vals;
                 req.onsuccess?.();
               });
               return req;
             },
             openCursor() {
-              const keys = [...stored.keys()].sort((a, b) => a - b);
+              const keys = [...bag.keys()].sort((a, b) => a - b);
               let i = 0;
               const req = {
                 result: null as {
@@ -100,7 +134,7 @@ function fakePageDb(): IDBDatabase {
                 }
                 const key = keys[i];
                 i += 1;
-                const value = key === undefined ? undefined : stored.get(key);
+                const value = key === undefined ? undefined : bag.get(key);
                 if (key === undefined || value === undefined) {
                   req.onerror?.();
                   return;

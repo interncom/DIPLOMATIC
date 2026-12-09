@@ -210,15 +210,9 @@ export class Ents {
     if (pre === undefined) return err(Status.VarLimitExceeded);
     const out: Ent[] = [];
     let fail = Status.Success;
-    const st = await index.scan(pre, async (key) => {
-      if (key.byteLength < pre.byteLength + 12) {
-        fail = Status.InvalidMessage;
-        return false;
-      }
-      const ms = readTime(key, pre.byteLength);
-      if (lo !== undefined && ms < lo) return true;
-      if (hi !== undefined && ms > hi) return false;
-      const [ent, est] = await this.#at(readBE(key, key.byteLength - 4));
+    // take keeps one decoded ent. A cache hit does not yield.
+    const take = (res: ValStat<Ent | undefined>): boolean => {
+      const [ent, est] = res;
       if (est !== Status.Success) {
         fail = est;
         return false;
@@ -229,6 +223,18 @@ export class Ents {
       }
       out.push(ent);
       return true;
+    };
+    const st = await index.scan(pre, (key) => {
+      if (key.byteLength < pre.byteLength + 12) {
+        fail = Status.InvalidMessage;
+        return false;
+      }
+      const ms = readTime(key, pre.byteLength);
+      if (lo !== undefined && ms < lo) return true;
+      if (hi !== undefined && ms > hi) return false;
+      const got = this.#at(readBE(key, key.byteLength - 4));
+      if (got instanceof Promise) return got.then(take);
+      return take(got);
     });
     if (st !== Status.Success) return err(st);
     if (fail !== Status.Success) return err(fail);

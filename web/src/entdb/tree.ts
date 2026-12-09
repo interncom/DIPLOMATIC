@@ -45,7 +45,7 @@ export class TreeEntDB implements IEntDB {
   #pages: number[] = [];
   // dead means a failed commit could not be reopened. Later calls stay failed.
   #dead = false;
-  // later drops cached pages on the next turn so the following list can reuse them.
+  // later drops cached pages on the next turn, after this walk has finished.
   #later: ReturnType<typeof setTimeout> | undefined = undefined;
 
   // constructor wraps an open tree. io loads pages. store saves them.
@@ -119,20 +119,6 @@ export class TreeEntDB implements IEntDB {
   async #list<T>(query: EntitiesQuery): Promise<ValStat<IEntity<T>[]>> {
     const tList = performance.now();
     this.io?.resetReads();
-    // One request reads the fixed pages. Overflow pages stay in their own store.
-    let primeMillis: number | undefined;
-    if (!("tag" in query) && !("updatedAt" in query)) {
-      const io = this.io;
-      if (io !== undefined) {
-        const tPrime = performance.now();
-        const pst = await this.#prime();
-        primeMillis = Math.round(performance.now() - tPrime);
-        if (pst !== Status.Success) {
-          this.#release();
-          return err(pst);
-        }
-      }
-    }
     const [ents, st] = await this.#ofQuery(query);
     if (st !== Status.Success) {
       this.#release();
@@ -150,9 +136,8 @@ export class TreeEntDB implements IEntDB {
     }
     this.#release(true);
     const listMillis = Math.round(performance.now() - tList);
-    const mode = primeMillis === undefined ? "walk" : `prime ${primeMillis}ms`;
     console.info(
-      `pages: list ${query.type} ${out.length} ${listMillis}ms ${mode}`,
+      `pages: list ${query.type} ${out.length} ${listMillis}ms`,
     );
     this.#logReads();
     return ok(out);
@@ -178,15 +163,6 @@ export class TreeEntDB implements IEntDB {
 
   // sum is checksum inside one read transaction.
   async #sum(crypto: ICrypto): Promise<ValStat<Hash>> {
-    const io = this.io;
-    // A hole is an overflow span. The walk opens each record, body included.
-    if (io !== undefined && await io.filled()) {
-      const pst = await this.#prime();
-      if (pst !== Status.Success) {
-        this.#release();
-        return err(pst);
-      }
-    }
     const revs: IEntRev[] = [];
     const st = await this.trees.each((ent) => {
       revs.push({
@@ -275,16 +251,6 @@ export class TreeEntDB implements IEntDB {
     return Status.Success;
   }
 
-  // prime loads every page once so a list does not get them one by one.
-  async #prime(): Promise<Status> {
-    const io = this.io;
-    if (io === undefined) return Status.Success;
-    const [pages, st] = await io.prime();
-    if (st !== Status.Success) return st;
-    if (pages === undefined) return Status.Success;
-    return this.trees.plant(pages);
-  }
-
   // logReads prints page fetches since resetReads and clears the count.
   #logReads(): void {
     const reads = this.io?.takeReads();
@@ -305,7 +271,7 @@ export class TreeEntDB implements IEntDB {
     io?.cool();
   }
 
-  // release drops cached pages when this is the last walk. defer waits one turn.
+  // release drops cached pages when this is the last walk. Page 0 stays.
   #release(defer = false): void {
     const io = this.io;
     if (io !== undefined && io.walks() > 1) return;
@@ -752,17 +718,9 @@ class StoreIO implements PageIO {
   #count = 0;
   #known = false;
   #walk = 0;
-  // stamp counts cached-page replacements. A prime overlapping one is dropped.
-  #stamp = 0;
-  // fixed means the fixed pages were read. A hole no longer forces another cursor.
-  #fixed = false;
   // readN counts page fetches since resetReads. readMillis is their time.
   #readN = 0;
   #readMillis = 0;
-  #image: Uint8Array | undefined;
-  #priming:
-    | Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>>
-    | undefined;
 
   constructor(private store: PageStore, private seal: PageSeal) {}
 
@@ -792,121 +750,16 @@ class StoreIO implements PageIO {
     return this.#walk;
   }
 
-  // filled means every page id is stored. An overflow span leaves a hole.
-  async filled(): Promise<boolean> {
-    const [n, st] = await this.store.count();
-    if (st !== Status.Success) return false;
-    return n === this.#count;
-  }
-
-  // prime reads the fixed pages once. An overflow page is read with its record.
-  prime(): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
-    // A dirty file is mid-commit. Planting this read would replace it.
-    if (this.#dirty.size > 0) return Promise.resolve(ok(undefined));
-    if (this.#fixed || !this.#known || this.#pages.size >= this.#count) {
-      return Promise.resolve(ok(undefined));
-    }
-    const inflight = this.#priming;
-    if (inflight !== undefined) return inflight;
-    const job = this.#imageOf();
-    this.#priming = job;
-    return job;
-  }
-
-  // cool drops the full image. Page 0 stays.
+  // cool drops cached ciphertext. Page 0 stays.
   cool(): void {
     if (this.#walk > 1 || this.#dirty.size > 0) return;
-    this.#fixed = false;
     const head = this.#pages.get(0);
     this.#pages.clear();
-    this.#image = undefined;
     if (head === undefined) return;
     const kept = head.buffer.byteLength === head.byteLength
       ? head
       : head.slice();
     this.#pages.set(0, kept);
-  }
-
-  // imageOf reads each fixed page once. An overflow page stays on disk.
-  async #imageOf(): Promise<
-    ValStat<Array<readonly [number, Uint8Array]> | undefined>
-  > {
-    const stamp = this.#stamp;
-    const tScan = performance.now();
-    const [rows, st] = await this.store.entries();
-    const scanMillis = Math.round(performance.now() - tScan);
-    this.#priming = undefined;
-    if (st !== Status.Success) return err(st);
-    console.info(`pages: scan ${rows.length} ${scanMillis}ms`);
-    // The file changed while this read ran. Keep the pages already stored.
-    if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
-    if (rows.length === 0) return ok(undefined);
-    const buf = this.#pack(rows);
-    if (buf !== undefined) return this.#setImage(buf);
-    return this.#loadComposite(rows);
-  }
-
-  // pack joins a dense file of fixed pages. A hole or a longer page is undefined.
-  #pack(rows: Array<readonly [number, Uint8Array]>): Uint8Array | undefined {
-    const head = rows[0];
-    if (head === undefined || head[0] !== 0) return undefined;
-    const n = this.#fileCount(head[1]);
-    if (n !== rows.length) return undefined;
-    const buf = new Uint8Array(n * pageBytes);
-    for (let i = 0; i < n; i++) {
-      const row = rows[i];
-      if (
-        row === undefined || row[0] !== i || row[1].byteLength !== pageBytes
-      ) {
-        return undefined;
-      }
-      buf.set(row[1], i * pageBytes);
-    }
-    return buf;
-  }
-
-  // setImage keeps one buffer and a view of each page.
-  #setImage(
-    buf: Uint8Array,
-  ): ValStat<Array<readonly [number, Uint8Array]>> {
-    const n = buf.byteLength / pageBytes;
-    const head = buf.subarray(0, pageBytes);
-    this.#pages.set(0, head);
-    this.#count = n;
-    this.#known = true;
-    this.#fixed = true;
-    this.#image = buf;
-    const pages: Array<readonly [number, Uint8Array]> = [[0, head]];
-    for (let id = 1; id < n; id++) {
-      const view = buf.subarray(id * pageBytes, (id + 1) * pageBytes);
-      this.#pages.set(id, view);
-      pages.push([id, view]);
-    }
-    return ok(pages);
-  }
-
-  // loadComposite installs fixed pages that are not one packed image. A hole stays absent.
-  #loadComposite(
-    rows: Array<readonly [number, Uint8Array]>,
-  ): ValStat<Array<readonly [number, Uint8Array]>> {
-    let head: Uint8Array | undefined;
-    for (const [id, page] of rows) {
-      if (id === 0) head = page;
-    }
-    if (head === undefined) return err(Status.InvalidMessage);
-    const n = this.#fileCount(head);
-    if (n === undefined) return err(Status.InvalidMessage);
-    const pages: Array<readonly [number, Uint8Array]> = [];
-    for (const [id, page] of rows) {
-      if (id < 0 || id >= n) return err(Status.InvalidMessage);
-      this.#pages.set(id, page);
-      pages.push([id, page]);
-    }
-    this.#count = n;
-    this.#known = true;
-    this.#fixed = true;
-    this.#image = undefined;
-    return ok(pages);
   }
 
   // num is how many pages the file holds, including page 0.
@@ -935,14 +788,12 @@ class StoreIO implements PageIO {
       this.#remember(0, copy);
       this.#pages.set(0, copy);
       this.#dirty.delete(0);
-      this.#stamp++;
       return Status.Success;
     }
     if (id >= this.#count) return Status.OutOfBounds;
     this.#remember(id, copy);
     this.#pages.set(id, copy);
     this.#dirty.delete(id);
-    this.#stamp++;
     return Status.Success;
   }
 
@@ -980,7 +831,6 @@ class StoreIO implements PageIO {
     }
     this.#undo.clear();
     this.#dirty.clear();
-    this.#stamp++;
     const head = this.#pages.get(0);
     if (head !== undefined) {
       const n = this.#fileCount(head);
@@ -1065,7 +915,6 @@ class StoreIO implements PageIO {
     this.#pages.set(id, bytes);
     if (id >= this.#count) this.#count = id + 1;
     this.#dirty.add(id);
-    this.#stamp++;
     return Status.Success;
   }
 

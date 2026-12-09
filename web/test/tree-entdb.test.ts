@@ -701,7 +701,7 @@ describe("TreeEntDB apply", () => {
     again.close();
   });
 
-  test("a full-file read started before a commit does not replace it", async () => {
+  test("a resident image is not replaced by a scan across a commit", async () => {
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
@@ -711,12 +711,12 @@ describe("TreeEntDB apply", () => {
     const [before, bst] = await db.checksum(libsodiumCrypto);
     expect(bst).toBe(Status.Success);
 
-    // The cursor keeps the pre-commit pages until the apply has landed.
     const second = eidOf(9);
-    idb.delayScan = true;
-    const summing = db.checksum(libsodiumCrypto);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(idb.heldScan).toBe(true);
+    idb.scans = 0;
+    const [warm, wst] = await db.checksum(libsodiumCrypto);
+    expect(wst).toBe(Status.Success);
+    expect(warm).toEqual(before);
+    expect(idb.scans).toBe(0);
     const wrote = await db.apply([{
       eid: second,
       off: 0,
@@ -725,14 +725,9 @@ describe("TreeEntDB apply", () => {
       body: Uint8Array.of(2),
     }]);
     expect(wrote.stats).toEqual([Status.Success]);
-    idb.releaseScan();
-    const [during, dst] = await summing;
-    expect(dst).toBe(Status.Success);
-    // Planting the cursor would hash the pre-commit file, not this commit.
     const [after, ast] = await db.checksum(libsodiumCrypto);
     expect(ast).toBe(Status.Success);
-    expect(during).toEqual(after);
-    expect(during).not.toEqual(before);
+    expect(after).not.toEqual(before);
     const [ent, est] = await db.getEnt<Uint8Array>(second);
     expect(est).toBe(Status.Success);
     expect(ent?.body).toEqual(Uint8Array.of(2));
@@ -1043,7 +1038,7 @@ describe("TreeEntDB list and checksum", () => {
     db.close();
   });
 
-  test("a type list reads fixed pages once when another type overflowed", async () => {
+  test("a type list reads an overflow record on its own", async () => {
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
@@ -1060,15 +1055,20 @@ describe("TreeEntDB list and checksum", () => {
     const [notes, nst] = await db.getEntities<Uint8Array>({ type: "note" });
     expect(nst).toBe(Status.Success);
     expect(notes?.map((ent) => ent.body)).toEqual([note]);
-    expect(idb.scans).toBe(1);
+    expect(idb.scans).toBe(0);
     const [blobs, bst] = await db.getEntities<Uint8Array>({ type: "blob" });
     expect(bst).toBe(Status.Success);
     expect(blobs?.[0]?.body).toEqual(blob);
-    expect(idb.scans).toBe(1);
+    expect(idb.scans).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const [again, ast] = await db.getEntities<Uint8Array>({ type: "note" });
+    expect(ast).toBe(Status.Success);
+    expect(again?.map((ent) => ent.body)).toEqual([note]);
+    expect(idb.scans).toBe(0);
     db.close();
   });
 
-  test("a dense type list still scans the file once", async () => {
+  test("a dense type list reads each row", async () => {
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);
     expect(st).toBe(Status.Success);
@@ -1081,7 +1081,7 @@ describe("TreeEntDB list and checksum", () => {
     const [notes, nst] = await db.getEntities<Uint8Array>({ type: "note" });
     expect(nst).toBe(Status.Success);
     expect(nums(notes)).toEqual([1, 2]);
-    expect(idb.scans).toBe(1);
+    expect(idb.scans).toBe(0);
     db.close();
   });
 

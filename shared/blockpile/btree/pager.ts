@@ -210,19 +210,28 @@ export class Pager {
 
   // release drops a clean page that is not page 0.
   release(id: number): void {
+    this.#forget(id);
+  }
+
+  // drop forgets a page even when it is cached. An overflow record uses it.
+  drop(id: number): void {
+    this.#forget(id);
+  }
+
+  // keep drops cached pages except page 0. Dirty pages stay.
+  keep(): void {
+    for (let id = 1; id < this.#pages.length; id++) {
+      if (this.#dirty.has(id)) continue;
+      this.#forget(id);
+    }
+  }
+
+  // forget drops a clean page that is not page 0.
+  #forget(id: number): void {
     if (!Number.isInteger(id) || id <= 0 || id >= this.#count) return;
     if (this.#dirty.has(id)) return;
     this.#pages[id] = undefined;
     this.#io.release?.(id);
-  }
-
-  // keep drops every cached page except page 0. Dirty pages stay.
-  keep(): void {
-    for (let id = 1; id < this.#pages.length; id++) {
-      if (this.#dirty.has(id)) continue;
-      this.#pages[id] = undefined;
-      this.#io.release?.(id);
-    }
   }
 
   // plain unseals an at-rest page. The cache is not changed.

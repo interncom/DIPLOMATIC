@@ -450,7 +450,7 @@ export class Ents {
     const [page, st] = got instanceof Promise ? await got : got;
     if (st !== Status.Success) return err(st);
     const decoded = new Decoder(page).readStruct(entRowCodec);
-    this.pager.release(ptr.id);
+    this.pager.drop(ptr.id);
     return decoded;
   }
 

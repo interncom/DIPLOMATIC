@@ -71,8 +71,11 @@ Slots follow the header, one little-endian u16 offset per key. Cells grow down
 from the end of the page: a u16 key length, a u16 value length, the key, then
 the value. The free gap is the bytes between the slot directory and the cell
 start. A leaf key costs 6 bytes plus the key and the value. The usable gap is
-4080 bytes. A key longer than 1024 bytes, or a cell that cannot fit in an empty
-leaf, is `VarLimitExceeded`.
+4080 bytes. A key longer than 1024 bytes is `VarLimitExceeded`. A record that
+cannot fit in an empty leaf is an overflow page, sized to that record. The leaf
+holds a 9-byte pointer: a kind byte 2, the page id, and the record length. That
+id reserves the following slots so later pages stay aligned. Replacing the
+record returns those slots to the freelist.
 
 Keys compare as unsigned bytes. A shorter common prefix sorts first. A branch
 value is a 4-byte big-endian child page id. Child 0 is the side pointer. A key

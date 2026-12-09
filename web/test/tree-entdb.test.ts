@@ -537,6 +537,68 @@ describe("TreeEntDB apply", () => {
     blank.close();
   });
 
+  test("a record larger than one page persists and installs", async () => {
+    const idb = fakePageDb([]);
+    const [writer, wst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    const [reader, rst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(wst).toBe(Status.Success);
+    expect(rst).toBe(Status.Success);
+    if (writer === undefined || reader === undefined) return;
+    const wide = eidOf(11);
+    const body = new Uint8Array(20_000);
+    body[0] = 7;
+    body[19_999] = 9;
+    expect((await writer.apply([{
+      eid: wide,
+      off: 1000,
+      ctr: 1,
+      type: "blob",
+      body,
+    }])).stats).toEqual([Status.Success]);
+    expect(await reader.pull(writer.taken(), writer.gen())).toBe(
+      Status.Success,
+    );
+    const [ent, est] = await reader.getEnt<Uint8Array>(wide);
+    expect(est).toBe(Status.Success);
+    expect(ent?.body).toEqual(body);
+    const [sum, sst] = await reader.checksum(libsodiumCrypto);
+    const [peer, pst] = await writer.checksum(libsodiumCrypto);
+    expect(sst).toBe(Status.Success);
+    expect(pst).toBe(Status.Success);
+    expect(bytesEqual(sum ?? new Uint8Array(), peer ?? new Uint8Array())).toBe(
+      true,
+    );
+    writer.close();
+    reader.close();
+
+    const [again, ast] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(ast).toBe(Status.Success);
+    if (ast !== Status.Success) return;
+    const [kept, kst] = await again.getEnt<Uint8Array>(wide);
+    expect(kst).toBe(Status.Success);
+    expect(kept?.body).toEqual(body);
+    const small = Uint8Array.of(1, 2);
+    expect((await again.apply([{
+      eid: wide,
+      off: 2000,
+      ctr: 2,
+      type: "blob",
+      body: small,
+    }])).stats).toEqual([Status.Success]);
+    const [shrunk, qst] = await again.getEnt<Uint8Array>(wide);
+    expect(qst).toBe(Status.Success);
+    expect(shrunk?.body).toEqual(small);
+    again.close();
+
+    const [fresh, fst] = await TreeEntDB.open(new PageIDB(idb), plain);
+    expect(fst).toBe(Status.Success);
+    if (fst !== Status.Success) return;
+    const [back, bst] = await fresh.getEnt<Uint8Array>(wide);
+    expect(bst).toBe(Status.Success);
+    expect(back?.body).toEqual(small);
+    fresh.close();
+  });
+
   test("a failed page write rolls the apply back", async () => {
     const idb = fakePageDb([]);
     const [db, st] = await TreeEntDB.open(new PageIDB(idb), plain);

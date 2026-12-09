@@ -3,6 +3,8 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { bytesEqual } from "../../shared/binary.ts";
 import { Btree } from "../../shared/blockpile/btree/btree.ts";
+import { Ents } from "../../shared/blockpile/dbs/ents.ts";
+import { makeEID } from "../../shared/codecs/eid.ts";
 import { readU32 } from "../../shared/blockpile/btree/bytes.ts";
 import {
   type PageSeal,
@@ -95,7 +97,7 @@ Deno.test("page seal round-trips and does not store pager magic", async () => {
   flipped[40] = at ^ 1;
   const [, tst] = seal.open(1, flipped);
   assertEquals(tst, Status.DecryptionError);
-  const [, wst] = seal.seal(0, new Uint8Array(pageBytes));
+  const [, wst] = seal.seal(0, new Uint8Array(0));
   assertEquals(wst, Status.InvalidMessage);
 
   const io = new MemIO();
@@ -135,6 +137,80 @@ Deno.test("page seal round-trips and does not store pager magic", async () => {
   const [bad, xst] = await Pager.open(io, seal);
   assertEquals(xst, Status.DecryptionError);
   bad?.close();
+});
+
+Deno.test("page seal round-trips a page longer than pageBytes", async () => {
+  const seal = await fileSeal(2);
+  const plain = new Uint8Array(20_000);
+  plain[0] = 9;
+  plain[19_999] = 4;
+  const [sealed, st] = seal.seal(3, plain);
+  if (st !== Status.Success || sealed === undefined) throw new Error("seal");
+  assertEquals(sealed.byteLength, plain.byteLength + (pageBytes - pagePlain));
+  assertEquals(plain[0], 9);
+  const [opened, ost] = seal.open(3, sealed);
+  if (ost !== Status.Success || opened === undefined) throw new Error("open");
+  assertEquals(bytesEqual(opened, plain), true);
+  const flipped = sealed.slice();
+  const at = flipped[80] ?? 0;
+  flipped[80] = at ^ 1;
+  const [, tst] = seal.open(3, flipped);
+  assertEquals(tst, Status.DecryptionError);
+});
+
+Deno.test("sealed ents round-trip a record longer than one page", async () => {
+  const seal = await fileSeal(6, "ents");
+  const io = new MemIO();
+  const [db, dst] = await Ents.create(io, seal);
+  if (dst !== Status.Success || db === undefined) throw new Error("tree");
+  const [eid, est] = makeEID({ id: Uint8Array.of(4), ts: new Date(0) });
+  const [other, ost] = makeEID({ id: Uint8Array.of(5), ts: new Date(0) });
+  if (est !== Status.Success || ost !== Status.Success) throw new Error("eid");
+  const body = new Uint8Array(20_000);
+  body[0] = 6;
+  body[19_999] = 2;
+  assertEquals(
+    await db.put({ eid, crd: 1, upd: 1, ctr: 1, typ: "blob", body }),
+    Status.Success,
+  );
+  assertEquals(await db.flush(), Status.Success);
+  db.close();
+
+  const [re, rst] = await Ents.open(io, seal);
+  if (rst !== Status.Success || re === undefined) throw new Error("open");
+  const [got, gst] = await re.get(eid);
+  if (gst !== Status.Success || got === undefined) throw new Error("get");
+  assertEquals(bytesEqual(got.body, body), true);
+  const small = Uint8Array.of(1);
+  assertEquals(
+    await re.put({ eid, crd: 1, upd: 2, ctr: 2, typ: "blob", body: small }),
+    Status.Success,
+  );
+  const again = new Uint8Array(12_000);
+  again[10] = 8;
+  assertEquals(
+    await re.put({
+      eid: other,
+      crd: 1,
+      upd: 1,
+      ctr: 1,
+      typ: "blob",
+      body: again,
+    }),
+    Status.Success,
+  );
+  assertEquals(await re.flush(), Status.Success);
+  re.close();
+
+  const [back, bst] = await Ents.open(io, seal);
+  if (bst !== Status.Success || back === undefined) throw new Error("back");
+  const [kept, kst] = await back.get(eid);
+  if (kst !== Status.Success || kept === undefined) throw new Error("kept");
+  assertEquals(bytesEqual(kept.body, small), true);
+  const [second, sst] = await back.get(other);
+  if (sst !== Status.Success || second === undefined) throw new Error("second");
+  assertEquals(bytesEqual(second.body, again), true);
+  back.close();
 });
 
 Deno.test("page seal does not expose the key", async () => {

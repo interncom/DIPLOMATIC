@@ -677,12 +677,12 @@ class BufIO implements PageIO {
     return ok(this.buf.subarray(off, off + len));
   }
 
-  // write copies one page at off. off is a page boundary.
+  // write copies bytes at off. off is a page boundary. An overflow page may be longer.
   write(off: number, bytes: Uint8Array): Status {
-    if (off % pageBytes !== 0 || bytes.byteLength !== pageBytes) {
+    if (off % pageBytes !== 0 || bytes.byteLength < 1) {
       return Status.StorageError;
     }
-    const end = off + pageBytes;
+    const end = off + bytes.byteLength;
     if (end > this.buf.byteLength) {
       const next = new Uint8Array(end);
       next.set(this.buf);
@@ -775,12 +775,14 @@ class StoreIO implements PageIO {
   }
 
   // imageOf cursors every page into one buffer and splits out views.
+  // A file that is not one page per id is loaded a page at a time.
   async #imageOf(): Promise<
     ValStat<Array<readonly [number, Uint8Array]> | undefined>
   > {
     const stamp = this.#stamp;
     const [buf, st] = await this.store.read();
     this.#priming = undefined;
+    if (st === Status.InvalidMessage) return await this.#loadComposite(stamp);
     if (st !== Status.Success) return err(st);
     // The file changed while this cursor ran. Keep the pages already stored.
     if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
@@ -803,6 +805,33 @@ class StoreIO implements PageIO {
     return ok(pages);
   }
 
+  // loadComposite loads pages that are not one packed image. A hole stays absent.
+  async #loadComposite(
+    stamp: number,
+  ): Promise<ValStat<Array<readonly [number, Uint8Array]> | undefined>> {
+    const [rows, st] = await this.store.entries();
+    if (st !== Status.Success) return err(st);
+    if (this.#stamp !== stamp || this.#dirty.size > 0) return ok(undefined);
+    if (rows.length === 0) return ok(undefined);
+    let head: Uint8Array | undefined;
+    for (const [id, page] of rows) {
+      if (id === 0) head = page;
+    }
+    if (head === undefined) return err(Status.InvalidMessage);
+    const n = this.#fileCount(head);
+    if (n === undefined) return err(Status.InvalidMessage);
+    const pages: Array<readonly [number, Uint8Array]> = [];
+    for (const [id, page] of rows) {
+      if (id < 0 || id >= n) return err(Status.InvalidMessage);
+      this.#pages.set(id, page);
+      pages.push([id, page]);
+    }
+    this.#count = n;
+    this.#known = true;
+    this.#image = undefined;
+    return ok(pages);
+  }
+
   // num is how many pages the file holds, including page 0.
   num(): number {
     return this.#count;
@@ -815,10 +844,11 @@ class StoreIO implements PageIO {
 
   // install copies one peer page in. Page 0 sets the file length.
   install(id: number, page: Uint8Array): Status {
-    if (!Number.isInteger(id) || id < 0 || page.byteLength !== pageBytes) {
+    if (!Number.isInteger(id) || id < 0 || page.byteLength < 1) {
       return Status.InvalidMessage;
     }
-    const copy = new Uint8Array(pageBytes);
+    if (id === 0 && page.byteLength !== pageBytes) return Status.InvalidMessage;
+    const copy = new Uint8Array(page.byteLength);
     copy.set(page);
     if (id === 0) {
       const n = this.#fileCount(copy);
@@ -883,12 +913,15 @@ class StoreIO implements PageIO {
 
   // read returns the loaded page at off. A missing page is read first.
   async read(off: number, len: number): Promise<ValStat<Uint8Array>> {
-    if (off % pageBytes !== 0 || len !== pageBytes) {
+    if (off % pageBytes !== 0 || !Number.isInteger(len) || len < 1) {
       return err(Status.StorageError);
     }
     const id = off / pageBytes;
     const hit = this.#pages.get(id);
-    if (hit !== undefined) return ok(hit);
+    if (hit !== undefined) {
+      if (hit.byteLength !== len) return err(Status.StorageError);
+      return ok(hit);
+    }
     const tRead = performance.now();
     const [page, st] = await this.#fetch(id);
     this.#readN += 1;
@@ -898,6 +931,7 @@ class StoreIO implements PageIO {
       if (id === 0 && !this.#known) return err(Status.NotFound);
       return err(Status.InvalidMessage);
     }
+    if (page.byteLength !== len) return err(Status.InvalidMessage);
     return ok(this.#hold(id, page));
   }
 
@@ -940,11 +974,12 @@ class StoreIO implements PageIO {
 
   // write keeps bytes as page id.
   write(off: number, bytes: Uint8Array): Status {
-    if (off % pageBytes !== 0 || bytes.byteLength !== pageBytes) {
+    if (off % pageBytes !== 0 || bytes.byteLength < 1) {
       return Status.StorageError;
     }
     const id = off / pageBytes;
     if (id === 0) {
+      if (bytes.byteLength !== pageBytes) return Status.InvalidMessage;
       const n = this.#fileCount(bytes);
       if (n === undefined) return Status.InvalidMessage;
       this.#known = true;

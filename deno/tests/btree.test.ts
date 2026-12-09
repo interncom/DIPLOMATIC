@@ -1,6 +1,7 @@
 // Pager and B+ tree round-trips, and the page invariants of the tree.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { bytesEqual } from "../../shared/binary.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
 import { readU16, readU32 } from "../../shared/blockpile/btree/bytes.ts";
 import { Btree } from "../../shared/blockpile/btree/btree.ts";
@@ -489,6 +490,119 @@ Deno.test("ents rejects an order key before it writes the row", async () => {
   assertEquals(readU32(meta, metaGenOff), 1);
   pager.close();
   db.close();
+});
+
+Deno.test("ents stores a record larger than one page", async () => {
+  const io = new MemIO();
+  const [db, dst] = await Ents.create(io, plain);
+  if (dst !== Status.Success || db === undefined) throw new Error("tree");
+  const [wide, est] = makeEID({ id: Uint8Array.of(1), ts: new Date(0) });
+  const [mid, mst] = makeEID({ id: Uint8Array.of(2), ts: new Date(0) });
+  const [other, ost] = makeEID({ id: Uint8Array.of(3), ts: new Date(0) });
+  if (est !== Status.Success || mst !== Status.Success) throw new Error("eid");
+  if (ost !== Status.Success) throw new Error("eid");
+
+  // A body past the leaf, then one that still fits beside it.
+  const body = new Uint8Array(20_000);
+  body[0] = 7;
+  body[19_999] = 9;
+  const five = new Uint8Array(5_000);
+  five[0] = 3;
+  assertEquals(
+    await db.put({ eid: wide, crd: 1, upd: 1, ctr: 1, typ: "blob", body }),
+    Status.Success,
+  );
+  assertEquals(
+    await db.put({ eid: mid, crd: 1, upd: 1, ctr: 1, typ: "blob", body: five }),
+    Status.Success,
+  );
+  const [got, gst] = await db.get(wide);
+  if (gst !== Status.Success || got === undefined) throw new Error("get");
+  assertEquals(bytesEqual(got.body, body), true);
+  const [also, ast] = await db.get(mid);
+  if (ast !== Status.Success || also === undefined) throw new Error("mid");
+  assertEquals(bytesEqual(also.body, five), true);
+
+  // Replace with a longer record, then with one that fits in the leaf.
+  const bigger = new Uint8Array(30_000);
+  bigger[0] = 4;
+  bigger[29_999] = 8;
+  assertEquals(
+    await db.put({
+      eid: wide,
+      crd: 1,
+      upd: 2,
+      ctr: 2,
+      typ: "blob",
+      body: bigger,
+    }),
+    Status.Success,
+  );
+  const [grown, qst] = await db.get(wide);
+  if (qst !== Status.Success || grown === undefined) throw new Error("grown");
+  assertEquals(bytesEqual(grown.body, bigger), true);
+  const small = Uint8Array.of(1, 2, 3);
+  assertEquals(
+    await db.put({
+      eid: wide,
+      crd: 1,
+      upd: 3,
+      ctr: 3,
+      typ: "blob",
+      body: small,
+    }),
+    Status.Success,
+  );
+
+  // Freed slots stay usable. More rows, then another long record.
+  for (let i = 0; i < 80; i++) {
+    const [eid, ist] = makeEID({ id: Uint8Array.of(i + 10), ts: new Date(0) });
+    if (ist !== Status.Success) throw new Error("eid");
+    assertEquals(
+      await db.put({ eid, crd: 1, upd: 1, ctr: 1, typ: "note" }),
+      Status.Success,
+    );
+  }
+  const again = new Uint8Array(8_000);
+  again[100] = 5;
+  assertEquals(
+    await db.put({
+      eid: other,
+      crd: 1,
+      upd: 1,
+      ctr: 1,
+      typ: "blob",
+      body: again,
+    }),
+    Status.Success,
+  );
+  let n = 0;
+  assertEquals(
+    await db.each(() => {
+      n++;
+      return true;
+    }),
+    Status.Success,
+  );
+  assertEquals(n, 83);
+  assertEquals(await db.flush(), Status.Success);
+  db.close();
+
+  const [re, rst] = await Ents.open(io, plain);
+  if (rst !== Status.Success || re === undefined) throw new Error("open");
+  const [back, bst] = await re.get(wide);
+  if (bst !== Status.Success || back === undefined) throw new Error("back");
+  assertEquals(bytesEqual(back.body, small), true);
+  const [kept, kst] = await re.get(mid);
+  if (kst !== Status.Success || kept === undefined) throw new Error("kept");
+  assertEquals(bytesEqual(kept.body, five), true);
+  const [third, tst] = await re.get(other);
+  if (tst !== Status.Success || third === undefined) throw new Error("third");
+  assertEquals(bytesEqual(third.body, again), true);
+  const [notes, nst] = await re.byType("note", 80);
+  if (nst !== Status.Success) throw new Error("notes");
+  assertEquals(notes.length, 80);
+  re.close();
 });
 
 Deno.test("btree orders high bytes and mixed key lengths", async () => {

@@ -12,9 +12,10 @@ const pageLogEvery = 50;
 // pageIdbVersion is the schema of this database. It does not match EntIDB.
 const pageIdbVersion = 3;
 
-// PageStore is the pager file. read loads it. readPage loads one id.
+// PageStore is the pager file. read loads a uniform file. entries lists each page.
 export interface PageStore {
   read(): Promise<ValStat<Uint8Array | undefined>>;
+  entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>>;
   readPage(id: number): Promise<ValStat<Uint8Array | undefined>>;
   readSome(
     ids: readonly number[],
@@ -48,10 +49,33 @@ export class PageIDB implements PageStore {
   }
 
   // read loads pages 0..n into one buffer. An empty store is undefined.
+  // A hole or a page that is not pageBytes is InvalidMessage.
   read(): Promise<ValStat<Uint8Array | undefined>> {
+    return this.entries().then((res) => {
+      const [rows, st] = res;
+      if (st !== Status.Success) return err(st);
+      if (rows.length === 0) return ok(undefined);
+      const pages: Uint8Array[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (
+          row === undefined || row[0] !== i || row[1].byteLength !== pageBytes
+        ) {
+          return err(Status.InvalidMessage);
+        }
+        pages.push(row[1]);
+      }
+      return ok(packPages(pages));
+    });
+  }
+
+  // entries lists stored pages in id order. A missing id is left out.
+  entries(): Promise<ValStat<Array<readonly [number, Uint8Array]>>> {
     return new Promise((resolve) => {
       let done = false;
-      const finish = (res: ValStat<Uint8Array | undefined>) => {
+      const finish = (
+        res: ValStat<Array<readonly [number, Uint8Array]>>,
+      ) => {
         if (done) return;
         done = true;
         resolve(res);
@@ -63,7 +87,7 @@ export class PageIDB implements PageStore {
         finish(err(Status.DatabaseError));
         return;
       }
-      const pages: Uint8Array[] = [];
+      const rows: Array<readonly [number, Uint8Array]> = [];
       const req = tx.objectStore(pageStore).openCursor();
       tx.onerror = () => finish(err(Status.DatabaseError));
       req.onerror = (ev) => {
@@ -74,15 +98,20 @@ export class PageIDB implements PageStore {
         if (done) return;
         const cur = req.result;
         if (cur === null) {
-          finish(ok(packPages(pages)));
+          finish(ok(rows));
           return;
         }
-        const page = pageOf(cur.key, cur.value, pages.length);
+        const key = cur.key;
+        const page = copyPage(cur.value);
+        if (typeof key !== "number" || !Number.isInteger(key) || key < 0) {
+          finish(err(Status.InvalidMessage));
+          return;
+        }
         if (page === undefined) {
           finish(err(Status.InvalidMessage));
           return;
         }
-        pages.push(page);
+        rows.push([key, page]);
         cur.continue();
       };
     });
@@ -175,9 +204,11 @@ export class PageIDB implements PageStore {
     }
     for (const [id, page] of pages) {
       if (
-        !Number.isInteger(id) || id < 0 || id >= count ||
-        page.byteLength !== pageBytes
+        !Number.isInteger(id) || id < 0 || id >= count || page.byteLength < 1
       ) {
+        return Promise.resolve(Status.DatabaseError);
+      }
+      if (id === 0 && page.byteLength !== pageBytes) {
         return Promise.resolve(Status.DatabaseError);
       }
     }
@@ -221,7 +252,7 @@ export class PageIDB implements PageStore {
       };
       logPages(name, 0, total, false);
       for (const [id, page] of pages) {
-        const copy = new Uint8Array(pageBytes);
+        const copy = new Uint8Array(page.byteLength);
         copy.set(page);
         const req = store.put(copy, id);
         req.onsuccess = step;
@@ -294,26 +325,16 @@ function packPages(pages: Uint8Array[]): Uint8Array | undefined {
   return buf;
 }
 
-// pageOf accepts the next page id and one full page. Anything else is absent.
-function pageOf(
-  key: IDBValidKey,
-  value: unknown,
-  next: number,
-): Uint8Array | undefined {
-  if (key !== next) return undefined;
-  return copyPage(value);
-}
-
-// copyPage copies one full page. IndexedDB may reuse the value buffer.
+// copyPage copies one stored page. IndexedDB may reuse the value buffer.
 function copyPage(value: unknown): Uint8Array | undefined {
   let bytes: Uint8Array | undefined;
-  if (value instanceof Uint8Array && value.byteLength === pageBytes) {
+  if (value instanceof Uint8Array && value.byteLength >= 1) {
     bytes = value;
-  } else if (value instanceof ArrayBuffer && value.byteLength === pageBytes) {
+  } else if (value instanceof ArrayBuffer && value.byteLength >= 1) {
     bytes = new Uint8Array(value);
   }
   if (bytes === undefined) return undefined;
-  const copy = new Uint8Array(pageBytes);
+  const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy;
 }

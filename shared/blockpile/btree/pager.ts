@@ -1,11 +1,13 @@
-// Pager caches fixed-size pages of one file.
+// Pager caches pages of one file. A normal page is fixed size.
+// An overflow page is as long as the one record it holds.
 
 import { Status } from "../../consts.ts";
 import { putU32, readU32 } from "./bytes.ts";
+import { overflowMax } from "./overflow.ts";
 import type { PageSeal } from "./pageseal.ts";
 import { err, ok, ValStat } from "../../valstat.ts";
 
-// pageBytes is the stored size of one pager page. The cache may be shorter.
+// pageBytes is the stored size of one normal page. An overflow page may be longer.
 export const pageBytes = 4096;
 
 // pageMagic marks a pager file. The bytes are "pagr".
@@ -39,7 +41,7 @@ export interface PageIO {
 export class Pager {
   #io: PageIO;
   #seal: PageSeal;
-  // plain is the cache page length. Stored reads and writes use pageBytes.
+  // plain is the cache length of a normal page. An overflow page is its record.
   #plain: number;
   #pages: (Uint8Array | undefined)[] = [];
   #dirty = new Set<number>();
@@ -174,6 +176,38 @@ export class Pager {
     }
   }
 
+  // readOverflow returns the record page id. A cached record of plainLen does not wait.
+  readOverflow(
+    id: number,
+    plainLen: number,
+  ): ValStat<Uint8Array> | Promise<ValStat<Uint8Array>> {
+    if (!Number.isInteger(id) || id <= 0 || id >= this.#count) {
+      return err(Status.OutOfBounds);
+    }
+    if (!Number.isInteger(plainLen) || plainLen < 1 || plainLen > overflowMax) {
+      return err(Status.InvalidMessage);
+    }
+    const hit = this.#pages[id];
+    if (hit !== undefined && hit.byteLength === plainLen) return ok(hit);
+    return this.#loadOverflow(id, plainLen);
+  }
+
+  // loadOverflow reads one overflow page and checks the record length.
+  async #loadOverflow(
+    id: number,
+    plainLen: number,
+  ): Promise<ValStat<Uint8Array>> {
+    const stored = plainLen + this.#box();
+    const [buf, st] = await this.#io.read(id * pageBytes, stored);
+    if (st !== Status.Success) return err(st);
+    if (buf.byteLength !== stored) return err(Status.InvalidMessage);
+    const [plain, ost] = this.#seal.open(id, buf);
+    if (ost !== Status.Success) return err(ost);
+    if (plain.byteLength !== plainLen) return err(Status.InvalidMessage);
+    this.#pages[id] = plain;
+    return ok(plain);
+  }
+
   // release drops a clean page that is not page 0.
   release(id: number): void {
     if (!Number.isInteger(id) || id <= 0 || id >= this.#count) return;
@@ -216,12 +250,51 @@ export class Pager {
     const buf = new Uint8Array(this.#plain);
     this.#pages[id] = buf;
     this.#dirty.add(id);
-    const head = this.#pages[0];
-    if (head !== undefined) {
-      putU32(head, 4, this.#count);
-      this.#dirty.add(0);
-    }
+    this.#noteCount();
     return id;
+  }
+
+  // allocOverflow appends a page of plainLen bytes and reserves the slots it seals into.
+  // The caller fills the cached page. A later page starts on the next slot boundary.
+  allocOverflow(plainLen: number): ValStat<number> {
+    if (!Number.isInteger(plainLen) || plainLen < 1 || plainLen > overflowMax) {
+      return err(Status.VarLimitExceeded);
+    }
+    const span = this.#span(plainLen);
+    if (span < 1 || span > 0xffffffff - this.#count) {
+      return err(Status.DatabaseError);
+    }
+    // Allocate before the count moves, so a failed buffer leaves the file unchanged.
+    let buf: Uint8Array;
+    try {
+      buf = new Uint8Array(plainLen);
+    } catch {
+      return err(Status.StorageError);
+    }
+    const id = this.#count;
+    this.#count += span;
+    this.#pages[id] = buf;
+    this.#dirty.add(id);
+    this.#noteCount();
+    return ok(id);
+  }
+
+  // span is how many fixed slots an overflow occupies once sealed.
+  #span(plainLen: number): number {
+    return Math.ceil((plainLen + this.#box()) / pageBytes);
+  }
+
+  // box is the bytes the seal adds. A plain seal adds none.
+  #box(): number {
+    return pageBytes - this.#plain;
+  }
+
+  // noteCount stores the page count in the header.
+  #noteCount(): void {
+    const head = this.#pages[0];
+    if (head === undefined) return;
+    putU32(head, 4, this.#count);
+    this.#dirty.add(0);
   }
 
   // canFree reports whether free would accept id.
@@ -248,6 +321,27 @@ export class Pager {
     this.#freeHas.add(id);
     this.#dirty.add(id);
     this.#writeHead();
+    return Status.Success;
+  }
+
+  // freeOverflow returns the slots an overflow reserved. Each becomes an ordinary free page.
+  freeOverflow(id: number, plainLen: number): Status {
+    if (!Number.isInteger(id) || id <= 0 || id >= this.#count) {
+      return Status.OutOfBounds;
+    }
+    if (!Number.isInteger(plainLen) || plainLen < 1 || plainLen > overflowMax) {
+      return Status.InvalidMessage;
+    }
+    const span = this.#span(plainLen);
+    if (id + span > this.#count) return Status.InvalidMessage;
+    this.#pages[id] = undefined;
+    this.#dirty.delete(id);
+    for (let i = 0; i < span; i++) {
+      const slot = id + i;
+      this.#pages[slot] = new Uint8Array(this.#plain);
+      const st = this.free(slot);
+      if (st !== Status.Success) return st;
+    }
     return Status.Success;
   }
 
@@ -308,9 +402,7 @@ export class Pager {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
     const [plain, st] = this.#seal.open(id, stored);
     if (st !== Status.Success) return st;
-    if (plain === undefined || plain.byteLength !== this.#plain) {
-      return Status.InvalidMessage;
-    }
+    if (!this.#pageOk(id, plain)) return Status.InvalidMessage;
     if (id === 0) {
       if (readU32(plain, 0) !== pageMagic) return Status.InvalidMessage;
       const n = readU32(plain, 4);
@@ -336,9 +428,7 @@ export class Pager {
     if (!Number.isInteger(id) || id < 0) return Status.InvalidMessage;
     const [plain, st] = this.#seal.open(id, page);
     if (st !== Status.Success) return st;
-    if (plain === undefined || plain.byteLength !== this.#plain) {
-      return Status.InvalidMessage;
-    }
+    if (!this.#pageOk(id, plain)) return Status.InvalidMessage;
     if (id === 0) {
       if (readU32(plain, 0) !== pageMagic) return Status.InvalidMessage;
       const n = readU32(plain, 4);
@@ -371,9 +461,9 @@ export class Pager {
       if (buf === undefined) return Status.DatabaseError;
       const [sealed, sst] = this.#seal.seal(id, buf);
       if (sst !== Status.Success) return sst;
-      if (sealed === undefined || sealed.byteLength !== pageBytes) {
-        return Status.InvalidMessage;
-      }
+      // A normal page seals to pageBytes. An overflow page seals to its own length.
+      const expect = buf.byteLength + this.#box();
+      if (sealed.byteLength !== expect) return Status.InvalidMessage;
       const st = this.#io.write(id * pageBytes, sealed);
       if (st !== Status.Success) return st;
     }
@@ -393,14 +483,10 @@ export class Pager {
     src: Uint8Array,
   ): Promise<Uint8Array> {
     if (plain !== src) return plain;
-    const [view, st] = await this.#io.read(id * pageBytes, pageBytes);
-    if (st !== Status.Success || view === undefined) {
-      const owned = new Uint8Array(this.#plain);
-      owned.set(plain);
-      return owned;
-    }
-    if (view.byteLength !== pageBytes) {
-      const owned = new Uint8Array(this.#plain);
+    const len = plain.byteLength + this.#box();
+    const [view, st] = await this.#io.read(id * pageBytes, len);
+    if (st !== Status.Success || view.byteLength !== len) {
+      const owned = new Uint8Array(plain.byteLength);
       owned.set(plain);
       return owned;
     }
@@ -408,11 +494,18 @@ export class Pager {
     return view;
   }
 
+  // pageOk accepts page 0 at the cache length, and any other positive page.
+  #pageOk(id: number, plain: Uint8Array): boolean {
+    if (plain.byteLength < 1 || plain.byteLength > overflowMax) return false;
+    if (id === 0) return plain.byteLength === this.#plain;
+    return true;
+  }
+
   // aliasImage points cached pages at the current image after that image moves.
   // A one-page read buffer is left alone. A cipher keeps its plaintext slots.
   async #aliasImage(): Promise<Status> {
     const [base, st] = await this.#io.read(0, pageBytes);
-    if (st !== Status.Success || base === undefined) return Status.Success;
+    if (st !== Status.Success) return Status.Success;
     if (base.byteLength !== pageBytes) return Status.Success;
     if (base.buffer.byteLength === base.byteLength) return Status.Success;
     const [probe, ost] = this.#seal.open(0, base);
@@ -421,11 +514,11 @@ export class Pager {
     for (let id = 0; id < this.#count; id++) {
       const slot = this.#pages[id];
       if (slot === undefined || slot.buffer === base.buffer) continue;
-      const [view, vst] = await this.#io.read(id * pageBytes, pageBytes);
-      if (vst !== Status.Success || view === undefined) continue;
-      if (view.byteLength !== pageBytes || view.buffer !== base.buffer) {
-        continue;
-      }
+      // An overflow slot aliases its own stored length, not a normal page window.
+      const len = slot.byteLength + this.#box();
+      const [view, vst] = await this.#io.read(id * pageBytes, len);
+      if (vst !== Status.Success) continue;
+      if (view.byteLength !== len || view.buffer !== base.buffer) continue;
       this.#pages[id] = view;
     }
     return Status.Success;

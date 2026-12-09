@@ -7,6 +7,7 @@ import { err, ok, ValStat } from "../../valstat.ts";
 import { headBytes } from "../btree/btreenode.ts";
 import { putBE, putU32, readBE, readTime, readU32 } from "../btree/bytes.ts";
 import { Btree } from "../btree/btree.ts";
+import { overflowCell, overflowMax, overflowOf } from "../btree/overflow.ts";
 import { Ent, entOf } from "./ent.ts";
 import { emptyVal, orderKey, prefixEnd, textPrefix } from "./indexes.ts";
 import { openDb, type PageIO, Pager } from "../btree/pager.ts";
@@ -36,6 +37,12 @@ function entAt(res: ValStat<Uint8Array | undefined>): ValStat<Ent | undefined> {
   if (rst !== Status.Success) return err(rst);
   return ok(entOf(row));
 }
+
+// Cell is the leaf value. overflow means the record lives on its own page.
+type Cell = {
+  raw: Uint8Array;
+  overflow?: { id: number; len: number };
+};
 
 // Roots is four tree roots, the next row id, and the commit count.
 type Roots = {
@@ -132,16 +139,21 @@ export class Ents {
   async put(row: IEntRecord): Promise<Status> {
     const [raw, st] = encodeEntRow(row);
     if (st !== Status.Success) return st;
-    if (raw.byteLength > rowMax(this.pager)) return Status.VarLimitExceeded;
     const fst = this.#fits(row);
     if (fst !== Status.Success) return fst;
+
+    // A record that fits in a leaf stays there. A longer one is an overflow.
+    const [cell, cst] = await this.#cell(raw);
+    if (cst !== Status.Success) return cst;
     const [idRaw, ist] = await this.eid.get(row.eid);
-    if (ist !== Status.Success) return ist;
+    if (ist !== Status.Success) return this.#releaseOverflow(cell, ist);
 
     // A new eid appends. A known eid keeps its row id and drops the old time keys.
-    if (idRaw === undefined) return await this.#append(row, raw);
-    if (idRaw.byteLength !== 4) return Status.InvalidMessage;
-    return await this.#replace(row, raw, readBE(idRaw, 0));
+    if (idRaw === undefined) return await this.#append(row, cell);
+    if (idRaw.byteLength !== 4) {
+      return this.#releaseOverflow(cell, Status.InvalidMessage);
+    }
+    return await this.#replace(row, cell, readBE(idRaw, 0));
   }
 
   // get returns the ent for eid, or undefined when the eid is absent.
@@ -230,6 +242,13 @@ export class Ents {
   ): Promise<Status> {
     let fail = Status.Success;
     const st = await this.row.scan(new Uint8Array(0), (_key, val) => {
+      // overflowOf copies the pointer before the record page is read.
+      const ptr = overflowOf(val);
+      if (ptr !== undefined) {
+        return this.#eachOverflow(ptr, fn, (st) => {
+          fail = st;
+        });
+      }
       const [row, rst] = new Decoder(val).readStruct(entRowCodec);
       if (rst !== Status.Success) {
         fail = rst;
@@ -321,23 +340,25 @@ export class Ents {
   }
 
   // append stores a new eid. The row id advances only after the indexes match.
-  async #append(row: IEntRecord, raw: Uint8Array): Promise<Status> {
+  async #append(row: IEntRecord, cell: Cell): Promise<Status> {
     const rowId = this.next;
-    if (rowId > 0xffffffff) return Status.DatabaseError;
+    if (rowId > 0xffffffff) {
+      return this.#releaseOverflow(cell, Status.DatabaseError);
+    }
     const key = idKey(rowId);
-    const rst = await this.row.put(key, raw, true);
-    if (rst !== Status.Success) return rst;
+    const rst = await this.row.put(key, cell.raw, true);
+    if (rst !== Status.Success) return this.#releaseOverflow(cell, rst);
     const est = await this.eid.put(row.eid, key);
     if (est !== Status.Success) {
       await this.row.remove(key);
-      return est;
+      return this.#releaseOverflow(cell, est);
     }
     const ist = await this.#indexRow(row, rowId);
     if (ist !== Status.Success) {
       await this.#unindex(row, rowId);
       await this.eid.remove(row.eid);
       await this.row.remove(key);
-      return ist;
+      return this.#releaseOverflow(cell, ist);
     }
     this.next = rowId + 1;
     return Status.Success;
@@ -346,29 +367,97 @@ export class Ents {
   // replace keeps rowId. A failed index write puts the previous row back.
   async #replace(
     row: IEntRecord,
-    raw: Uint8Array,
+    cell: Cell,
     rowId: number,
   ): Promise<Status> {
     const key = idKey(rowId);
     const [oldRaw, ost] = await this.row.get(key);
-    if (ost !== Status.Success) return ost;
-    if (oldRaw === undefined) return Status.DatabaseError;
-    const [old, dst] = new Decoder(oldRaw).readStruct(entRowCodec);
-    if (dst !== Status.Success) return dst;
-    const pst = await this.row.put(key, raw);
-    if (pst !== Status.Success) return pst;
+    if (ost !== Status.Success) return this.#releaseOverflow(cell, ost);
+    if (oldRaw === undefined) {
+      return this.#releaseOverflow(cell, Status.DatabaseError);
+    }
+    const [old, dst] = await this.#record(oldRaw);
+    if (dst !== Status.Success) return this.#releaseOverflow(cell, dst);
+    const pst = await this.row.put(key, cell.raw);
+    if (pst !== Status.Success) return this.#releaseOverflow(cell, pst);
     const ust = await this.#unindex(old, rowId);
     if (ust !== Status.Success) {
       await this.#restore(old, oldRaw, rowId);
-      return ust;
+      return this.#releaseOverflow(cell, ust);
     }
     const ist = await this.#indexRow(row, rowId);
     if (ist !== Status.Success) {
       await this.#unindex(row, rowId);
       await this.#restore(old, oldRaw, rowId);
-      return ist;
+      return this.#releaseOverflow(cell, ist);
     }
-    return Status.Success;
+
+    // The new cell is stored. The previous record page can be freed.
+    const prev = overflowOf(oldRaw);
+    if (prev === undefined) return Status.Success;
+    return this.pager.freeOverflow(prev.id, prev.len);
+  }
+
+  // cell keeps a short record in the leaf. A longer record is an overflow.
+  async #cell(raw: Uint8Array): Promise<ValStat<Cell>> {
+    if (raw.byteLength <= rowMax(this.pager)) return ok({ raw });
+    if (raw.byteLength > overflowMax) return err(Status.VarLimitExceeded);
+    const [id, st] = this.pager.allocOverflow(raw.byteLength);
+    if (st !== Status.Success) return err(st);
+    const got = this.pager.page(id);
+    const [buf, bst] = got instanceof Promise ? await got : got;
+    if (bst !== Status.Success) {
+      this.pager.freeOverflow(id, raw.byteLength);
+      return err(bst);
+    }
+    if (buf.byteLength !== raw.byteLength) {
+      this.pager.freeOverflow(id, raw.byteLength);
+      return err(Status.DatabaseError);
+    }
+    buf.set(raw);
+    return ok({
+      raw: overflowCell(id, raw.byteLength),
+      overflow: { id, len: raw.byteLength },
+    });
+  }
+
+  // releaseOverflow frees an overflow this put did not keep. An inline cell returns st.
+  #releaseOverflow(cell: Cell, st: Status): Status {
+    if (cell.overflow === undefined) return st;
+    const dst = this.pager.freeOverflow(cell.overflow.id, cell.overflow.len);
+    if (dst !== Status.Success) return dst;
+    return st;
+  }
+
+  // record reads the ent stored in a leaf cell. An overflow pointer loads its page.
+  async #record(cell: Uint8Array): Promise<ValStat<IEntRecord>> {
+    const ptr = overflowOf(cell);
+    if (ptr !== undefined) return await this.#overflowRow(ptr);
+    return new Decoder(cell).readStruct(entRowCodec);
+  }
+
+  // overflowRow reads one overflow page and decodes it.
+  async #overflowRow(
+    ptr: { id: number; len: number },
+  ): Promise<ValStat<IEntRecord>> {
+    const got = this.pager.readOverflow(ptr.id, ptr.len);
+    const [page, st] = got instanceof Promise ? await got : got;
+    if (st !== Status.Success) return err(st);
+    return new Decoder(page).readStruct(entRowCodec);
+  }
+
+  // eachOverflow visits the ent on an overflow page. bad records the decode failure.
+  async #eachOverflow(
+    ptr: { id: number; len: number },
+    fn: (ent: Ent) => boolean | Promise<boolean>,
+    bad: (st: Status) => void,
+  ): Promise<boolean> {
+    const [row, rst] = await this.#overflowRow(ptr);
+    if (rst !== Status.Success) {
+      bad(rst);
+      return false;
+    }
+    return fn(entOf(row));
   }
 
   // restore puts the previous row and its order keys back.
@@ -393,13 +482,34 @@ export class Ents {
     return Status.Success;
   }
 
-  // at reads the ent stored at rowId. A cached row does not wait.
+  // at reads the ent stored at rowId. A cached inline row does not wait.
   #at(
     rowId: number,
   ): ValStat<Ent | undefined> | Promise<ValStat<Ent | undefined>> {
     const got = this.row.get(idKey(rowId));
-    if (got instanceof Promise) return got.then((res) => entAt(res));
-    return entAt(got);
+    if (got instanceof Promise) return got.then((res) => this.#seen(res));
+    return this.#seen(got);
+  }
+
+  // seen decodes a row cell. An overflow pointer loads the record page.
+  #seen(
+    res: ValStat<Uint8Array | undefined>,
+  ): ValStat<Ent | undefined> | Promise<ValStat<Ent | undefined>> {
+    const [raw, st] = res;
+    if (st !== Status.Success) return err(st);
+    if (raw === undefined) return ok(undefined);
+    const ptr = overflowOf(raw);
+    if (ptr === undefined) return entAt(res);
+    return this.#overflowEnt(ptr);
+  }
+
+  // overflowEnt reads the ent stored on an overflow page.
+  async #overflowEnt(
+    ptr: { id: number; len: number },
+  ): Promise<ValStat<Ent | undefined>> {
+    const [row, st] = await this.#overflowRow(ptr);
+    if (st !== Status.Success) return err(st);
+    return ok(entOf(row));
   }
 
   // unindex drops the type and tag entries for a row that is being replaced.

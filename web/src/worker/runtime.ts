@@ -1,16 +1,18 @@
 // Worker-side host: protocol store, crypto, transport, SyncClient, and EntDB writes.
-// Main thread reads EntDB from the same IndexedDB; we only post dirty/wiped signals.
+// Main archives msgs and patches mem. This thread is the only page writer.
 
 import { SyncClient } from "../client";
 import crypto from "../crypto";
 import { openEntDB } from "../entdb/cached";
-import type { IEntDB } from "../entdb/entdb";
+import { TreeEntDB } from "../entdb/tree";
+import type { IEntDB } from "../shared/types";
 import { Clock } from "../shared/clock";
 import { Status } from "../shared/consts";
 import { Enclave } from "../shared/crypto/enclave";
 import { hostHTTPTransport } from "../shared/http";
 import { StateManager } from "../state";
-import { IDBStore, openBoundStore } from "../stores/idb/store";
+import { type BrowserStore, openBoundStore } from "../stores/open";
+import type { StorageEngine } from "../types";
 import type { SerializedHost, WorkerCmd, WorkerEvent } from "./protocol";
 
 export type PostFn = (msg: WorkerEvent, transfer?: Transferable[]) => void;
@@ -19,9 +21,44 @@ function canClose(value: object): value is { close(): void } {
   return "close" in value && typeof value.close === "function";
 }
 
+// committedPages takes the page ids of the last TreeEntDB commit.
+function committedPages(db: IEntDB): number[] {
+  if (!(db instanceof TreeEntDB)) return [];
+  return db.taken();
+}
+
+// commitGen is the commit count of the last TreeEntDB flush.
+function commitGen(db: IEntDB): number {
+  if (!(db instanceof TreeEntDB)) return 0;
+  return db.gen();
+}
+
+type DirtyNote = { eids: Uint8Array[]; pages: number[]; gen: number };
+
+// keepDirty unions one commit into the note a drain posts once.
+function keepDirty(
+  cur: DirtyNote | undefined,
+  eids: readonly Uint8Array[],
+  pages: readonly number[],
+  gen: number,
+): DirtyNote {
+  if (cur === undefined) {
+    return { eids: eids.slice(), pages: pages.slice(), gen };
+  }
+  for (const id of eids) cur.eids.push(id);
+  const have = new Set(cur.pages);
+  for (const id of pages) {
+    if (have.has(id)) continue;
+    have.add(id);
+    cur.pages.push(id);
+  }
+  if (gen > cur.gen) cur.gen = gen;
+  return cur;
+}
+
 export class WorkerRuntime {
   private client: SyncClient<URL> | undefined;
-  private store: IDBStore | undefined;
+  private store: BrowserStore | undefined;
   private entDB: IEntDB | undefined;
   private boundLabel = "";
   private post: PostFn;
@@ -33,6 +70,12 @@ export class WorkerRuntime {
   private seedWait: Promise<void>;
   private resolveSeed: (() => void) | undefined;
   private rejectSeed: ((e: Error) => void) | undefined;
+  // armed is resolved once setSeed has built the enclave.
+  private armed: Promise<void>;
+  private resolveArmed: (() => void) | undefined;
+  private rejectArmed: ((e: Error) => void) | undefined;
+  private arming = false;
+  private seeded: Enclave | undefined;
 
   constructor(post: PostFn) {
     this.post = post;
@@ -44,8 +87,43 @@ export class WorkerRuntime {
       this.resolveSeed = resolve;
       this.rejectSeed = reject;
     });
+    this.armed = new Promise<void>((resolve, reject) => {
+      this.resolveArmed = resolve;
+      this.rejectArmed = reject;
+    });
     // A failed setSeed rejects seedWait. Nothing may be awaiting it yet.
     void this.seedWait.catch(() => {});
+    void this.armed.catch(() => {});
+  }
+
+  // arm builds the enclave before bind opens the databases.
+  private async arm(cmd: { seed: Uint8Array }): Promise<void> {
+    if (this.arming) {
+      cmd.seed.fill(0);
+      return;
+    }
+    this.arming = true;
+    try {
+      const [enclave, st] = Enclave.fromBytes(cmd.seed);
+      cmd.seed.fill(0);
+      if (st !== Status.Success) throw new WorkerStatusError(st);
+      if (enclave === undefined) {
+        throw new WorkerStatusError(Status.MissingSeed);
+      }
+      this.seeded = enclave;
+      const done = this.resolveArmed;
+      this.resolveArmed = undefined;
+      this.rejectArmed = undefined;
+      if (done) done();
+    } catch (e) {
+      cmd.seed.fill(0);
+      const rej = this.rejectArmed;
+      this.resolveArmed = undefined;
+      this.rejectArmed = undefined;
+      if (rej) rej(e instanceof Error ? e : new Error(String(e)));
+      this.failSeeded(e);
+      throw e;
+    }
   }
 
   // Opens the account databases named by the main thread. Does not open meta.
@@ -53,27 +131,88 @@ export class WorkerRuntime {
     label: string;
     data: string;
     ents: string;
+    storage?: StorageEngine;
   }): Promise<void> {
     if (this.client !== undefined) return;
     try {
-      const store = await openBoundStore(crypto, cmd.data);
-      const entDB = await openEntDB({ cache: false, name: cmd.ents });
+      // "idb" takes no seal. The default seals its own pages.
+      const storage = cmd.storage ?? "btree";
+      let store: BrowserStore;
+      let entDB: IEntDB;
+      if (storage === "idb") {
+        const [bound, bst] = await openBoundStore(
+          crypto,
+          cmd.data,
+          undefined,
+          "idb",
+        );
+        if (bst !== Status.Success) throw new WorkerStatusError(bst);
+        store = bound;
+        const [opened, est] = await openEntDB({
+          storage: "idb",
+          cache: false,
+          name: cmd.ents,
+        });
+        if (est !== Status.Success) throw new WorkerStatusError(est);
+        entDB = opened;
+      } else {
+        const enclave = this.seeded;
+        if (enclave === undefined) {
+          throw new WorkerStatusError(Status.MissingSeed);
+        }
+        const [seal, sst] = await enclave.pageSeal("ents");
+        if (sst !== Status.Success) throw new WorkerStatusError(sst);
+        const [bound, bst] = await openBoundStore(
+          crypto,
+          cmd.data,
+          enclave,
+          "btree",
+        );
+        if (bst !== Status.Success) throw new WorkerStatusError(bst);
+        store = bound;
+        const [opened, est] = await openEntDB({
+          storage: "btree",
+          cache: false,
+          name: cmd.ents,
+          seal,
+        });
+        if (est !== Status.Success) throw new WorkerStatusError(est);
+        entDB = opened;
+      }
+      // One dirty post per drain. Each commit still snapshots its pages.
+      let dirty: DirtyNote | undefined;
+      const postDirty = (eids: Uint8Array[], pages: number[], gen: number) => {
+        if (eids.length < 1) return;
+        this.post({ kind: "dirty", eids, pages, gen });
+      };
       const state = new StateManager(
         entDB.apply,
         () => entDB.clear(),
-        (eids) => {
+        (eids, held) => {
           if (eids.length < 1) return;
-          this.post({
-            kind: "dirty",
-            eids: eids.map((e) => e.slice()),
-          });
+          const pages = committedPages(entDB);
+          const gen = commitGen(entDB);
+          const copy = eids.map((e) => e.slice());
+          if (held) {
+            dirty = keepDirty(dirty, copy, pages, gen);
+            return;
+          }
+          postDirty(copy, pages, gen);
+        },
+        {
+          onDirtyFlush: () => {
+            const buf = dirty;
+            dirty = undefined;
+            if (buf === undefined) return;
+            postDirty(buf.eids, buf.pages, buf.gen);
+          },
         },
       );
       const origClear = state.clear;
       state.clear = async () => {
         const st = await origClear();
         if (st === Status.Success) {
-          this.post({ kind: "wiped" });
+          this.post({ kind: "wiped", pages: committedPages(entDB) });
         }
         return st;
       };
@@ -91,8 +230,9 @@ export class WorkerRuntime {
       client.clientState.listen(() => {
         void this.emitClientState();
       });
-      client.xferState.listen(() => {
-        void this.emitXferState();
+      // Post the snapshot this emit already counted. A second get scans again.
+      client.xferState.listen((state) => {
+        this.post({ kind: "xferState", state });
       });
       await this.emitXferState();
       this.post({ kind: "ready" });
@@ -170,8 +310,11 @@ export class WorkerRuntime {
   }
 
   async handle(cmd: WorkerCmd): Promise<unknown> {
-    // bind opens the databases. Other cmds wait until that finishes.
+    // setSeed builds the enclave before bind opens those files.
+    if (cmd.op === "setSeed") await this.arm(cmd);
+    // bind opens the databases. It waits until the seals are armed.
     if (cmd.op === "bind") {
+      await this.armed;
       await this.bindStores(cmd);
       return undefined;
     }
@@ -182,19 +325,18 @@ export class WorkerRuntime {
     }
     const client = this.requireClient();
 
-    // adoptSeed opens the enclave. Failure rejects cmds waiting on seedWait.
+    // adoptSeed opens the account on the enclave arm already built.
     const adoptSeed = async () => {
-      if (cmd.op !== "setSeed") return undefined;
+      const enclave = this.seeded;
+      if (enclave === undefined) {
+        throw new WorkerStatusError(Status.MissingSeed);
+      }
       try {
-        const [enclave, st] = Enclave.fromBytes(cmd.seed);
-        cmd.seed.fill(0);
-        if (st !== Status.Success) throw new WorkerStatusError(st);
         const opened = await client.adopt(enclave, this.boundLabel);
         if (opened !== Status.Success) throw new WorkerStatusError(opened);
         this.markSeeded();
         return undefined;
       } catch (e) {
-        cmd.seed.fill(0);
         this.failSeeded(e);
         throw e;
       }
@@ -232,6 +374,10 @@ export class WorkerRuntime {
 
       case "sync": {
         return await client.sync();
+      }
+
+      case "drain": {
+        return await client.drainApplyQueue();
       }
 
       case "rebuild": {

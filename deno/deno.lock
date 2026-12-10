@@ -12,7 +12,8 @@
     "jsr:@std/path@1.0": "1.0.9",
     "jsr:@std/path@^1.1.5": "1.1.6",
     "npm:@noble/ciphers@1.2.0": "1.2.0",
-    "npm:@noble/hashes@1.8.0": "1.8.0"
+    "npm:@noble/hashes@1.8.0": "1.8.0",
+    "npm:fake-indexeddb@6.2.5": "6.2.5"
   },
   "jsr": {
     "@denosaurs/plug@1.1.0": {
@@ -65,6 +66,9 @@
     },
     "@noble/hashes@1.8.0": {
       "integrity": "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="
+    },
+    "fake-indexeddb@6.2.5": {
+      "integrity": "sha512-CGnyrvbhPlWYMngksqrSSUT1BAVP49dZocrHuK0SvtR0D5TMs5wP0o3j7jexDJW01KSadjBp1M/71o/KR3nD1w=="
     }
   },
   "redirects": {

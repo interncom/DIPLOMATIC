@@ -18,49 +18,27 @@
 // out-of-order / newest-first apply of older mutates would resurrect ents.
 // Tombstones are never pruned: partition healing can deliver old msgs anytime.
 
-import type { EntRlm } from "../stores/realm";
 import { Decoder } from "../shared/codec.ts";
 import { eidCodec } from "../shared/codecs/eid.ts";
 import { Status } from "../shared/consts";
 import { err, ok, ValStat } from "../shared/valstat";
 import {
-  EntityID,
-  Hash,
-  ICrypto,
+  DateSpec,
+  EntitiesQuery,
+  IDateRange,
+  IEntDB,
+  IEntity,
   IEntRev,
+  IEntRow,
   IMessageHead,
-  IMsgEntBody,
   IOp,
   isMutateOp,
+  ITagRange,
+  ITombstone,
+  TagSpec,
 } from "../shared/types";
 
 export { entStateManager } from "./manager.ts";
-
-export interface IEntity<T = unknown> extends Omit<IMsgEntBody<T>, "body"> {
-  type: string;
-  eid: EntityID;
-  updatedAt: Date;
-  createdAt: Date;
-  ctr: number;
-  body: T;
-  /** Realm label. Omitted for the default realm. */
-  rlm?: EntRlm;
-}
-
-/**
- * Deleted eid's LWW frontier: eid + updatedAt + ctr only (no type/body/…).
- * Permanent — pruning would allow obsolete mutates to resurrect the ent.
- * `type?: never` is type-only so IEntity is not assignable to ITombstone.
- */
-export interface ITombstone {
-  eid: EntityID;
-  updatedAt: Date;
-  ctr: number;
-  type?: never;
-}
-
-/** Live ent or tombstone (what the store holds per eid). */
-export type IEntRow<T = unknown> = IEntity<T> | ITombstone;
 
 /** Live ent (has `type`). */
 export function isLiveEnt<T>(row: IEntRow<T>): row is IEntity<T> {
@@ -71,39 +49,6 @@ export function isLiveEnt<T>(row: IEntRow<T>): row is IEntity<T> {
 export function isTombstone(row: IEntRow): row is ITombstone {
   return !isLiveEnt(row);
 }
-
-/** Inclusive Date range unless excludeStart / excludeEnd. */
-export type IDateRange = {
-  start: Date;
-  end: Date;
-  excludeStart?: boolean;
-  excludeEnd?: boolean;
-};
-
-/** Exact updatedAt or Date range. One shape per query. */
-export type DateSpec =
-  | Date
-  | { range: IDateRange };
-
-/** Lexicographic tag range. Inclusive unless excludeStart / excludeEnd. */
-export type ITagRange = {
-  start: string;
-  end: string;
-  excludeStart?: boolean;
-  excludeEnd?: boolean;
-};
-
-/** Exact tag, lexicographic range, or prefix. One shape per query. */
-export type TagSpec =
-  | string
-  | { range: ITagRange }
-  | { prefix: string };
-
-export type EntitiesQuery =
-  | { type: string }
-  | { type: string; pid: EntityID }
-  | { type: string; tag: TagSpec }
-  | { type: string; updatedAt: DateSpec };
 
 /** Whether t falls in r (inclusive by default). Does not check start > end. */
 export function dateInRange(t: Date, r: IDateRange): boolean {
@@ -194,40 +139,6 @@ export function normalizeTags(
     out.push(t);
   }
   return out.length > 0 ? out : undefined;
-}
-
-/** Result of applying ops to EntDB. */
-export type ApplyResult = {
-  stats: Status[];
-  /** Types whose rendered state may have changed (for app list invalidation). */
-  types: Set<string>;
-  /** Eids that successfully applied (for granular cache ingest). */
-  eids: EntityID[];
-};
-
-export interface IEntDB {
-  apply: (ops: IOp[]) => Promise<ApplyResult>;
-  clear: () => Promise<Status>;
-  /**
-   * Live ent only. Tombstones and missing eids both yield undefined.
-   * Use {@link getRow} when LWW / cache reconcile needs the frontier.
-   */
-  getEnt<T>(
-    eid: EntityID,
-  ): Promise<ValStat<IEntity<T> | undefined>>;
-  /** Live ent or permanent tombstone. */
-  getRow<T>(
-    eid: EntityID,
-  ): Promise<ValStat<IEntRow<T> | undefined>>;
-  getEntities<T>(
-    query: EntitiesQuery,
-  ): Promise<ValStat<IEntity<T>[]>>;
-  countEntities({ type }: { type: string }): Promise<ValStat<number>>;
-  /**
-   * Frontier checksum of all rows (live + tombstone): eid + updatedAt + ctr
-   * (see encodeEntRev / checksumEntRevs). Not a content hash of bodies.
-   */
-  checksum(crypto: ICrypto): Promise<ValStat<Hash>>;
 }
 
 /** Prior rev from a live ent or tombstone. */

@@ -12,11 +12,11 @@ import { Decoder, encodeStruct } from "./shared/codec";
 import { type IKDM, kdmEq } from "./shared/codecs/kdm";
 import { IMessageHead, messageHeadCodec } from "./shared/codecs/messageHead";
 import { IBagPeekItem } from "./shared/codecs/peekItem";
-import { notifItemCodec } from "./shared/codecs/notifItem";
+import { type IBagNotifItem, notifItemCodec } from "./shared/codecs/notifItem";
 import { Status } from "./shared/consts";
 import type { BagManager } from "./shared/crypto/bagman";
 import { nullKDM } from "./shared/crypto/derivation";
-import { decryptPeekItem } from "./shared/sync";
+import { decryptPeekItem, type IDecryptedBagPeekItem } from "./shared/sync";
 import {
   cursorOf,
   realmKDM,
@@ -274,6 +274,7 @@ export async function openPulled<Handle extends HostHandle>(
   const toStore: IStorableMessage[] = [];
   // Group seqs by host and realm so each downloads.deq is one store call.
   const deqGroups = new Map<string, DeqGroup>();
+  const tOpen = performance.now();
 
   for (const { dl, bodyCph } of items) {
     const { head, kdm, seq, host } = dl;
@@ -311,9 +312,20 @@ export async function openPulled<Handle extends HostHandle>(
     noteDeq(deqGroups, host, seq, dl.realm);
   }
 
+  // decrypt is bag open, including the body hash check.
+  const who = items[0].dl.host;
+  const openMillis = Math.round(performance.now() - tOpen);
+  console.info(`sync ${who}: decrypt ${items.length} ${openMillis}ms`);
+
+  const tAdd = performance.now();
   const statsStore = await store.messages.add(toStore);
+  const addMillis = Math.round(performance.now() - tAdd);
+  console.info(`sync ${who}: archive ${toStore.length} ${addMillis}ms`);
   // TODO: return batch status codes from deq too.
+  const tDeq = performance.now();
   await flushDeq(store, deqGroups);
+  const deqMillis = Math.round(performance.now() - tDeq);
+  console.info(`sync ${who}: deq ${items.length} ${deqMillis}ms`);
 
   for (let i = 0; i < statsStore.length; i++) {
     const st = statsStore[i];
@@ -454,26 +466,91 @@ function downloadFor(
   return dl;
 }
 
-// takeHead processes one opened bag head (item).
-async function takeHead<Handle extends HostHandle>(
-  store: Pick<IStore<Handle>, "messages" | "uploads" | "downloads">,
+// Drop is queued work a peeked head should leave.
+type Drop = {
+  uplds: Hash[];
+  dnlds: Map<string, DeqGroup>;
+};
+
+// noteDrop records one head the host already stored, or a repeat in this batch.
+function noteDrop(
+  drop: Drop,
+  host: string,
+  realm: IKDM,
+  item: OpenedHead,
+  upload: boolean,
+) {
+  if (upload) drop.uplds.push(item.headEncHash);
+  noteDeq(drop.dnlds, host, item.seq, realm);
+}
+
+// flushDrop removes queued rows noteDrop recorded. A miss does not write.
+async function flushDrop<Handle extends HostHandle>(
+  store: Pick<IStore<Handle>, "uploads" | "downloads">,
+  host: string,
+  drop: Drop,
+): Promise<void> {
+  if (drop.uplds.length > 0) {
+    const want = new Set<string>();
+    for (const hash of drop.uplds) want.add(btob64(hash));
+    const hit: Hash[] = [];
+    for (const hash of await store.uploads.list(host)) {
+      if (want.has(btob64(hash))) hit.push(hash);
+    }
+    if (hit.length > 0) await store.uploads.deq(host, hit);
+  }
+  if (drop.dnlds.size < 1) return;
+  const have = new Set<string>();
+  for (const row of await store.downloads.list()) {
+    const realm = row.realm ?? nullKDM;
+    have.add(`${row.host}\0${realmKey(realm)}\0${row.seq}`);
+  }
+  for (const g of drop.dnlds.values()) {
+    const key = realmKey(g.realm ?? nullKDM);
+    const seqs: number[] = [];
+    for (const seq of g.seqs) {
+      if (have.has(`${g.host}\0${key}\0${seq}`)) seqs.push(seq);
+    }
+    if (seqs.length > 0) await store.downloads.deq(g.host, seqs, g.realm);
+  }
+}
+
+// freshDrop is an empty drop for one peek or notification batch.
+function freshDrop(): Drop {
+  return { uplds: [], dnlds: new Map() };
+}
+
+// archiveHas reports which hashes the archive stores, in the same order.
+async function archiveHas<Handle extends HostHandle>(
+  store: Pick<IStore<Handle>, "messages">,
+  hashes: readonly Hash[],
+): Promise<ValStat<boolean[]>> {
+  const hits = await store.messages.has(hashes);
+  if (hits.length !== hashes.length) return err(Status.DatabaseError);
+  return ok(hits);
+}
+
+// takeHead classifies one opened bag head and notes any queue drop.
+// have means the archive already stores this head.
+function takeHead(
   hostLabel: string,
   realm: IKDM,
   item: OpenedHead,
+  have: boolean,
   seen: Set<string>,
-): Promise<HeadFate> {
+  drop: Drop,
+): HeadFate {
   const key = btob64(item.headEncHash);
 
   // This head is already in the archive.
-  if (await store.messages.has(item.headEncHash)) {
-    await store.uploads.deq(hostLabel, [item.headEncHash]);
-    await store.downloads.deq(hostLabel, [item.seq], realm);
+  if (have) {
+    noteDrop(drop, hostLabel, realm, item, true);
     return { fate: "have" };
   }
 
   // This batch already processed this bag.
   if (seen.has(key)) {
-    await store.downloads.deq(hostLabel, [item.seq], realm);
+    noteDrop(drop, hostLabel, realm, item, false);
     return { fate: "dupe" };
   }
 
@@ -517,6 +594,7 @@ export async function syncPeek<Handle extends HostHandle>(
 
   // Verify and hash every head, then decide in peek order.
   const seen = new Set<string>();
+  const drop = freshDrop();
   const heads = await openPeekHeads(
     items,
     verifyKey,
@@ -530,7 +608,8 @@ export async function syncPeek<Handle extends HostHandle>(
     },
   );
 
-  // Queue one download for each fresh head.
+  // One archive read for every opened head.
+  const openedHeads: OpenedHead[] = [];
   for (const [opened, stat] of heads) {
     if (stat !== Status.Success) {
       // TODO: record failures. Maybe retry later.
@@ -538,12 +617,30 @@ export async function syncPeek<Handle extends HostHandle>(
       console.error("peek: decrypting item head", stat);
       continue;
     }
-    const taken = await takeHead(store, host.label, realm, opened, seen);
-    if (taken.fate === "have") {
-      console.info("peek: local msg; skip download, deq upload");
-      continue;
+    openedHeads.push(opened);
+  }
+  const [have, haveSt] = await archiveHas(
+    store,
+    openedHeads.map((head) => head.headEncHash),
+  );
+  if (haveSt !== Status.Success) return haveSt;
+
+  // Queue one download for each fresh head.
+  for (let i = 0; i < openedHeads.length; i++) {
+    const opened = openedHeads[i];
+    const hit = have?.[i];
+    if (opened === undefined || hit === undefined) {
+      return Status.DatabaseError;
     }
-    if (taken.fate === "dupe") continue;
+    const taken = takeHead(
+      host.label,
+      realm,
+      opened,
+      hit,
+      seen,
+      drop,
+    );
+    if (taken.fate === "have" || taken.fate === "dupe") continue;
     if (taken.fate === "bad") {
       console.error("peek: reading item head", taken.stat);
       continue;
@@ -551,6 +648,9 @@ export async function syncPeek<Handle extends HostHandle>(
     const dl = downloadFor(host.label, realm, taken.head, opened);
     dls.push(dl);
   }
+
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, host.label, drop);
 
   // Enqueue those downloads.
   if (dls.length > 0) await store.downloads.enq(dls);
@@ -622,7 +722,7 @@ export async function syncPush<Handle extends HostHandle>(
   const ready: Ready[] = [];
   const realmRows = await store.realms.list();
   for (const msgHeadEncHash of pending) {
-    const storedMsg = await store.messages.get(msgHeadEncHash);
+    const storedMsg = (await store.messages.get([msgHeadEncHash]))[0];
     if (!storedMsg) {
       done += 1;
       continue;
@@ -639,7 +739,7 @@ export async function syncPush<Handle extends HostHandle>(
   });
 
   for (const item of ready) {
-    const storedMsg = await store.messages.get(item.hash);
+    const storedMsg = (await store.messages.get([item.hash]))[0];
     if (!storedMsg) {
       done += 1;
       continue;
@@ -708,12 +808,23 @@ export async function syncPull<Handle extends HostHandle>(
 
   let nextPull = pullBodies(conn, batches[0]);
 
+  // pullT0 is when this pull started. wait is how long the loop stalled on it.
+  let pullT0 = performance.now();
+
   for (let i = 0; i < batches.length; i++) {
+    const tWait = performance.now();
     const [pulled, pullStat] = await nextPull;
     if (pullStat !== Status.Success) {
       return pullStat;
     }
-    done += batches[i].length;
+    const now = performance.now();
+    const pullMillis = Math.round(now - pullT0);
+    const waitMillis = Math.round(now - tWait);
+    const n = batches[i].length;
+    console.info(
+      `sync ${host.label}: pull ${n} ${pullMillis}ms wait ${waitMillis}ms`,
+    );
+    done += n;
     if (onProgress) {
       onProgress({ phase: "pull", host: host.label, done, total });
     }
@@ -722,6 +833,7 @@ export async function syncPull<Handle extends HostHandle>(
     const nxt = batches[i + 1];
     if (nxt) {
       nextPull = pullBodies(conn, nxt);
+      pullT0 = performance.now();
     }
 
     if (onProgress) {
@@ -793,6 +905,7 @@ export async function handleNotif<Handle extends HostHandle>(
     console.error("Failed decoding notif", Status[statBatch]);
     return;
   }
+  console.info(`sync ${label}: notif ${notifItems.length}`);
 
   let outOfSeq = false;
 
@@ -801,6 +914,7 @@ export async function handleNotif<Handle extends HostHandle>(
 
   // seen means a hash already kept in this batch.
   const seen = new Set<string>();
+  const drop = freshDrop();
   const dls: IDownloadMessage[] = [];
   const currHost = await store.hosts.get(label);
   type Run = { realm: IKDM; seq: number };
@@ -817,6 +931,15 @@ export async function handleNotif<Handle extends HostHandle>(
   }> = [];
   let needPull = false;
 
+  // NotifOpen is one decrypted notification, ready to classify.
+  type NotifOpen = {
+    item: IBagNotifItem;
+    bagMgr: BagManager;
+    realm: IKDM;
+    peek: IDecryptedBagPeekItem;
+    opened: OpenedHead;
+  };
+  const ready: NotifOpen[] = [];
   for (const item of notifItems) {
     const bagMgr = conn.bagMgrs().find((bagMgr) =>
       bytesEqual(bagMgr.rlm, item.rlm)
@@ -836,17 +959,43 @@ export async function handleNotif<Handle extends HostHandle>(
       console.error("Failed decrypting notif", Status[s2]);
       continue;
     }
-
     const headEncHash = await crypto.blake3(peekItem.headEnc);
+    ready.push({
+      item,
+      bagMgr,
+      realm,
+      peek: peekItem,
+      opened: {
+        seq: item.seq,
+        kdm: peekItem.kdm,
+        headEnc: peekItem.headEnc,
+        headEncHash,
+      },
+    });
+  }
+
+  // One archive read for every opened head.
+  const [have, haveSt] = await archiveHas(
+    store,
+    ready.map((row) => row.opened.headEncHash),
+  );
+  if (haveSt !== Status.Success) {
+    console.error("notif: archive", Status[haveSt]);
+    return;
+  }
+
+  for (let i = 0; i < ready.length; i++) {
+    const row = ready[i];
+    const hit = have?.[i];
+    if (row === undefined || hit === undefined) {
+      console.error("notif: archive", Status[Status.DatabaseError]);
+      return;
+    }
+    const { item, bagMgr, realm, peek: peekItem, opened } = row;
+    const headEncHash = opened.headEncHash;
 
     // Classify this head against the archive and this batch.
-    const opened: OpenedHead = {
-      seq: item.seq,
-      kdm: peekItem.kdm,
-      headEnc: peekItem.headEnc,
-      headEncHash,
-    };
-    const taken = await takeHead(store, label, realm, opened, seen);
+    const taken = takeHead(label, realm, opened, hit, seen, drop);
     if (taken.fate === "have") {
       known.push(headEncHash);
     } else if (taken.fate === "bad") {
@@ -888,6 +1037,9 @@ export async function handleNotif<Handle extends HostHandle>(
       run.seq = item.seq;
     }
   }
+
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, label, drop);
 
   // Queue heads whose body was not inlined.
   if (dls.length > 0) await store.downloads.enq(dls);
@@ -1024,9 +1176,12 @@ export async function reconcileHost<Handle extends HostHandle>(
       },
     );
 
-    // Count bags of each head.
+    // Count bags of each head. A failed open stays out of the set.
     for (const [opened, stat] of heads) {
-      if (stat !== Status.Success) continue;
+      if (stat !== Status.Success) {
+        console.error("reconcile: decrypting item head", stat);
+        continue;
+      }
       const k = btob64(opened.headEncHash);
       const cur = byMsg.get(k);
       if (cur) {
@@ -1064,15 +1219,30 @@ export async function reconcileHost<Handle extends HostHandle>(
   const dls: IDownloadMessage[] = [];
   let missingLocal = 0;
   const seen = new Set<string>();
+  const drop = freshDrop();
+
+  // One archive read for every distinct head.
+  const aggs = [...byMsg.values()];
+  const [have, haveSt] = await archiveHas(
+    store,
+    aggs.map((agg) => agg.hash),
+  );
+  if (haveSt !== Status.Success) return err(haveSt);
 
   // A head we lack counts as missing. Queue it when pull is on.
-  for (const agg of byMsg.values()) {
-    const taken = await takeHead(
-      store,
+  for (let i = 0; i < aggs.length; i++) {
+    const agg = aggs[i];
+    const hit = have?.[i];
+    if (agg === undefined || hit === undefined) {
+      return err(Status.DatabaseError);
+    }
+    const taken = takeHead(
       host.label,
       agg.realm,
       agg.sample,
+      hit,
       seen,
+      drop,
     );
     if (taken.fate === "have" || taken.fate === "dupe") continue;
     if (taken.fate === "bad") {
@@ -1084,10 +1254,14 @@ export async function reconcileHost<Handle extends HostHandle>(
     dls.push(downloadFor(host.label, agg.realm, taken.head, agg.sample));
   }
 
+  // Drop queued uploads and downloads for heads already stored.
+  await flushDrop(store, host.label, drop);
+
   // Enqueue those downloads.
   if (dls.length > 0) await store.downloads.enq(dls);
 
   // A local head the host lacks counts as missing. Queue it when push is on.
+  // Heads that opened are skipped. One failed open does not hold the rest back.
   let missingHost = 0;
   const localKeys = await store.messages.listKeys();
   const hostKeys = new Set(byMsg.keys());
@@ -1106,5 +1280,6 @@ export async function reconcileHost<Handle extends HostHandle>(
     numDupes,
     missingLocal,
     missingHost,
+    known: uniqueHashes,
   });
 }

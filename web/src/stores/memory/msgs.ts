@@ -37,16 +37,24 @@ export class MemoryMessageStore implements IMessageStore {
     }
   }
 
-  async get(key: Hash): Promise<IStoredMessage | undefined> {
-    const data = this.messages.get(btob64(key));
-    if (data) {
-      return await toStoredMessage(key, data, this.crypto);
+  // get returns rows for these keys, in order. A missing key is undefined.
+  async get(keys: readonly Hash[]): Promise<(IStoredMessage | undefined)[]> {
+    const out: (IStoredMessage | undefined)[] = [];
+    for (const key of keys) {
+      const data = this.messages.get(btob64(key));
+      if (data === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      out.push(await toStoredMessage(key, data, this.crypto));
     }
-    return undefined;
+    return out;
   }
 
-  async has(key: Hash) {
-    return this.messages.has(btob64(key));
+  async has(keys: readonly Hash[]) {
+    const hits: boolean[] = [];
+    for (const key of keys) hits.push(this.messages.has(btob64(key)));
+    return hits;
   }
 
   async list(opts?: ListMsgsOpts): Promise<IStoredMessage[]> {

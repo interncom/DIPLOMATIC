@@ -10,7 +10,8 @@
     "fmt": "deno fmt",
     "perf:gen": "bun run perf/gen-productivity.ts",
     "perf:sync": "bun run perf/sync-lpc.ts",
-    "perf:idb": "python3 -m http.server 4177 --directory perf/idb"
+    "perf:idb": "python3 -m http.server 4177 --directory perf/idb",
+    "perf:engines": "node perf/engines/drive.mjs"
   },
   "author": "The Internet Committee",
   "license": "ISC",

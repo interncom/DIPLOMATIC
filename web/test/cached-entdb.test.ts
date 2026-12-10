@@ -54,6 +54,32 @@ async function mutateOp(
 }
 
 describe("CachedEntDB", () => {
+  test("persist false patches mem and does not write durable", async () => {
+    const durable = new EntDBMemory();
+    let writes = 0;
+    const orig = durable.apply.bind(durable);
+    durable.apply = async (ops) => {
+      writes += 1;
+      return orig(ops);
+    };
+    const cache = new CachedEntDB(durable, undefined, { persist: false });
+    const op = await mutateOp(1, "note", new Date(1000), 0, 0);
+    const notifies: string[][] = [];
+    cache.subscribe((types) => notifies.push([...types]));
+    await cache.apply([op]);
+    await waitNotifies(notifies, 1);
+    expect(writes).toBe(0);
+    const [m] = await cache.getEntities({ type: "note" });
+    expect(m).toHaveLength(1);
+    expect(m?.[0]?.body).toEqual(Uint8Array.of(1));
+    const [d] = await durable.getEntities({ type: "note" });
+    expect(d).toHaveLength(0);
+    expect(await cache.clear()).toBe(Status.Success);
+    const [after] = await cache.getEntities({ type: "note" });
+    expect(after).toHaveLength(0);
+    expect(writes).toBe(0);
+  });
+
   test("apply notifies immediately then matches durable", async () => {
     const durable = new EntDBMemory();
     const cache = new CachedEntDB(durable);
@@ -69,6 +95,28 @@ describe("CachedEntDB", () => {
     const [m] = await cache.getEntities({ type: "note" });
     expect(m).toHaveLength(1);
     expect(m?.[0]?.body).toEqual(d?.[0]?.body);
+  });
+
+  test("holdEmit paints both types once", async () => {
+    const durable = new EntDBMemory();
+    const cache = new CachedEntDB(durable);
+    const notifies: string[][] = [];
+    cache.subscribe((types) => notifies.push([...types].sort()));
+
+    const note = await mutateOp(1, "note", new Date(1000), 0, 0, 1);
+    const task = await mutateOp(2, "task", new Date(2000), 0, 0, 2);
+    cache.holdEmit();
+    await cache.apply([note]);
+    await cache.apply([task]);
+    const [notes] = await cache.getEntities({ type: "note" });
+    const [tasks] = await cache.getEntities({ type: "task" });
+    expect(notes).toHaveLength(1);
+    expect(tasks).toHaveLength(1);
+    expect(notifies).toEqual([]);
+
+    cache.releaseEmit();
+    await waitNotifies(notifies, 1);
+    expect(notifies).toEqual([["note", "task"]]);
   });
 
   test("after apply, mem matches durable even if durable rejects op", async () => {

@@ -133,23 +133,48 @@ export class SqlMessages implements IMessageStore {
     }
   }
 
-  async get(key: Hash): Promise<IStoredMessage | undefined> {
-    const item = row(
-      this.db,
-      `SELECT ${msgCols} FROM messages WHERE hash = ?`,
-      key,
-    );
-    if (item === undefined) return undefined;
-    return this.#stored(key, item, true);
+  // get returns rows for these keys, in order. One read loads the whole list.
+  async get(keys: readonly Hash[]): Promise<(IStoredMessage | undefined)[]> {
+    if (keys.length < 1) return [];
+    const items: (Record<string, unknown> | undefined)[] = [];
+    this.db.transaction(() => {
+      for (const key of keys) {
+        items.push(
+          row(
+            this.db,
+            `SELECT ${msgCols} FROM messages WHERE hash = ?`,
+            key,
+          ),
+        );
+      }
+    })();
+    const out: (IStoredMessage | undefined)[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const item = items[i];
+      const key = keys[i];
+      if (item === undefined || key === undefined) {
+        out.push(undefined);
+        continue;
+      }
+      out.push(await this.#stored(key, item, true));
+    }
+    return out;
   }
 
-  async has(key: Hash): Promise<boolean> {
-    const item = row(
-      this.db,
-      "SELECT 1 AS n FROM messages WHERE hash = ?",
-      key,
-    );
-    return item !== undefined;
+  async has(keys: readonly Hash[]): Promise<boolean[]> {
+    if (keys.length < 1) return [];
+    const hits: boolean[] = [];
+    this.db.transaction(() => {
+      for (const key of keys) {
+        const item = row(
+          this.db,
+          "SELECT 1 AS n FROM messages WHERE hash = ?",
+          key,
+        );
+        hits.push(item !== undefined);
+      }
+    })();
+    return hits;
   }
 
   async del(keys: Iterable<Hash>) {

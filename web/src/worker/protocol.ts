@@ -3,7 +3,7 @@
 
 import type { Status } from "../shared/consts";
 import type { SyncProgressEvent } from "../progress";
-import type { IDiplomaticClientXferState } from "../types";
+import type { IDiplomaticClientXferState, StorageEngine } from "../types";
 
 /** Host identity as plain data (URL → string for structured clone). */
 export interface SerializedHost {
@@ -26,6 +26,8 @@ export type WorkerCmd =
     label: string;
     data: string;
     ents: string;
+    /** Storage files. Default is `"btree"`. */
+    storage?: StorageEngine;
   }
   | {
     id: number;
@@ -42,6 +44,7 @@ export type WorkerCmd =
   }
   | { id: number; op: "disconnect" }
   | { id: number; op: "sync" }
+  | { id: number; op: "drain" }
   | { id: number; op: "rebuild"; checkHost?: boolean }
   | {
     id: number;
@@ -77,11 +80,12 @@ export type WorkerEvent =
   /** Queues + sync phase progress (see IDiplomaticClientXferState.progress). */
   | { kind: "xferState"; state: IDiplomaticClientXferState }
   /**
-   * Application state (e.g. EntDB) changed for these eids.
-   * Main cache pulls only those rows from shared IDB, then notifies by type.
+   * Application state changed for these eids.
+   * pages are the pager ids that commit wrote. gen is that commit's count.
+   * Main loads those pages, or the whole file when page 0 is a newer commit.
    */
-  | { kind: "dirty"; eids: Uint8Array[] }
-  | { kind: "wiped" }
+  | { kind: "dirty"; eids: Uint8Array[]; pages: number[]; gen: number }
+  | { kind: "wiped"; pages: number[] }
   | WorkerReply;
 
 export function isWorkerEvent(data: unknown): data is WorkerEvent {

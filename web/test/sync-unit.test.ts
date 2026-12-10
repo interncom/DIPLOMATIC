@@ -517,6 +517,65 @@ describe("reconcileHost", () => {
     expect(Array.from(await store.downloads.list()).length).toBe(0);
   });
 
+  test("one head that fails to open does not hold back the other uploads", async () => {
+    const hostIdnt = await mustIdnt(enclave, "test", 1);
+    const kept = testMsg(1, [1]);
+    const hidden = testMsg(2, [2]);
+    const only = testMsg(3, [3]);
+    const [bagKept, sk] = await createTestBag(kept, enclave);
+    const [bagHidden, sh] = await createTestBag(hidden, enclave);
+    expect(sk).toBe(Status.Success);
+    expect(sh).toBe(Status.Success);
+    if (!bagKept || !bagHidden) return;
+    const sig = bagHidden.sig.slice();
+    sig[0] ^= 0xff;
+    await lpcHost.storage.setBags(hostIdnt.publicKey, [
+      bagKept,
+      { ...bagHidden, sig },
+    ]);
+
+    // Archive both host msgs plus one the host lacks.
+    const archive = async (msg: IMessage) => {
+      let hsh: Uint8Array | undefined;
+      if (msg.bod && msg.len > 0) hsh = await libsodiumCrypto.blake3(msg.bod);
+      const [headEnc, hst] = encodeStruct(messageHeadCodec, { ...msg, hsh });
+      if (hst !== Status.Success) throw new Error(`head ${hst}`);
+      const key = await libsodiumCrypto.blake3(headEnc);
+      await store.messages.add([{
+        key,
+        data: {
+          eid: msg.eid,
+          body: msg.bod,
+          apld: APLD_APPLIED,
+        },
+      }]);
+      return key;
+    };
+    const keptHash = await archive(kept);
+    const hiddenHash = await archive(hidden);
+    const onlyHash = await archive(only);
+
+    const [report, st] = await reconcileHost(
+      {
+        conn,
+        store,
+        host: { ...host, handle: lpcHost },
+        crypto: libsodiumCrypto,
+      },
+      { pull: true, push: true },
+    );
+    expect(st).toBe(Status.Success);
+    expect(report?.numBags).toBe(2);
+    expect(report?.uniqueMsgs).toBe(1);
+    expect(report?.missingHost).toBe(2);
+    const queued = await store.uploads.list("test");
+    const has = (hash: Hash) => queued.some((item) => bytesEqual(item, hash));
+    expect(has(keptHash)).toBe(false);
+    expect(has(hiddenHash)).toBe(true);
+    expect(has(onlyHash)).toBe(true);
+    expect((await store.hosts.get("test"))?.lastSeq).toBeGreaterThan(0);
+  });
+
   test("host msgcheck matches checksum of distinct msgs", async () => {
     const hostIdnt = await mustIdnt(enclave, "test", 1);
     const msgA: IMessage = {

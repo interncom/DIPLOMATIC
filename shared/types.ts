@@ -95,6 +95,104 @@ export function isMutateOp(op: IOp): op is IMutateOp {
   return "type" in op;
 }
 
+const entRlmSymbol = Symbol("EntRlm");
+
+/** Non-empty realm label on an ent or archived message. */
+export type EntRlm = string & { readonly [entRlmSymbol]: true };
+
+export interface IEntity<T = unknown> extends Omit<IMsgEntBody<T>, "body"> {
+  type: string;
+  eid: EntityID;
+  updatedAt: Date;
+  createdAt: Date;
+  ctr: number;
+  body: T;
+  /** Realm label. Omitted for the default realm. */
+  rlm?: EntRlm;
+}
+
+/**
+ * Deleted eid's LWW frontier: eid + updatedAt + ctr only (no type/body/…).
+ * Permanent — pruning would allow obsolete mutates to resurrect the ent.
+ * `type?: never` is type-only so IEntity is not assignable to ITombstone.
+ */
+export interface ITombstone {
+  eid: EntityID;
+  updatedAt: Date;
+  ctr: number;
+  type?: never;
+}
+
+/** Live ent or tombstone (what the store holds per eid). */
+export type IEntRow<T = unknown> = IEntity<T> | ITombstone;
+
+/** Inclusive Date range unless excludeStart / excludeEnd. */
+export type IDateRange = {
+  start: Date;
+  end: Date;
+  excludeStart?: boolean;
+  excludeEnd?: boolean;
+};
+
+/** Exact updatedAt or Date range. One shape per query. */
+export type DateSpec =
+  | Date
+  | { range: IDateRange };
+
+/** Lexicographic tag range. Inclusive unless excludeStart / excludeEnd. */
+export type ITagRange = {
+  start: string;
+  end: string;
+  excludeStart?: boolean;
+  excludeEnd?: boolean;
+};
+
+/** Exact tag, lexicographic range, or prefix. One shape per query. */
+export type TagSpec =
+  | string
+  | { range: ITagRange }
+  | { prefix: string };
+
+export type EntitiesQuery =
+  | { type: string }
+  | { type: string; pid: EntityID }
+  | { type: string; tag: TagSpec }
+  | { type: string; updatedAt: DateSpec };
+
+/** Result of applying ops to EntDB. */
+export type ApplyResult = {
+  stats: Status[];
+  /** Types whose rendered state may have changed (for app list invalidation). */
+  types: Set<string>;
+  /** Eids that successfully applied (for granular cache ingest). */
+  eids: EntityID[];
+};
+
+export interface IEntDB {
+  apply: (ops: IOp[]) => Promise<ApplyResult>;
+  clear: () => Promise<Status>;
+  /**
+   * Live ent only. Tombstones and missing eids both yield undefined.
+   * Use {@link getRow} when LWW / cache reconcile needs the frontier.
+   */
+  getEnt<T>(
+    eid: EntityID,
+  ): Promise<ValStat<IEntity<T> | undefined>>;
+  /** Live ent or permanent tombstone. */
+  getRow<T>(
+    eid: EntityID,
+  ): Promise<ValStat<IEntRow<T> | undefined>>;
+  getEntities<T>(
+    query: EntitiesQuery,
+  ): Promise<ValStat<IEntity<T>[]>>;
+  countEntities({ type }: { type: string }): Promise<ValStat<number>>;
+  /**
+   * Frontier checksum of all rows (live + tombstone): eid + updatedAt + ctr
+   * (see encodeEntRev / checksumEntRevs). Not a content hash of bodies.
+   */
+  checksum(crypto: ICrypto): Promise<ValStat<Hash>>;
+}
+
 export interface IInsertParams<T> extends IMsgEntBody<T> {
   type: string;
   /** Optional 8-byte id material for the new eid; else random. */
@@ -328,11 +426,22 @@ export interface IStateManager {
    */
   notify: (types: Iterable<string>) => void;
   /**
+   * Hold type notifies until releaseNotify. A drain uses this so one pull
+   * batch paints once. Mem still updates on each apply.
+   */
+  holdNotify?: () => void;
+  /** Deliver the notifies held since holdNotify. */
+  releaseNotify?: () => void;
+  /**
    * Peer wrote durable application state for these eids (e.g. sync worker).
    * With CachedEntDB: pull those eids from durable; type-level UI notifies
    * fire only if mem changed.
    */
-  refresh: (eids: Iterable<EntityID>) => Promise<void>;
+  refresh: (
+    eids: Iterable<EntityID>,
+    pages?: readonly number[],
+    gen?: number,
+  ) => Promise<void>;
   on: (type: string, listener: () => void) => void;
   off: (type: string, listener: () => void) => void;
 }

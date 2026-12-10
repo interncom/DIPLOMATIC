@@ -3,7 +3,8 @@
 // Architecture:
 //
 // 1. apply(ops) patches mem synchronously, unless `{ optimistic: false }`.
-// 2. Durable persist is queued on the write chain immediately after that.
+// 2. Durable persist is queued on the write chain when persist is set.
+//    openEntDB leaves it off: the worker writes pages, this cache does not.
 // 3. Type subscribers are notified after the next paint (double rAF). Sync
 //    emit blocks paint of hide(); setTimeout(0) loses to IDB. List reads
 //    during an in-flight write serve mem and must not wait on the write chain.
@@ -29,6 +30,7 @@
 //   that Promise settles — that emit would be late.
 // - SyncClient.apply kicks state.apply before applyChain (and before
 //   archive IDB) so a prior persist cannot delay the list.
+// - holdEmit during a drain gathers those paints into one releaseEmit.
 // - Regression tests: "apply notifies and serves mem before durable.apply",
 //   "apply patches mem immediately; notify is not after durable",
 //   "subscribe handlers do not block durable.apply",
@@ -50,21 +52,27 @@
 
 import { btob64, bytesEqual } from "../shared/binary";
 import { Status } from "../shared/consts";
-import { EntityID, Hash, ICrypto, IOp } from "../shared/types";
-import { objEq } from "../objEq";
-import { err, ok, ValStat } from "../shared/valstat";
 import {
-  applyOp,
   EntitiesQuery,
+  EntityID,
+  Hash,
+  ICrypto,
   IEntDB,
   IEntity,
   IEntRow,
-  isLiveEnt,
-  typesChanged,
-} from "./entdb";
+  IOp,
+  TagSpec,
+} from "../shared/types";
+import { objEq } from "../objEq";
+import { err, ok, ValStat } from "../shared/valstat";
+import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
-import { openEntIDB } from "./idb";
+import { treeEntsName } from "../stores/idb/names";
+import { treeEntsFor } from "../stores/tree/acct";
 import { EntDBMemory } from "./memory";
+import { openEntIDB } from "./idb";
+import type { PageSeal } from "../shared/storage/btree/pageseal";
+import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
 
 /**
@@ -87,7 +95,7 @@ function afterPaint(fn: () => void) {
 
 export type EntChangeListener = (types: Set<string>) => void;
 
-export type OpenEntDBOptions = {
+type OpenEntDBBase = {
   /**
    * In-memory cache over IndexedDB (default true).
    * Set false for durable-only (e.g. sync worker).
@@ -113,37 +121,80 @@ export type OpenEntDBOptions = {
   label?: string;
   /** Database name. The worker passes this and does not open the catalog. */
   name?: string;
+  /**
+   * Write durable ents from this cache. Default false: the worker is the
+   * writer. A client with no worker sets this.
+   */
+  persist?: boolean;
 };
+
+/** Sealed pages, or object stores when `storage` is `"idb"`. */
+export type OpenEntDBOptions =
+  | (OpenEntDBBase & { storage: "idb" })
+  | (OpenEntDBBase & {
+    storage?: "btree";
+    /** At-rest page seal. The enclave cipher encrypts. plainSeal does not. */
+    seal: PageSeal;
+  });
 
 export type CachedEntDBOptions = {
   /** Secondary mem indexes (default true). See {@link OpenEntDBOptions.indexes}. */
   indexes?: boolean;
   /** Immediate mem notify (default true). See {@link OpenEntDBOptions.optimistic}. */
   optimistic?: boolean;
+  /** Write the page file (default true on this class). openEntDB passes false. */
+  persist?: boolean;
 };
 
 /**
  * Open EntDB for the app (or worker). Single entry point.
+ * Default is sealed pages in `${ents}-tree`. Pass `{ seal }`.
+ * `{ storage: "idb" }` opens the object store. Nothing is copied.
  * Default: cached with mem indexes and optimistic notify.
- * Pass `{ cache: false }` for durable IDB only.
- * Pass `{ optimistic: false }` to notify only after durable commit.
+ * Pass `{ cache: false }` for durable-only (the sync worker).
+ * Pass `{ persist: true }` when this thread is the only writer.
+ * Pass `{ optimistic: false }` to notify only after the apply promise.
  * Pass `{ verbose: true }` for `[dip]` timings (apply, list, persist).
  */
 export async function openEntDB(
   opts?: OpenEntDBOptions,
-): Promise<IEntDB> {
+): Promise<ValStat<IEntDB>> {
   if (opts?.verbose !== undefined) {
     setVerbose(opts.verbose);
   }
-  const name = opts?.name ?? await entsNameFor(opts?.label ?? "");
-  const durable = await openEntIDB(name);
-  if (opts?.cache === false) {
-    return durable;
+
+  // "idb" is the object store. The default opens sealed pages.
+  let durable: IEntDB;
+  if (opts?.storage === "idb") {
+    const name = opts.name ?? await entsNameFor(opts.label ?? "");
+    durable = await openEntIDB(name);
+  } else {
+    if (opts === undefined) return err(Status.InvalidParam);
+    let name = opts.name;
+    if (name === undefined) {
+      const [got, nst] = await treeEntsFor(opts.label ?? "");
+      if (nst !== Status.Success) return err(nst);
+      name = got;
+    }
+    const [tree, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
+    if (st !== Status.Success) {
+      if (st === Status.DecryptionError) {
+        console.warn(
+          "[DIPLOMATIC] ents open failed; wipe the tree databases and resync",
+        );
+      }
+      return err(st);
+    }
+    durable = tree;
   }
-  return new CachedEntDB(durable, undefined, {
-    indexes: opts?.indexes,
-    optimistic: opts?.optimistic,
-  });
+  if (opts?.cache === false) return ok(durable);
+  return ok(
+    new CachedEntDB(durable, undefined, {
+      indexes: opts?.indexes,
+      optimistic: opts?.optimistic,
+      persist: opts?.persist === true,
+    }),
+  );
 }
 
 export class CachedEntDB implements IEntDB {
@@ -153,10 +204,18 @@ export class CachedEntDB implements IEntDB {
   private listeners = new Set<EntChangeListener>();
   private chain: Promise<unknown> = Promise.resolve();
   private optimistic: boolean;
+  private persist: boolean;
   /** Optimistic applies whose durable persist has not finished. */
   private inflight = 0;
+  // quiet counts holdEmit calls. heldTypes waits for the matching release.
+  #quiet = 0;
+  #heldTypes: Set<string> | undefined;
   /** In-flight warmType per type (not on the persist/ingest chain). */
   private warmP = new Map<string, Promise<Status>>();
+  /** In-flight index queries. A repeated tag list waits on the first one. */
+  private qP = new Map<string, Promise<ValStat<IEntity[]>>>();
+  /** Index queries whose rows are all in mem. A full type uses warmed. */
+  private filled = new Set<string>();
 
   constructor(
     durable: IEntDB,
@@ -165,6 +224,7 @@ export class CachedEntDB implements IEntDB {
   ) {
     this.durable = durable;
     this.optimistic = opts?.optimistic !== false;
+    this.persist = opts?.persist !== false;
     dipLog("CachedEntDB open", { optimistic: this.optimistic });
     this.mem = new EntDBMemory(init ?? [], { indexes: opts?.indexes });
     if (init) {
@@ -202,22 +262,27 @@ export class CachedEntDB implements IEntDB {
   }
 
   /**
-   * Fan-out write: patch mem, queue durable, notify UI after the next paint.
+   * Fan-out write: patch mem, queue the result, notify UI after the next paint.
    * Not `async`: mem patch must run before any await.
-   * `{ optimistic: false }`: skip the mem prefix; notify after durable.
+   * `{ optimistic: false }`: skip the mem prefix; notify when apply resolves.
+   * persist off skips the page file. The worker writes it.
    */
   apply(ops: IOp[]) {
     let snap: Map<string, RowStamp | undefined> | undefined;
     let types: Set<string> | undefined;
+    let memApplied: ReturnType<typeof applyOps> | undefined;
     if (this.optimistic) {
       // Sync prefix: mem is patched here. Do not await; do not emit yet.
-      types = applyOps(this.mem, ops).types;
-      snap = new Map();
-      for (const op of ops) {
-        const key = btob64(op.eid);
-        snap.set(key, rowStamp(this.mem.ents.get(key)));
+      memApplied = applyOps(this.mem, ops);
+      types = memApplied.types;
+      if (this.persist) {
+        snap = new Map();
+        for (const op of ops) {
+          const key = btob64(op.eid);
+          snap.set(key, rowStamp(this.mem.ents.get(key)));
+        }
+        this.inflight += 1;
       }
-      this.inflight += 1;
       dipLog("apply mem patched", {
         ops: ops.length,
         types: types ? [...types] : [],
@@ -225,8 +290,13 @@ export class CachedEntDB implements IEntDB {
       });
     }
 
-    // Queue persist before notify so list watchers cannot jump the chain.
+    // Queue before notify so list watchers cannot jump the chain.
     const persist = this.run(async () => {
+      if (!this.persist) {
+        const applied = memApplied ?? applyOps(this.mem, ops);
+        if (!this.optimistic) this.emit(applied.types);
+        return applied;
+      }
       dipLog("persist start", { ops: ops.length });
       try {
         const tDur = performance.now();
@@ -277,29 +347,68 @@ export class CachedEntDB implements IEntDB {
       }
     });
 
-    if (types) {
-      // Persist is already queued (chain.then). Emit after paint so hide()
-      // can close the modal in this frame. setTimeout(0) loses to IDB.
-      afterPaint(() => {
-        dipLog("emit after paint");
-        this.emit(types);
-      });
-    }
+    if (types) this.#paint(types);
     return persist;
+  }
+
+  // holdEmit keeps type paints until releaseEmit. Mem still updates.
+  holdEmit(): void {
+    this.#quiet += 1;
+  }
+
+  // releaseEmit paints the types gathered since holdEmit.
+  releaseEmit(): void {
+    if (this.#quiet < 1) return;
+    this.#quiet -= 1;
+    if (this.#quiet > 0) return;
+    const types = this.#heldTypes;
+    this.#heldTypes = undefined;
+    if (types === undefined) return;
+    this.#paint(types);
+  }
+
+  // paint schedules one notify, or keeps the types while holdEmit is set.
+  #paint(types: Set<string>): void {
+    if (types.size < 1) return;
+    if (this.#quiet > 0) {
+      let held = this.#heldTypes;
+      if (held === undefined) {
+        held = new Set();
+        this.#heldTypes = held;
+      }
+      for (const t of types) held.add(t);
+      return;
+    }
+    // Persist is already queued (chain.then). Emit after paint so hide()
+    // can close the modal in this frame. setTimeout(0) loses to IDB.
+    afterPaint(() => {
+      dipLog("emit after paint");
+      this.emit(types);
+    });
   }
 
   clear() {
     return this.run(async () => {
-      const st = await this.durable.clear();
-      if (st !== Status.Success) {
-        return st;
+      if (this.persist) {
+        const st = await this.durable.clear();
+        if (st !== Status.Success) return st;
       }
-      const had = this.mem.ents.size > 0;
       await this.mem.clear();
       this.warmed.clear();
-      if (had) {
-        // Listeners use type names; emitAll is StateManager's job on clear.
-      }
+      this.filled.clear();
+      return Status.Success;
+    });
+  }
+
+  // peerClear drops mem after a peer wiped the page file. It does not write.
+  // pages are the ids that wipe committed.
+  peerClear(pages: readonly number[] = []): Promise<Status> {
+    return this.run(async () => {
+      const st = await peerPull(this.durable, pages);
+      if (st !== Status.Success) return st;
+      await this.mem.clear();
+      this.warmed.clear();
+      this.filled.clear();
       return Status.Success;
     });
   }
@@ -308,12 +417,18 @@ export class CachedEntDB implements IEntDB {
    * Backing store changed outside this.apply (worker wrote shared IDB).
    * Pull only those eids from durable; notify coalesced types if mem changed.
    */
-  ingestFromDurable(eids: Iterable<EntityID>) {
+  ingestFromDurable(
+    eids: Iterable<EntityID>,
+    pages: readonly number[] = [],
+    gen?: number,
+  ) {
     const n = [...eids].length;
     dipLog("ingest queued", { eids: n });
     return this.run(async () => {
       const t0 = performance.now();
       dipLog("ingest start", { eids: n });
+      const sst = await peerPull(this.durable, pages, gen);
+      if (sst !== Status.Success) return sst;
       const { changed, status } = await this.pullEids(eids);
       dipLog("ingest done", {
         ms: Math.round(performance.now() - t0),
@@ -441,19 +556,13 @@ export class CachedEntDB implements IEntDB {
     eid: EntityID,
   ): Promise<ValStat<IEntRow<T> | undefined>> {
     const key = btob64(eid);
-    if (this.mem.ents.has(key)) {
-      return this.mem.getRow<T>(eid);
-    }
+    if (this.mem.ents.has(key)) return this.mem.getRow<T>(eid);
     // Off the persist/ingest chain — same reason as first getEntities.
     const [row, st] = await this.durable.getRow<T>(eid);
-    if (st !== Status.Success) {
-      return err(st);
-    }
+    if (st !== Status.Success) return err(st);
     if (row) {
       const curr = this.mem.ents.get(key);
-      if (!curr || rowWins(row, curr)) {
-        this.mem.put(row);
-      }
+      if (!curr || rowWins(row, curr)) this.mem.put(row);
     }
     return this.mem.getRow<T>(eid);
   }
@@ -462,59 +571,117 @@ export class CachedEntDB implements IEntDB {
     eid: EntityID,
   ): Promise<ValStat<IEntity<T> | undefined>> {
     const [row, st] = await this.getRow<T>(eid);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    if (row === undefined || !isLiveEnt(row)) {
-      return ok(undefined);
-    }
+    if (st !== Status.Success) return err(st);
+    if (row === undefined || !isLiveEnt(row)) return ok(undefined);
     return ok(row);
   }
 
   async getEntities<T>(
     query: EntitiesQuery,
   ): Promise<ValStat<IEntity<T>[]>> {
-    // Warm: mem only.
-    // In-flight local write: serve mem now (optimistic row); warm in background.
-    // Cold: load this type from durable *off* the persist/ingest chain so a
-    // worker dirty-eid ingest cannot block first UI hydration.
-    if (this.warmed.has(query.type)) {
-      dipLog("getEntities mem", { type: query.type });
-      return this.mem.getEntities<T>(query);
+    // A full type list warms mem. A tag or time query reads that index only
+    // and keeps the ents those pages held.
+    if (this.warmed.has(query.type)) return this.mem.getEntities<T>(query);
+    if (!fullType(query)) {
+      const key = JSON.stringify(queryOf(query));
+      if (this.filled.has(key)) return this.mem.getEntities<T>(query);
+      return this.#query<T>(query, key);
     }
     if (this.inflight > 0) {
-      dipLog("getEntities inflight-mem", { type: query.type });
       this.ensureWarm(query.type);
       return this.mem.getEntities<T>(query);
     }
-    dipLog("getEntities beginWarm", { type: query.type });
     const st = await this.beginWarm(query.type);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    dipLog("getEntities afterWarm", { type: query.type });
+    if (st !== Status.Success) return err(st);
     return this.mem.getEntities<T>(query);
   }
 
+  // query reads one index and keeps those ents. It does not warm the type.
+  #query<T>(
+    query: EntitiesQuery,
+    key: string,
+  ): Promise<ValStat<IEntity<T>[]>> {
+    const hit = this.qP.get(key);
+    if (hit !== undefined) {
+      return hit.then((got) => {
+        if (got[1] !== Status.Success) return err(got[1]);
+        return this.mem.getEntities<T>(query);
+      });
+    }
+    const p = this.#readQuery(query, key);
+    this.qP.set(key, p);
+    void p.finally(() => {
+      this.qP.delete(key);
+    });
+    return p.then((got) => {
+      if (got[1] !== Status.Success) return err(got[1]);
+      return this.mem.getEntities<T>(query);
+    });
+  }
+
+  // readQuery loads one index query and stores each ent in mem.
+  async #readQuery(
+    query: EntitiesQuery,
+    key: string,
+  ): Promise<ValStat<IEntity[]>> {
+    const [ents, st] = await this.durable.getEntities(query);
+    if (st !== Status.Success) return err(st);
+    const rows = ents ?? [];
+    for (const ent of rows) this.mem.put(ent);
+    this.filled.add(key);
+    return ok(rows);
+  }
+
   async countEntities({ type }: { type: string }): Promise<ValStat<number>> {
-    if (this.warmed.has(type)) {
-      return this.mem.countEntities({ type });
-    }
-    if (this.inflight > 0) {
-      this.ensureWarm(type);
-      return this.mem.countEntities({ type });
-    }
-    const st = await this.beginWarm(type);
-    if (st !== Status.Success) {
-      return err(st);
-    }
-    return this.mem.countEntities({ type });
+    if (this.warmed.has(type)) return this.mem.countEntities({ type });
+    return this.durable.countEntities({ type });
   }
 
   /** Durable authority — mem may be only partially warm. */
   async checksum(crypto: ICrypto): Promise<ValStat<Hash>> {
     return this.durable.checksum(crypto);
   }
+}
+
+// fullType is a list of every ent of that type.
+function fullType(q: EntitiesQuery): boolean {
+  return !("pid" in q) && !("tag" in q) && !("updatedAt" in q);
+}
+
+// queryOf names which index the list asked for.
+function queryOf(q: EntitiesQuery): Record<string, string> {
+  if ("pid" in q) return { type: q.type, by: "pid" };
+  if ("tag" in q) return { type: q.type, by: "tag", spec: tagText(q.tag) };
+  if ("updatedAt" in q) return { type: q.type, by: "updatedAt" };
+  return { type: q.type, by: "type" };
+}
+
+// tagText is a short form of a tag query.
+function tagText(tag: TagSpec): string {
+  if (typeof tag === "string") return tag;
+  if ("prefix" in tag) return "prefix " + tag.prefix;
+  return tag.range.start + ".." + tag.range.end;
+}
+
+// peerPull installs a peer commit's pages. Other durables read through.
+function peerPull(
+  db: IEntDB,
+  pages: readonly number[],
+  gen?: number,
+): Promise<Status> {
+  if (pages.length === 0 || !hasPull(db)) {
+    return Promise.resolve(Status.Success);
+  }
+  return db.pull(pages, gen);
+}
+
+// hasPull is true when durable can install committed pages by id.
+function hasPull(
+  db: IEntDB,
+): db is IEntDB & {
+  pull: (ids: readonly number[], gen?: number) => Promise<Status>;
+} {
+  return "pull" in db;
 }
 
 /**
@@ -600,8 +767,9 @@ function stampEq(
 function applyOps(
   mem: EntDBMemory,
   ops: IOp[],
-): { stats: Status[]; types: Set<string> } {
+): { stats: Status[]; types: Set<string>; eids: EntityID[] } {
   const types = new Set<string>();
+  const eids: EntityID[] = [];
   const results: Status[] = [];
   for (const op of ops) {
     const key = btob64(op.eid);
@@ -619,7 +787,8 @@ function applyOps(
       types.add(t);
     }
     mem.put(next);
+    eids.push(op.eid);
     results.push(Status.Success);
   }
-  return { stats: results, types };
+  return { stats: results, types, eids };
 }

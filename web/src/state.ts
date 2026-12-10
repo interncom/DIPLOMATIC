@@ -45,14 +45,26 @@ export function msgToOp(msg: IMessage): ValStat<IOp> {
   return ok(op);
 }
 
-type PeerIngestFn = (eids: Iterable<EntityID>) => Promise<void>;
+type PeerIngestFn = (
+  eids: Iterable<EntityID>,
+  pages?: readonly number[],
+  gen?: number,
+) => Promise<void>;
 
 // StateManager emits events named by the op type which has just been updated.
 export class StateManager implements IStateManager {
   private emitter = new TypedEventEmitter<null>();
   private clearer: () => Promise<Status>;
   /** Worker / peer: eids successfully applied to durable EntDB. */
-  private onDirtyEids: ((eids: EntityID[]) => void) | undefined;
+  private onDirtyEids: ((eids: EntityID[], held: boolean) => void) | undefined;
+  /** Posts the dirty notes kept while holdNotify is set. */
+  private onDirtyFlush: (() => void) | undefined;
+  /** Cache paints. Set when type events come from CachedEntDB. */
+  private holdEmit: (() => void) | undefined;
+  private releaseEmit: (() => void) | undefined;
+  // quiet counts holdNotify calls. heldTypes waits for the matching release.
+  private quiet = 0;
+  private heldTypes: Set<string> | undefined;
   /**
    * When set (CachedEntDB), type events come from cache.subscribe (optimistic
    * mem patch + later reconcile). apply() must not emit after awaiting the
@@ -60,23 +72,34 @@ export class StateManager implements IStateManager {
    */
   private cacheDriven: boolean;
   private peerIngest: PeerIngestFn | undefined;
+  /** Drops mem after a peer wipe. Unset means clear() is the wipe. */
+  private peerDrop: ((pages: readonly number[]) => Promise<Status>) | undefined;
 
   constructor(
     public applier: Applier,
     clearer: () => Promise<Status>,
     /**
-     * Called with eids that successfully applied (e.g. worker posts dirty).
+     * Called with eids to refresh (Success and NoChange).
+     * held means keep them; releaseNotify calls onDirtyFlush.
      */
-    onDirtyEids?: (eids: EntityID[]) => void,
+    onDirtyEids?: (eids: EntityID[], held: boolean) => void,
     opts?: {
       cacheDriven?: boolean;
       peerIngest?: PeerIngestFn;
+      peerDrop?: (pages: readonly number[]) => Promise<Status>;
+      holdEmit?: () => void;
+      releaseEmit?: () => void;
+      onDirtyFlush?: () => void;
     },
   ) {
     this.clearer = clearer;
     this.onDirtyEids = onDirtyEids;
     this.cacheDriven = opts?.cacheDriven ?? false;
     this.peerIngest = opts?.peerIngest;
+    this.peerDrop = opts?.peerDrop;
+    this.holdEmit = opts?.holdEmit;
+    this.releaseEmit = opts?.releaseEmit;
+    this.onDirtyFlush = opts?.onDirtyFlush;
   }
 
   apply = async (msgs: IMessage[]) => {
@@ -112,16 +135,48 @@ export class StateManager implements IStateManager {
     // Non-cache: notify here (applier had no subscribe). Cache: notified
     // from CachedEntDB subscribe (after paint); emitting
     // here would wait until durable IDB.
-    if (!this.cacheDriven) {
-      for (const type of types) {
-        this.emitter.emit(type, null);
+    // A hold keeps those notifies until releaseNotify.
+    if (this.quiet > 0) {
+      if (!this.cacheDriven) this.keepTypes(types);
+      if (eids.length > 0) this.onDirtyEids?.(eids, true);
+    } else {
+      if (!this.cacheDriven) {
+        for (const type of types) this.emitter.emit(type, null);
       }
-    }
-    if (eids.length > 0) {
-      this.onDirtyEids?.(eids);
+      if (eids.length > 0) this.onDirtyEids?.(eids, false);
     }
     return results;
   };
+
+  // holdNotify keeps type events and dirty posts until releaseNotify.
+  holdNotify = (): void => {
+    this.quiet += 1;
+    this.holdEmit?.();
+  };
+
+  // releaseNotify delivers one type event and one dirty post for the hold.
+  releaseNotify = (): void => {
+    if (this.quiet < 1) return;
+    this.quiet -= 1;
+    if (this.quiet > 0) return;
+    const types = this.heldTypes;
+    this.heldTypes = undefined;
+    this.releaseEmit?.();
+    if (types !== undefined) {
+      for (const type of types) this.emitter.emit(type, null);
+    }
+    this.onDirtyFlush?.();
+  };
+
+  // keepTypes unions type names for the open hold.
+  private keepTypes(types: Iterable<string>): void {
+    let held = this.heldTypes;
+    if (held === undefined) {
+      held = new Set();
+      this.heldTypes = held;
+    }
+    for (const type of types) held.add(type);
+  }
 
   /** Clear application state and notify all type subscribers. */
   clear = async (): Promise<Status> => {
@@ -129,6 +184,16 @@ export class StateManager implements IStateManager {
     if (stat !== Status.Success) {
       return stat;
     }
+    this.emitter.emitAll(null);
+    return stat;
+  };
+
+  // peerClear drops local cache after a peer already wiped durable state.
+  // pages are the ids that wipe wrote. It does not write.
+  peerClear = async (pages: readonly number[] = []): Promise<Status> => {
+    if (this.peerDrop === undefined) return this.clear();
+    const stat = await this.peerDrop(pages);
+    if (stat !== Status.Success) return stat;
     this.emitter.emitAll(null);
     return stat;
   };
@@ -144,9 +209,13 @@ export class StateManager implements IStateManager {
    * Peer (e.g. sync worker) updated durable EntDB for these eids.
    * Cache pulls those rows; apps still hear type-level events via subscribe.
    */
-  refresh = async (eids: Iterable<EntityID>) => {
+  refresh = async (
+    eids: Iterable<EntityID>,
+    pages?: readonly number[],
+    gen?: number,
+  ) => {
     if (this.peerIngest) {
-      await this.peerIngest(eids);
+      await this.peerIngest(eids, pages, gen);
       return;
     }
     // No cache: cannot map eid→type cheaply; callers without cache should

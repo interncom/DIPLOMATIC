@@ -20,57 +20,62 @@ const gate = vi.hoisted(() => {
   };
 });
 
-vi.mock("../src/stores/idb/store", () => ({
-  IDBStore: class IDBStore {},
-  openBoundStore: async () => ({
-    async bind() {
-      gate.log.push("bind");
-      await gate.hold;
-      gate.log.push("bound");
-      return 0;
-    },
-    hosts: {
-      async list() {
-        gate.log.push("hosts");
-        return [];
-      },
-    },
-    realms: {
-      async list() {
-        gate.log.push("realms");
-        return [];
-      },
-    },
-    messages: {
-      async list() {
-        gate.log.push("msgs");
-        return [];
-      },
-    },
-    uploads: {
-      async count() {
+vi.mock("../src/stores/open", async () => {
+  const { Status } = await import("../src/shared/consts");
+  return {
+    openBoundStore: async () => [{
+      async bind() {
+        gate.log.push("bind");
+        await gate.hold;
+        gate.log.push("bound");
         return 0;
       },
-    },
-    downloads: {
-      async count() {
-        return 0;
+      hosts: {
+        async list() {
+          gate.log.push("hosts");
+          return [];
+        },
       },
-    },
-  }),
-}));
+      realms: {
+        async list() {
+          gate.log.push("realms");
+          return [];
+        },
+      },
+      messages: {
+        async list() {
+          gate.log.push("msgs");
+          return [];
+        },
+      },
+      uploads: {
+        async count() {
+          return 0;
+        },
+      },
+      downloads: {
+        async count() {
+          return 0;
+        },
+      },
+    }, Status.Success],
+  };
+});
 
-vi.mock("../src/entdb/cached", () => ({
-  openEntDB: async () => ({
-    apply: async () => ({ stats: [], types: [], eids: [] }),
-    clear: async () => 0,
-  }),
-}));
+vi.mock("../src/entdb/cached", async () => {
+  const { Status } = await import("../src/shared/consts");
+  return {
+    openEntDB: async () => [{
+      apply: async () => ({ stats: [], types: [], eids: [] }),
+      clear: async () => 0,
+    }, Status.Success],
+  };
+});
 
 describe("WorkerRuntime seed gate", () => {
   test("connect does not run until setSeed adopts", async () => {
     const runtime = new WorkerRuntime(() => {});
-    await runtime.handle({
+    const bindP = runtime.handle({
       id: 0,
       op: "bind",
       label: "",
@@ -88,8 +93,10 @@ describe("WorkerRuntime seed gate", () => {
       listen: false,
       sync: false,
     });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(gate.log).toContain("bind");
+    await vi.waitFor(() => {
+      expect(gate.log).toContain("bind");
+    });
+    await bindP;
     expect(gate.log).not.toContain("msgs");
     gate.release();
     await setP;

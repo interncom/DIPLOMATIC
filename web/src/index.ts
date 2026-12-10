@@ -9,21 +9,16 @@ import {
   type OpenEntDBOptions,
 } from "./entdb/cached";
 import {
-  EntitiesQuery,
   entStateManager,
-  IEntDB,
-  IEntity,
-  IEntRow,
   isLiveEnt,
   isTombstone,
-  ITombstone,
   normalizeTags,
   nullEntDB,
   revFromEntity,
   revFromHead,
 } from "./entdb/entdb";
-import type { DateSpec, IDateRange, ITagRange, TagSpec } from "./entdb/entdb";
 import { EntIDB } from "./entdb/idb";
+import { openTreeEntDB, TreeEntDB } from "./entdb/tree";
 import { EntDBMemory, type EntDBMemoryOptions } from "./entdb/memory";
 import {
   useClient,
@@ -43,6 +38,7 @@ import {
   htob,
 } from "./shared/binary";
 import { Clock } from "./shared/clock";
+import { type PageSeal, plainSeal } from "./shared/storage/btree/pageseal";
 import { Decoder, Encoder } from "./shared/codec";
 import { eidCodec, genSingletonEID } from "./shared/codecs/eid";
 import { encodeEnt, entCodec } from "./shared/codecs/ent";
@@ -57,18 +53,28 @@ import {
   type SealedMasterKey,
 } from "./shared/seed";
 import {
+  DateSpec,
+  EntitiesQuery,
   EntityID,
+  type EntRlm,
   HostHandle,
   ICrypto,
+  IDateRange,
   IDeleteParams,
+  IEntDB,
+  IEntity,
   IEntRev,
+  IEntRow,
   IHostConnectionInfo,
   IMessage,
   IMutateOp,
   type IOp,
   IStateManager,
+  ITagRange,
+  ITombstone,
   ITransport,
   IUpdateParams,
+  TagSpec,
 } from "./shared/types";
 import { Enclave } from "./shared/crypto/enclave";
 import type { BagManager } from "./shared/crypto/bagman";
@@ -83,7 +89,7 @@ import {
 import type { PairRequest } from "./shared/crypto/pairing";
 import type { BindPrior, PrfBound } from "./shared/crypto/prf";
 import { nullStateManager, StateManager } from "./state";
-import type { EntRlm, IRealm } from "./stores/realm";
+import type { IRealm } from "./stores/realm";
 import { IDBAccountStore } from "./stores/idb/account";
 import { IDBStore, openIDBStore } from "./stores/idb/store";
 import { MemoryStore } from "./stores/memory/store";
@@ -105,6 +111,7 @@ import type {
   ReconcileOpts,
   ReconcileReport,
   SetSeedOpts,
+  StorageEngine,
 } from "./types";
 import {
   APLD_APPLIED,
@@ -237,7 +244,10 @@ export {
   openDiplomaticClient,
   openEntDB,
   openIDBStore,
+  openTreeEntDB,
+  type PageSeal,
   PasskeySeedStore,
+  plainSeal,
   prfCapable,
   PrfSeedStore,
   Purpose,
@@ -250,6 +260,7 @@ export {
   StateManager,
   Status,
   SyncClient,
+  TreeEntDB,
   TypedEventEmitter,
   useClient,
   useClientState,
@@ -319,6 +330,7 @@ export type {
   ReconcileReport,
   SealedMasterKey,
   SetSeedOpts,
+  StorageEngine,
   SyncProgressEvent,
   TagSpec,
   ValStat,

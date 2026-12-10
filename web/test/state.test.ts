@@ -213,6 +213,109 @@ describe("StateManager.apply", () => {
     expect(heard).toContain("anotherEntity");
     expect(heard).not.toContain("testEntity");
   });
+
+  test("holdNotify emits each type once and flushes dirty once", async () => {
+    const notes: { n: number; held: boolean }[] = [];
+    let flushed = 0;
+    const applier = vi.fn().mockImplementation((ops) => ({
+      stats: ops.map(() => Status.Success),
+      types: new Set(
+        ops.filter((op: { type?: string }) => op.type).map((
+          op: { type: string },
+        ) => op.type),
+      ),
+      eids: ops.map((op: { eid: Uint8Array }) => op.eid),
+    }));
+    const clear = vi.fn().mockResolvedValue(Status.Success);
+    const mgr = new StateManager(
+      applier,
+      clear,
+      (eids, held) => {
+        notes.push({ n: eids.length, held });
+      },
+      {
+        onDirtyFlush: () => {
+          flushed += 1;
+        },
+      },
+    );
+    const heard: string[] = [];
+    mgr.on("note", () => {
+      heard.push("note");
+    });
+    mgr.on("task", () => {
+      heard.push("task");
+    });
+    const bod = entBod({ body: new TextEncoder().encode("a") });
+    const msg = (fill: number, typ: string): IMessage => ({
+      eid: new Uint8Array(16).fill(fill),
+      off: 1,
+      ctr: 1,
+      typ,
+      len: bod.length,
+      bod,
+    });
+
+    mgr.holdNotify();
+    await mgr.apply([msg(1, "note")]);
+    await mgr.apply([msg(2, "task")]);
+    expect(heard).toEqual([]);
+    expect(notes).toEqual([
+      { n: 1, held: true },
+      { n: 1, held: true },
+    ]);
+    expect(flushed).toBe(0);
+
+    mgr.releaseNotify();
+    expect(heard.sort()).toEqual(["note", "task"]);
+    expect(flushed).toBe(1);
+
+    await mgr.apply([msg(3, "note")]);
+    expect(notes[2]).toEqual({ n: 1, held: false });
+    expect(flushed).toBe(1);
+    expect(heard.filter((t) => t === "note")).toHaveLength(2);
+  });
+
+  test("a cache hold does not emit from apply", async () => {
+    let holds = 0;
+    let releases = 0;
+    const applier = vi.fn().mockImplementation((ops) => ({
+      stats: ops.map(() => Status.Success),
+      types: new Set(["note"]),
+      eids: ops.map((op: { eid: Uint8Array }) => op.eid),
+    }));
+    const clear = vi.fn().mockResolvedValue(Status.Success);
+    const mgr = new StateManager(applier, clear, undefined, {
+      cacheDriven: true,
+      holdEmit: () => {
+        holds += 1;
+      },
+      releaseEmit: () => {
+        releases += 1;
+      },
+    });
+    const heard: string[] = [];
+    mgr.on("note", () => {
+      heard.push("note");
+    });
+    const bod = entBod({ body: new TextEncoder().encode("a") });
+    const msg: IMessage = {
+      eid: new Uint8Array(16).fill(8),
+      off: 1,
+      ctr: 1,
+      typ: "note",
+      len: bod.length,
+      bod,
+    };
+
+    mgr.holdNotify();
+    await mgr.apply([msg]);
+    expect(heard).toEqual([]);
+    expect(holds).toBe(1);
+    mgr.releaseNotify();
+    expect(heard).toEqual([]);
+    expect(releases).toBe(1);
+  });
 });
 
 describe("StateManager.clear", () => {

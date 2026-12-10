@@ -3,7 +3,12 @@ import {
   assertEquals,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { concat } from "../../shared/binary.ts";
-import { Decoder, decodeVarInt, encodeVarInt } from "../../shared/codec.ts";
+import {
+  Decoder,
+  decodeVarInt,
+  encodeVarInt,
+  encodeVarIntInBuf,
+} from "../../shared/codec.ts";
 import { Status } from "../../shared/consts.ts";
 
 Deno.test("Decoder readBytes", () => {
@@ -79,8 +84,20 @@ Deno.test("Encoder writeBytes", () => {
   const enc = new Encoder();
   const bytes = new Uint8Array([1, 2, 3]);
   enc.writeBytes(bytes);
-  const result = enc.result();
-  assertEquals(result, bytes);
+  bytes[0] = 9;
+  assertEquals(enc.result(), new Uint8Array([1, 2, 3]));
+  enc.wipe();
+  assertEquals(bytes, new Uint8Array([9, 2, 3]));
+});
+
+Deno.test("Encoder writeBytes zeroCopy aliases the input", () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const enc = new Encoder();
+  enc.writeBytes(bytes, { zeroCopy: true });
+  bytes[0] = 9;
+  assertEquals(enc.result(), new Uint8Array([9, 2, 3]));
+  enc.wipe();
+  assertEquals(bytes, new Uint8Array([0, 0, 0]));
 });
 
 Deno.test("Encoder writeBigInt", () => {
@@ -145,6 +162,30 @@ Deno.test("Decoder readBytes more than available", () => {
   const [bytes, status] = dec.readBytes(5);
   assertEquals(status, Status.OutOfBounds);
   assertEquals(bytes, undefined);
+});
+
+Deno.test("Decoder readBytes zeroCopy aliases the input", () => {
+  const data = new Uint8Array([1, 2, 3, 4, 5]);
+  const dec = new Decoder(data);
+  const [bytes, status] = dec.readBytes(3, { zeroCopy: true });
+  assertEquals(status, Status.Success);
+  if (bytes === undefined) return;
+  assertEquals(bytes, new Uint8Array([1, 2, 3]));
+  assertEquals(bytes.buffer === data.buffer, true);
+  assertEquals(bytes.byteOffset, data.byteOffset);
+  bytes[0] = 9;
+  assertEquals(data[0], 9);
+  assertEquals(dec.consumed(), 3);
+  const [rest, st] = dec.readBytes(2, { zeroCopy: true });
+  assertEquals(st, Status.Success);
+  assertEquals(rest, new Uint8Array([4, 5]));
+
+  const [over, ost] = new Decoder(data).readBytes(6, { zeroCopy: true });
+  assertEquals(ost, Status.OutOfBounds);
+  assertEquals(over, undefined);
+  const [neg, nst] = new Decoder(data).readBytes(-1, { zeroCopy: true });
+  assertEquals(nst, Status.InvalidParam);
+  assertEquals(neg, undefined);
 });
 
 Deno.test("Decoder readBytes zero", () => {
@@ -281,6 +322,22 @@ Deno.test("Decoder readBytes at exact end", () => {
   const [bytes2, status2] = dec.readBytes(1);
   assertEquals(status2, Status.OutOfBounds);
   assertEquals(bytes2, undefined);
+});
+
+Deno.test("encodeVarIntInBuf returns a view of buf", () => {
+  const buf = new Uint8Array(8);
+  const [view, st] = encodeVarIntInBuf(buf, 1, 1000);
+  assertEquals(st, Status.Success);
+  if (view === undefined) return;
+  assertEquals(view, new Uint8Array([0xe8, 0x07]));
+  assertEquals(buf[1], 0xe8);
+  assertEquals(buf[2], 0x07);
+  const [again, againSt] = encodeVarInt(1000);
+  assertEquals(againSt, Status.Success);
+  assertEquals(again, view);
+  const [miss, missSt] = encodeVarIntInBuf(new Uint8Array(1), 0, 1000);
+  assertEquals(miss, undefined);
+  assertEquals(missSt, Status.OutOfBounds);
 });
 
 Deno.test("encode_varint 0", () => {
@@ -596,6 +653,26 @@ Deno.test("readVarString insufficient data for length", () => {
   const [str, status] = dec.readVarString();
   assertEquals(status, Status.InvalidMessage);
   assertEquals(str, undefined);
+});
+
+Deno.test("varstring maxLen is the UTF-8 payload cap", () => {
+  const enc = new Encoder();
+  assertEquals(enc.writeVarString("ab", 2), Status.Success);
+  assertEquals(enc.result(), new Uint8Array([2, 0x61, 0x62]));
+  const [got, st] = new Decoder(enc.result()).readVarString(2);
+  assertEquals(st, Status.Success);
+  assertEquals(got, "ab");
+
+  const over = new Encoder();
+  assertEquals(over.writeVarString("abc", 2), Status.VarLimitExceeded);
+  assertEquals(over.result().byteLength, 0);
+  assertEquals(new Encoder().writeVarString("é", 1), Status.VarLimitExceeded);
+
+  const fat = new Encoder();
+  assertEquals(fat.writeVarString("abc"), Status.Success);
+  const [wide, wst] = new Decoder(fat.result()).readVarString(2);
+  assertEquals(wst, Status.VarLimitExceeded);
+  assertEquals(wide, undefined);
 });
 
 Deno.test("readVarString insufficient data for string", () => {

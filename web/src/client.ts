@@ -38,8 +38,10 @@ import { CoalesceTail, Debounced, defaultSyncDebounceMs } from "./coalesce";
 import { dipLog } from "./verbose";
 import { sortByHlcDesc } from "./hlc";
 import {
+  defaultImportProgressEvery,
   defaultPeekProgressEvery,
   idleProgress,
+  shouldEmitImportProgress,
   SyncProgressEvent,
 } from "./progress";
 import {
@@ -83,6 +85,31 @@ import {
   WipeOpts,
 } from "./types";
 
+// batchMaxNum is the most messages one apply commits.
+const batchMaxNum = 100;
+
+// batchMaxBytes is the most body bytes one apply commits.
+const batchMaxBytes = 100 * 1024;
+
+// batchEnd is the index after this archive batch.
+function batchEnd(ordered: readonly IStoredMessage[], from: number): number {
+  let totalBytes = 0;
+  let count = 0;
+  let end = from;
+  for (
+    let i = from;
+    i < ordered.length && count < batchMaxNum && totalBytes < batchMaxBytes;
+    i++
+  ) {
+    const row = ordered[i];
+    if (row === undefined) break;
+    totalBytes += row.head.len;
+    count++;
+    end = i + 1;
+  }
+  return end;
+}
+
 /** IMessage views of local write parts. */
 function msgsFromParts(parts: IMsgParts[]): IMessage[] {
   return parts.map(({ head, body }) => ({
@@ -123,6 +150,9 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
   // have maps a host label to head hashes that host already stores.
   private hostMsgHashes = new Map<string, Set<string>>();
+
+  // queuedHosts is the hosts enqUploads last wrote.
+  private queuedHosts: string[] = [];
 
   /**
    * Coalesces overlapping sync() (one in flight + trailing pass).
@@ -168,6 +198,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
      * instead of running sync on this client. Use to hand off push to the worker.
      */
     private onScheduleSync?: () => void,
+    // peerApply leaves msgs pending. The worker marks them and enqueues uploads.
+    private peerApply = false,
   ) {
     this.maxPushBytes = maxPushBytes;
     this.maxPullBytes = maxPullBytes;
@@ -183,10 +215,28 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     });
   }
 
-  /** Record phase progress and notify xferState listeners. */
+  /** Record phase progress. A phase change paints. Item ticks stay local. */
   private emitProgress = (ev: SyncProgressEvent) => {
+    const prev = this.lastProgress;
     this.lastProgress = ev;
-    this.xferState.emit();
+    const same = prev.phase === ev.phase && prev.host === ev.host;
+    // Exec paints each batch. Import paints on a message stride.
+    const importTick = ev.phase === "import" && shouldEmitImportProgress(
+      prev.phase === "import" ? prev.done ?? 0 : 0,
+      prev.phase === "import" ? prev.total ?? 0 : 0,
+      ev.done ?? 0,
+      ev.total ?? 0,
+      defaultImportProgressEvery,
+    );
+    if (!same || ev.phase === "exec" || importTick) {
+      this.xferState.emit();
+    }
+
+    // Log a phase or host change. Item ticks stay quiet.
+    if (same) return;
+    const who = ev.host === undefined ? "" : `${ev.host}: `;
+    const n = ev.total === undefined ? "" : ` ${ev.done ?? 0}/${ev.total}`;
+    console.info(`sync ${who}${ev.phase}${n}`);
   };
 
   /** Account this client is operating as, if one is open. */
@@ -236,9 +286,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     this.#account.realms = await this.store.realms.list();
   }
 
+  // attachState points apply and refresh at state.
+  attachState(state: IStateManager): void {
+    this.state = state;
+  }
+
   // Binds the protocol database, then records the open account.
   async #open(label: string, enclave: Enclave): Promise<Status> {
-    const bst = await this.store.bind(label);
+    const bst = await this.store.bind(label, enclave);
     if (bst !== Status.Success) return bst;
     this.#account = {
       label,
@@ -288,6 +343,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    *    archive / persist / markApplied must not delay the list.
    * 2) Serialize archive (messages.add) + await apply + markApplied on
    *    applyChain (crash between archive and mark → drainApplyQueue).
+   *    peerApply skips the mark and the upload queue. The worker drain does both.
    * 3) Upload queue.
    * Awaiting apply before archive, or waiting on applyChain before kicking
    * apply, makes the UI wait on IndexedDB.
@@ -348,6 +404,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     dipLog("doApply await persist");
     const stats = await applyP;
     dipLog("doApply persist done");
+    if (this.peerApply) {
+      if (options.triggerUpload) this.scheduleSync();
+      return stats;
+    }
     await this.markApplyStats(hashes, stats);
 
     // Upload only after successful (or no-op) exec for each hash.
@@ -385,26 +445,67 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     return this.enqueueApplyJob(() => this.doDrainApplyQueue());
   }
 
-  private async doDrainApplyQueue(): Promise<Status[]> {
-    const pending = await this.store.messages.list({ apld: APLD_PENDING });
-    if (pending.length < 1) {
-      return [];
+  // bodies loads these heads in one read. A missing row is undefined.
+  private async bodies(
+    heads: readonly IStoredMessage[],
+  ): Promise<IStoredMessage[] | undefined> {
+    const keys: Hash[] = [];
+    for (const head of heads) keys.push(head.hash);
+    const rows = await this.store.messages.get(keys);
+    if (rows.length !== heads.length) return undefined;
+    const out: IStoredMessage[] = [];
+    for (const row of rows) {
+      if (row === undefined) return undefined;
+      out.push(row);
     }
-    // Newest HLC first: final ent state appears early; obsolete ops still
-    // no-op in EntDB. (IDB list order by apld index is not HLC order.)
-    const ordered = sortByHlcDesc(pending, (m) => m.head);
-    const stats = await this.applyStored(ordered);
+    return out;
+  }
 
-    // Fan out applied inbound msgs. noteHave already names hosts that have them.
-    const toUpload: Hash[] = [];
-    for (let i = 0; i < ordered.length; i++) {
-      const st = stats[i];
-      if (st === Status.Success || st === Status.NoChange) {
-        toUpload.push(ordered[i].hash);
+  private async doDrainApplyQueue(): Promise<Status[]> {
+    // One notify for the whole drain. Each batch still commits.
+    this.state.holdNotify?.();
+    try {
+      const tList = performance.now();
+      const pending = await this.store.messages.list({
+        apld: APLD_PENDING,
+        body: true,
+      });
+      if (pending.length < 1) {
+        return [];
       }
+      const listMillis = Math.round(performance.now() - tList);
+      console.info(`sync: list ${pending.length} ${listMillis}ms`);
+
+      // Index order. The notify waits until this drain ends.
+      const stats: Status[] = [];
+      const toUpload: Hash[] = [];
+      let from = 0;
+      while (from < pending.length) {
+        const end = batchEnd(pending, from);
+        const part = pending.slice(from, end);
+        const partStats = await this.applyStored(part);
+        for (let i = 0; i < part.length; i++) {
+          const st = partStats[i] ?? Status.InternalError;
+          stats.push(st);
+          if (st === Status.Success || st === Status.NoChange) {
+            const row = part[i];
+            if (row !== undefined) toUpload.push(row.hash);
+          }
+        }
+        from = end;
+      }
+
+      // Fan out applied inbound msgs. noteHave already names hosts that have them.
+      if (toUpload.length > 0) {
+        const tUp = performance.now();
+        await this.enqUploads(toUpload);
+        const upMillis = Math.round(performance.now() - tUp);
+        console.info(`sync: uploads ${toUpload.length} ${upMillis}ms`);
+      }
+      return stats;
+    } finally {
+      this.state.releaseNotify?.();
     }
-    if (toUpload.length > 0) await this.enqUploads(toUpload);
-    return stats;
   }
 
   // markHostInventory records hashes the host already has so fan-out skips it.
@@ -426,6 +527,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     if (hashes.length < 1) return;
     const hosts = await this.store.hosts.list();
     let queued = false;
+    const sent: string[] = [];
     for (const host of hosts) {
       const known = this.hostMsgHashes.get(host.label);
       const send: Hash[] = [];
@@ -446,8 +548,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       // Queue the hashes that remain.
       if (send.length < 1) continue;
       await this.store.uploads.enq(host.label, send);
+      sent.push(host.label);
       queued = true;
     }
+    this.queuedHosts = sent;
 
     // Emit only when a queue changed.
     if (queued) this.xferState.emit();
@@ -456,8 +560,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
   // dropHostQueues removes this host's upload and download rows.
   private async dropHostQueues(label: string) {
     // Clear this host's uploads in one deq.
-    const ups = await this.store.uploads.list(label);
-    await this.store.uploads.deq(label, ups);
+    const uplds = await this.store.uploads.list(label);
+    await this.store.uploads.deq(label, uplds);
 
     // Downloads are keyed by realm, so deq each realm's seqs.
     const groups = new Map<string, { realm?: IKDM; seqs: number[] }>();
@@ -484,9 +588,8 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
   private async doApplyHashes(hashes: Hash[]): Promise<Status[]> {
     const loaded: IStoredMessage[] = [];
-    for (const h of hashes) {
-      const m = await this.store.messages.get(h);
-      if (m) loaded.push(m);
+    for (const m of await this.store.messages.get(hashes)) {
+      if (m !== undefined) loaded.push(m);
     }
     const applied = await this.applyStored(loaded);
     const byHash = new Map<string, Status>();
@@ -504,10 +607,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    * Success/NoChange → APLD_APPLIED; terminal failures → APLD_ERROR;
    * transient stay APLD_PENDING.
    *
-   * TODO: may need to chunk large batches (memory / IDB / UI). Also test edge
-   * cases: state.apply returning stats.length !== msgs.length (short/long
-   * array, holes) — mark paths currently index stats[i] against stored[i]
-   * without validating length alignment.
+   * Drain and replay pass one batch of at most 100 messages or 100KB.
    */
   private async applyStored(stored: IStoredMessage[]): Promise<Status[]> {
     if (stored.length < 1) {
@@ -517,8 +617,16 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       ...m.head,
       bod: m.body,
     }));
+    // ents is the ent apply, including its page reads, seal, and commit.
+    const tEnts = performance.now();
     const stats = await this.state.apply(msgs);
+    const entMillis = Math.round(performance.now() - tEnts);
+    console.info(`sync: ents ${stored.length} ${entMillis}ms`);
+    // mark is the apld letter update after that apply.
+    const tMark = performance.now();
     await this.markApplyStats(stored.map((m) => m.hash), stats);
+    const markMillis = Math.round(performance.now() - tMark);
+    console.info(`sync: mark ${stored.length} ${markMillis}ms`);
     return stats;
   }
 
@@ -796,6 +904,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
    * Overlapping sync() coalesce (+ trailing if demand mid-flight).
    */
   public sync(): Promise<Status> {
+    console.info("sync: run");
     return this.syncRuns.run(() => this.doSync());
   }
 
@@ -803,83 +912,120 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     const { connections, crypto, store } = this;
     const enclave = this.#enclave();
     if (!enclave) {
+      console.info("sync: missing seed");
       return Status.MissingSeed;
     }
 
     // Unapplied archive (crash / prior open) before talking to hosts.
+    console.info("sync: drain");
     await this.drainApplyQueue();
+    console.info("sync: realms");
     await this.#pullRealms();
     const realms = realmKDMs(this.#account?.realms ?? []);
+    console.info(
+      `sync: ${connections.size} hosts, ${realms.length} realms`,
+    );
 
     // One dead host must not keep the others from syncing.
+    // A later pull can queue uploads for a host this pass already pushed.
     let failed: Status | undefined;
     let anyOk = false;
-    for (const [label, conn] of connections) {
-      try {
-        const host = await store.hosts.get(label);
-        if (!host) continue;
+    const maxPass = connections.size;
+    for (let pass = 0; pass < maxPass; pass++) {
+      if (pass > 0) console.info("sync: again");
+      const pushed = new Set<string>();
+      let again = false;
+      for (const [label, conn] of connections) {
+        try {
+          console.info(`sync ${label}: host`);
+          const host = await store.hosts.get(label);
+          if (!host) {
+            console.info(`sync ${label}: no row`);
+            continue;
+          }
 
-        const bagMgrsSt = await this.#ensureBagMgrs(conn, host);
-        if (bagMgrsSt !== Status.Success) {
-          console.error(`Failed to prepare ${label}: ${bagMgrsSt}`);
-          if (failed === undefined) failed = bagMgrsSt;
-          continue;
-        }
+          console.info(`sync ${label}: bags`);
+          const bagMgrsSt = await this.#ensureBagMgrs(conn, host);
+          console.info(`sync ${label}: bags ${Status[bagMgrsSt]}`);
+          if (bagMgrsSt !== Status.Success) {
+            console.error(`Failed to prepare ${label}: ${bagMgrsSt}`);
+            if (failed === undefined) failed = bagMgrsSt;
+            continue;
+          }
 
-        const syncParams: ISyncParams<Handle> = {
-          conn,
-          store,
-          host,
-          crypto,
-          maxPushBytes: this.maxPushBytes,
-          maxPullBytes: this.maxPullBytes,
-          onProgress: this.emitProgress,
-          peekProgressEvery: this.peekProgressEvery,
-        };
+          const syncParams: ISyncParams<Handle> = {
+            conn,
+            store,
+            host,
+            crypto,
+            maxPushBytes: this.maxPushBytes,
+            maxPullBytes: this.maxPullBytes,
+            onProgress: this.emitProgress,
+            peekProgressEvery: this.peekProgressEvery,
+          };
 
-        let hostOk = true;
-        for (const realm of realms) {
-          const peekStat = await syncPeek({ ...syncParams, realm });
-          if (peekStat !== Status.Success) {
-            console.error(`Failed to peek ${label}: ${peekStat}`);
-            if (failed === undefined) failed = peekStat;
-            hostOk = false;
-            break;
+          let hostOk = true;
+          for (const realm of realms) {
+            console.info(
+              `sync ${label}: peek ${realm.label}#${realm.index}`,
+            );
+            const peekStat = await syncPeek({ ...syncParams, realm });
+            console.info(`sync ${label}: peek ${Status[peekStat]}`);
+            if (peekStat !== Status.Success) {
+              console.error(`Failed to peek ${label}: ${peekStat}`);
+              if (failed === undefined) failed = peekStat;
+              hostOk = false;
+              break;
+            }
+            this.xferState.emit();
+          }
+          if (!hostOk) continue;
+
+          // Push before pull: a host that already has the msg drops the upload.
+          console.info(`sync ${label}: push`);
+          const pushStat = await syncPush(syncParams);
+          console.info(`sync ${label}: push ${Status[pushStat]}`);
+          if (pushStat !== Status.Success) {
+            console.error(`Failed to push ${label}: ${pushStat}`);
+            if (failed === undefined) failed = pushStat;
+            continue;
           }
           this.xferState.emit();
-        }
-        if (!hostOk) continue;
+          pushed.add(label);
 
-        // Push before pull: a host that already has the msg drops the upload.
-        const pushStat = await syncPush(syncParams);
-        if (pushStat !== Status.Success) {
-          console.error(`Failed to push ${label}: ${pushStat}`);
-          if (failed === undefined) failed = pushStat;
-          continue;
+          // Depth-1: next pull ‖ open/exec of current pull batch.
+          console.info(`sync ${label}: pull`);
+          this.queuedHosts = [];
+          const pullStat = await syncPull(syncParams, async (hashes) => {
+            console.info(`sync ${label}: apply`);
+            this.markHostInventory(host.label, hashes);
+            await this.drainApplyQueue();
+          });
+          console.info(`sync ${label}: pull ${Status[pullStat]}`);
+          // A queue for a host already pushed needs another pass.
+          for (const queued of this.queuedHosts) {
+            if (pushed.has(queued)) again = true;
+          }
+          if (pullStat !== Status.Success && pullStat !== Status.NoChange) {
+            console.error(`Failed to pull ${label}: ${pullStat}`);
+            if (failed === undefined) failed = pullStat;
+            continue;
+          }
+          this.xferState.emit();
+          anyOk = true;
+        } catch (e) {
+          console.error(`Failed to sync ${label}`, e);
+          console.info(`sync ${label}: error`);
+          if (failed === undefined) failed = Status.InternalError;
         }
-        this.xferState.emit();
-
-        // Depth-1: next pull ‖ open/exec of current pull batch.
-        const pullStat = await syncPull(syncParams, async (hashes) => {
-          this.markHostInventory(host.label, hashes);
-          await this.drainApplyQueue();
-        });
-        if (pullStat !== Status.Success && pullStat !== Status.NoChange) {
-          console.error(`Failed to pull ${label}: ${pullStat}`);
-          if (failed === undefined) failed = pullStat;
-          continue;
-        }
-        this.xferState.emit();
-        anyOk = true;
-      } catch (e) {
-        console.error(`Failed to sync ${label}`, e);
-        if (failed === undefined) failed = Status.InternalError;
       }
+      if (!again) break;
     }
 
     this.emitProgress({ phase: "idle" });
-    if (!anyOk && failed !== undefined) return failed;
-    return Status.Success;
+    const st = !anyOk && failed !== undefined ? failed : Status.Success;
+    console.info(`sync: done ${Status[st]}`);
+    return st;
   }
 
   /**
@@ -993,10 +1139,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return err(Status.InternalError);
     }
 
+    // Opened heads stay off the upload queue when a later drain fans out.
+    const { known, ...pub } = report;
+    this.markHostInventory(hostLabel, known);
+
     // Default: drain queues so sets actually reconcile.
     if (opts?.sync === false) {
       this.emitProgress({ phase: "idle" });
-      return ok(report);
+      return ok(pub);
     }
 
     const syncSt = await this.sync();
@@ -1017,7 +1167,11 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return err(st2);
     }
     if (!after) return err(Status.InternalError);
-    return ok(after);
+
+    // Note heads from the second inventory and omit them from the report.
+    const { known: knownAfter, ...pubAfter } = after;
+    this.markHostInventory(hostLabel, knownAfter);
+    return ok(pubAfter);
   }
 
   /**
@@ -1105,8 +1259,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return clearStat;
     }
 
-    // TODO: could message store just maintain these in sorted order so we don't have to sort manually?
-    const all = await this.store.messages.list();
+    const all = await this.store.messages.list({ body: false });
     const ordered = sortByHlcDesc(all, (m) => m.head);
     const total = ordered.length;
     if (total < 1) {
@@ -1116,20 +1269,14 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
 
     let processed = 0;
     while (processed < ordered.length) {
-      let totalBytes = 0;
-      let count = 0;
-      let end = processed;
-      for (
-        let i = processed;
-        i < ordered.length && count < 100 && totalBytes < 100 * 1024;
-        i++
-      ) {
-        totalBytes += ordered[i].head.len;
-        count++;
-        end = i + 1;
-      }
+      const end = batchEnd(ordered, processed);
       const batch = ordered.slice(processed, end);
-      await this.applyStored(batch);
+      const loaded = await this.bodies(batch);
+      if (loaded === undefined) {
+        this.emitProgress({ phase: "idle" });
+        return Status.DatabaseError;
+      }
+      await this.applyStored(loaded);
       this.emitProgress({
         phase: "exec",
         done: end,
@@ -1240,46 +1387,64 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       });
     };
 
-    // Apply and drop the batch. A later bad body leaves earlier msgs stored.
-    const flush = async (): Promise<Status> => {
+    // writeP is the archive commit in flight. The next chunk decrypts over it.
+    let writeP: Promise<Status> = Promise.resolve(Status.Success);
+
+    // start commits this batch as one pull-sized chunk.
+    const start = () => {
       const realm = batchRealm;
       const msgs = batch;
-      if (realm === undefined || msgs.length < 1) return Status.Success;
+      if (realm === undefined || msgs.length < 1) return;
       batch = [];
       batchBytes = 0;
-      console.time(`import: applying [${done}, ${done + msgs.length}]`);
-      const statsBatch = await this.apply(msgs, {
-        enqueueUpload: true,
-        triggerUpload: false,
-        realm,
-      });
-      console.timeEnd(`import: applying [${done}, ${done + msgs.length}]`);
-      for (let i = 0; i < msgs.length; i++) {
-        const stat = statsBatch[i];
-        if (stat !== Status.Success && stat !== Status.NoChange) {
-          console.warn(
-            `failed to import msg ${done + i}: ${Status[stat]}`,
-          );
+      const from = done;
+      writeP = writeP.then(async (prev) => {
+        if (prev !== Status.Success) return prev;
+        console.time(`import: applying [${from}, ${from + msgs.length}]`);
+        const statsBatch = await this.apply(msgs, {
+          enqueueUpload: true,
+          triggerUpload: false,
+          realm,
+        });
+        console.timeEnd(`import: applying [${from}, ${from + msgs.length}]`);
+        for (let i = 0; i < msgs.length; i++) {
+          const stat = statsBatch[i];
+          if (stat !== Status.Success && stat !== Status.NoChange) {
+            console.warn(
+              `failed to import msg ${from + i}: ${Status[stat]}`,
+            );
+          }
         }
-      }
-      done += msgs.length;
-      publish();
+        done += msgs.length;
+        publish();
+        return Status.Success;
+      });
+    };
+
+    // wait lets the in-flight commit finish, then starts the batch now full.
+    const wait = async (): Promise<Status> => {
+      const prev = await writeP;
+      if (prev !== Status.Success) return prev;
+      start();
       return Status.Success;
     };
 
     let st = Status.Success;
+    // One entity paint for the file. Mem still updates on each batch.
+    this.state.holdNotify?.();
     try {
       st = await Exim.eachMsg(bytes, crypto, key, async (realm, msg, at) => {
         bytesDone = at;
         if (batchRealm !== undefined && !kdmEq(batchRealm, realm)) {
-          const flushed = await flush();
+          const flushed = await wait();
           if (flushed !== Status.Success) return flushed;
         }
         batchRealm = realm;
         batch.push(msg);
         batchBytes += msg.head.len;
-        if (batch.length >= 100 || batchBytes >= 100 * 1024) {
-          return await flush();
+        if (batchBytes >= defaultMaxPullBytes) {
+          const flushed = await wait();
+          if (flushed !== Status.Success) return flushed;
         }
         return Status.Success;
       }, async (rows) => {
@@ -1301,11 +1466,15 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
         publish();
         return Status.Success;
       });
-      await flush();
+      const queued = await wait();
+      if (st === Status.Success) st = queued;
+      const committed = await writeP;
+      if (st === Status.Success) st = committed;
     } finally {
       key.fill(0);
       bytes = new Uint8Array(0);
       console.timeEnd("import");
+      this.state.releaseNotify?.();
     }
 
     this.emitProgress({ phase: "idle" });
@@ -1407,8 +1576,10 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
     const existing = connections.get(host.label);
     if (existing) {
       if (existing.isConnected()) {
+        console.info(`sync ${host.label}: up`);
         return;
       }
+      console.info(`sync ${host.label}: reconnect`);
       // Connection exists but is dead (common after iOS backgrounding).
       // Clean it up so we can establish a fresh listener.
       try {
@@ -1441,6 +1612,7 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
       return;
     }
     await conn.register();
+    console.info(`sync ${host.label}: registered`);
 
     if (listen) {
       await conn.listen(
@@ -1462,9 +1634,16 @@ export class SyncClient<Handle extends HostHandle> implements IClient<Handle> {
             if (sync) this.scheduleSync();
           });
         },
-        () => this.clientState.emit(), // onDisconnect
-        () => this.clientState.emit(), // onConnect
+        () => {
+          console.info(`sync ${host.label}: disconnected`);
+          this.clientState.emit();
+        },
+        () => {
+          console.info(`sync ${host.label}: connected`);
+          this.clientState.emit();
+        },
       );
+      console.info(`sync ${host.label}: listening`);
     }
 
     connections.set(host.label, conn);

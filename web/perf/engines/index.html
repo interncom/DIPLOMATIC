@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EntIDB vs TreeEntDB</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: Canvas;
+        --fg: CanvasText;
+        --muted: color-mix(in srgb, CanvasText 55%, Canvas);
+        --border: color-mix(in srgb, CanvasText 18%, Canvas);
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      body {
+        margin: 0 auto;
+        max-width: 52rem;
+        padding: 1.25rem;
+        background: var(--bg);
+        color: var(--fg);
+        line-height: 1.4;
+      }
+      h1 { font-size: 1.25rem; margin: 0 0 0.35rem; }
+      p { color: var(--muted); margin: 0 0 1rem; }
+      #app { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; }
+      label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem; color: var(--muted); }
+      input, button {
+        font: inherit;
+        color: var(--fg);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.4rem 0.6rem;
+      }
+      button { cursor: pointer; }
+      #status { margin: 0.75rem 0; min-height: 1.2em; }
+      table { border-collapse: collapse; width: 100%; }
+      caption { caption-side: bottom; text-align: left; color: var(--muted); padding-top: 0.6rem; }
+      th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(--border); }
+      td:nth-child(n + 2), th:nth-child(n + 2) { text-align: right; font-variant-numeric: tabular-nums; }
+    </style>
+  </head>
+  <body>
+    <h1>EntIDB vs TreeEntDB</h1>
+    <p>Same ops on EntIDB, the plain b-tree, and the b-tree sealed with the page secretbox. Read rows are medians. The engines take turns so the last one is not always warm. Times include the IndexedDB commit.</p>
+    <div id="app"></div>
+    <p id="status"></p>
+    <pre id="out" hidden></pre>
+    <script>
+      function fail(msg) {
+        const out = document.getElementById("out");
+        if (out) {
+          out.textContent = JSON.stringify({
+            ok: false,
+            note: String(msg),
+            n: 0,
+            batch: 0,
+            rows: [],
+          });
+        }
+      }
+      addEventListener("error", (ev) => fail(ev.message));
+      addEventListener("unhandledrejection", (ev) => fail(ev.reason));
+    </script>
+    <script type="module" src="./bench.js"></script>
+  </body>
+</html>

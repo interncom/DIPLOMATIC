@@ -48,3 +48,24 @@ export function shouldEmitItemProgress(
   }
   return done % every === 0;
 }
+
+/* Import bar stride in messages. Batches are 100, so this skips paints. */
+export const defaultImportProgressEvery = 1000;
+
+// shouldEmitImportProgress reports whether this import tick should paint.
+export function shouldEmitImportProgress(
+  prevDone: number,
+  prevTotal: number,
+  done: number,
+  total: number,
+  every: number,
+): boolean {
+  // The directory is the first time total is known.
+  if (total > 0 && prevTotal === 0) return true;
+  if (done <= 0 || total <= 0) return false;
+
+  // First applied batch and the last batch paint.
+  if (prevDone <= 0 || done >= total) return true;
+  if (every < 1) return true;
+  return Math.floor(done / every) !== Math.floor(prevDone / every);
+}

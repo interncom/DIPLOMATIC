@@ -2,7 +2,7 @@
 
 import { StateManager } from "../state";
 import type { CachedEntDB } from "./cached";
-import type { IEntDB } from "./entdb";
+import type { IEntDB } from "../shared/types";
 
 /** CachedEntDB exposes subscribe; durable-only EntDB does not. */
 function hasCacheSubscribe(edb: IEntDB): edb is CachedEntDB {
@@ -26,9 +26,12 @@ export function entStateManager(edb: IEntDB): StateManager {
       undefined,
       {
         cacheDriven: true,
-        peerIngest: async (eids) => {
-          await edb.ingestFromDurable(eids);
+        holdEmit: () => edb.holdEmit(),
+        releaseEmit: () => edb.releaseEmit(),
+        peerIngest: async (eids, pages, gen) => {
+          await edb.ingestFromDurable(eids, pages, gen);
         },
+        peerDrop: (pages) => edb.peerClear(pages),
       },
     );
     edb.subscribe((types) => sm.notify(types));

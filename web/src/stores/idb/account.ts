@@ -32,7 +32,7 @@ import {
 } from "../keyTag";
 import { accountLabel } from "../label";
 import { deleteDatabase } from "./idbutil";
-import { assignEnts, placeAccount } from "./names";
+import { assignEnts, placeAccount, treeDataName, treeEntsName } from "./names";
 import { ACCOUNTS_TABLE } from "./store";
 
 /**
@@ -50,6 +50,18 @@ export type Account = {
   keyTag?: KeyTag;
   keyring?: Keyring;
 };
+
+// AcctIO is the catalog a store reads. The meta database and meta-tree both implement it.
+export interface AcctIO {
+  get(label: string): Promise<Account | undefined>;
+  list(): Promise<Account[]>;
+  put(row: Account): Promise<void>;
+  // putAll writes every row in one transaction. An empty list writes nothing.
+  putAll(rows: readonly Account[]): Promise<void>;
+  del(label: string): Promise<void>;
+  clear(): Promise<void>;
+  close(): void;
+}
 
 function isRec(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object";
@@ -135,38 +147,111 @@ function accountsFrom(raw: unknown): Account[] {
   return out;
 }
 
-// Writes one account. Omits a side when it is absent.
-function putAccount(
-  store: IDBObjectStore,
-  row: Account,
-  keyTag: unknown,
-  keyring: unknown,
-): void {
+// storedAccount is the object IndexedDB keeps. Absent sides are omitted.
+function storedAccount(row: Account): {
+  label: string;
+  acct?: string;
+  data?: string;
+  ents?: string;
+  keyTag?: KeyTag;
+  keyring?: Keyring;
+} {
   const out: {
     label: string;
     acct?: string;
     data?: string;
     ents?: string;
-    keyTag?: unknown;
-    keyring?: unknown;
+    keyTag?: KeyTag;
+    keyring?: Keyring;
   } = { label: row.label };
   if (row.acct !== undefined) out.acct = row.acct;
   if (row.data !== undefined) out.data = row.data;
   if (row.ents !== undefined) out.ents = row.ents;
-  if (keyTag !== undefined) out.keyTag = keyTag;
-  if (keyring !== undefined) out.keyring = keyring;
-  store.put(out);
+  if (row.keyTag !== undefined) out.keyTag = row.keyTag;
+  if (row.keyring !== undefined) out.keyring = row.keyring;
+  return out;
+}
+
+// idbAcctIO is the accounts object store.
+function idbAcctIO(db: IDBDatabase): AcctIO {
+  return {
+    get(label) {
+      const tx = db.transaction(ACCOUNTS_TABLE, "readonly");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        const req = store.get(label);
+        req.onsuccess = () => resolve(decodeAccount(req.result));
+        req.onerror = () => reject(req.error);
+      });
+    },
+    list() {
+      const tx = db.transaction(ACCOUNTS_TABLE, "readonly");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        const req = store.getAll();
+        req.onsuccess = () => resolve(accountsFrom(req.result));
+        req.onerror = () => reject(req.error);
+      });
+    },
+    put(row) {
+      const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        store.put(storedAccount(row));
+      });
+    },
+    putAll(rows) {
+      if (rows.length === 0) return Promise.resolve();
+      const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        for (const row of rows) store.put(storedAccount(row));
+      });
+    },
+    del(label) {
+      const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        store.delete(label);
+      });
+    },
+    clear() {
+      const tx = db.transaction(ACCOUNTS_TABLE, "readwrite");
+      const store = tx.objectStore(ACCOUNTS_TABLE);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        store.clear();
+      });
+    },
+    close() {},
+  };
 }
 
 export class IDBAccountStore implements IAccountStore {
-  db: IDBDatabase;
+  db: IDBDatabase | undefined;
   #crypto: ICrypto;
+  #io: AcctIO;
   /** Closes the open protocol database before it is deleted. */
   #closeData: (() => void) | undefined;
 
-  constructor(db: IDBDatabase, crypto: ICrypto) {
+  constructor(db: IDBDatabase | undefined, crypto: ICrypto, io?: AcctIO) {
     this.db = db;
     this.#crypto = crypto;
+    if (io !== undefined) this.#io = io;
+    else if (db !== undefined) this.#io = idbAcctIO(db);
+    else throw new Error("[DIPLOMATIC] account store has no catalog");
+  }
+
+  // close releases the catalog connection. The IndexedDB catalog stays open.
+  close(): void {
+    this.#io.close();
   }
 
   // Closes the open protocol database before a seed wipe deletes it.
@@ -258,16 +343,16 @@ export class IDBAccountStore implements IAccountStore {
     const rows = await this.#list();
     this.#closeData?.();
     for (const row of rows) {
-      if (row.data !== undefined) await deleteDatabase(row.data);
-      if (row.ents !== undefined) await deleteDatabase(row.ents);
+      if (row.data !== undefined) {
+        await deleteDatabase(row.data);
+        await deleteDatabase(treeDataName(row.data));
+      }
+      if (row.ents !== undefined) {
+        await deleteDatabase(row.ents);
+        await deleteDatabase(treeEntsName(row.ents));
+      }
     }
-    const tx = this.db.transaction(ACCOUNTS_TABLE, "readwrite");
-    const store = tx.objectStore(ACCOUNTS_TABLE);
-    return new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      store.clear();
-    });
+    await this.#io.clear();
   }
 
   async loadKeyring(label?: string): Promise<Keyring | undefined> {
@@ -427,23 +512,11 @@ export class IDBAccountStore implements IAccountStore {
 
   // Reads one account.
   #get(label: string): Promise<Account | undefined> {
-    const tx = this.db.transaction(ACCOUNTS_TABLE, "readonly");
-    const store = tx.objectStore(ACCOUNTS_TABLE);
-    return new Promise((resolve, reject) => {
-      const req = store.get(label);
-      req.onsuccess = () => resolve(decodeAccount(req.result));
-      req.onerror = () => reject(req.error);
-    });
+    return this.#io.get(label);
   }
 
   #list(): Promise<Account[]> {
-    const tx = this.db.transaction(ACCOUNTS_TABLE, "readonly");
-    const store = tx.objectStore(ACCOUNTS_TABLE);
-    return new Promise((resolve, reject) => {
-      const req = store.getAll();
-      req.onsuccess = () => resolve(accountsFrom(req.result));
-      req.onerror = () => reject(req.error);
-    });
+    return this.#io.list();
   }
 
   // Updates the account `label`. Creates the row when `edit` returns one.
@@ -451,48 +524,24 @@ export class IDBAccountStore implements IAccountStore {
     label: string,
     edit: (cur: Account | undefined) => Account | undefined,
   ): Promise<void> {
-    const tx = this.db.transaction(ACCOUNTS_TABLE, "readwrite");
-    const store = tx.objectStore(ACCOUNTS_TABLE);
-    return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      const req = store.get(label);
-      req.onsuccess = () => {
-        const stored = isRec(req.result) ? req.result : undefined;
-        const cur = decodeAccount(req.result);
-        const edited = edit(cur);
-        if (edited === undefined) {
-          if (cur !== undefined) store.delete(label);
-          return;
-        }
-        const next = carry(cur, edited === cur ? { ...edited } : edited);
-        const placed = placeAccount(next.acct, next.data);
-        next.acct = placed.acct;
-        next.data = placed.data;
-        if (
-          edited === cur &&
-          cur?.acct === next.acct &&
-          cur?.data === next.data &&
-          cur?.ents === next.ents
-        ) {
-          return;
-        }
-        // Same key tag object the editor was handed: keep the stored bytes.
-        let keyTag: unknown = undefined;
-        if (next.keyTag !== undefined) {
-          keyTag = next.keyTag === cur?.keyTag && stored?.keyTag !== undefined
-            ? stored.keyTag
-            : next.keyTag;
-        }
-        let keyring: unknown = undefined;
-        if (next.keyring !== undefined) {
-          keyring =
-            next.keyring === cur?.keyring && stored?.keyring !== undefined
-              ? stored.keyring
-              : next.keyring;
-        }
-        putAccount(store, next, keyTag, keyring);
-      };
-    });
+    const cur = await this.#get(label);
+    const edited = edit(cur);
+    if (edited === undefined) {
+      if (cur !== undefined) await this.#io.del(label);
+      return;
+    }
+    const next = carry(cur, edited === cur ? { ...edited } : edited);
+    const placed = placeAccount(next.acct, next.data);
+    next.acct = placed.acct;
+    next.data = placed.data;
+    if (
+      edited === cur &&
+      cur?.acct === next.acct &&
+      cur?.data === next.data &&
+      cur?.ents === next.ents
+    ) {
+      return;
+    }
+    await this.#io.put(next);
   }
 }

@@ -19,6 +19,8 @@ export const Purpose = {
   HostRLM: "diplomatic.hostRLM.v1",
   // Export file key: child of the master, keyed by the file nonce.
   Export: "diplomatic.export.v1",
+  // Page file: index 0 is the cipher key. The label is the file name.
+  Page: "diplomatic.page.v1",
 } as const;
 export type Purpose = typeof Purpose[keyof typeof Purpose];
 

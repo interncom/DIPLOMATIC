@@ -4,9 +4,8 @@
 import type { Database } from "bun:sqlite";
 import { maxInlineBodyBytes } from "../../../web/src/shared/bodykey.ts";
 import { Status } from "../../../web/src/shared/consts.ts";
-import type { ICrypto } from "../../../web/src/shared/types.ts";
+import type { ICrypto, IEntDB } from "../../../web/src/shared/types.ts";
 import { err, ok, type ValStat } from "../../../web/src/shared/valstat.ts";
-import type { IEntDB } from "../../../web/src/entdb/entdb.ts";
 import type {
   IDownloadQueue,
   IHostStore,
@@ -83,11 +82,11 @@ function idleTables(): DataTables {
       async add(rows) {
         return rows.map(() => Status.DatabaseError);
       },
-      async get() {
-        return undefined;
+      async get(keys) {
+        return keys.map(() => undefined);
       },
-      async has() {
-        return false;
+      async has(keys) {
+        return keys.map(() => false);
       },
       async del() {},
       async list() {

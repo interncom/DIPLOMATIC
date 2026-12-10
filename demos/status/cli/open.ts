@@ -7,9 +7,11 @@ import { Status } from "../../../web/src/shared/consts.ts";
 import { Enclave } from "../../../web/src/shared/crypto/enclave.ts";
 import { noble as crypto } from "../../../web/src/shared/crypto/noble.ts";
 import { hostHTTPTransport } from "../../../web/src/shared/http.ts";
-import type { IHostConnectionInfo } from "../../../web/src/shared/types.ts";
+import type {
+  IEntDB,
+  IHostConnectionInfo,
+} from "../../../web/src/shared/types.ts";
 import { SyncClient } from "../../../web/src/client.ts";
-import type { IEntDB } from "../../../web/src/entdb/entdb.ts";
 import { entStateManager } from "../../../web/src/entdb/manager.ts";
 import type { StateManager } from "../../../web/src/state.ts";
 

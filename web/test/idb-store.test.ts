@@ -7,6 +7,7 @@ import { Status } from "../src/shared/consts";
 import { nullSubMeta } from "../src/shared/types";
 import { err } from "../src/shared/valstat";
 import { IDBStore } from "../src/stores/idb/store";
+import { TreeStore } from "../src/stores/tree/store";
 import type { IAccountStore } from "../src/types";
 import { APLD_PENDING } from "../src/types";
 
@@ -43,7 +44,7 @@ describe("IDBStore with no data database", () => {
     expect(await store.messages.count()).toBe(0);
     expect(await store.messages.list()).toEqual([]);
     const hash = await crypto.blake3(new Uint8Array([1]));
-    expect(await store.messages.has(hash)).toBe(false);
+    expect(await store.messages.has([hash])).toEqual([false]);
     const [eid, est] = makeEID({ id: new Uint8Array([2]), ts: new Date(1) });
     expect(est).toBe(Status.Success);
     if (est !== Status.Success || eid === undefined) return;
@@ -72,5 +73,13 @@ describe("IDBStore with no data database", () => {
   test("a worker store with no database cannot bind", async () => {
     const store = new IDBStore(account(), crypto);
     expect(await store.bind("")).toBe(Status.NotFound);
+  });
+});
+
+describe("TreeStore before its data-tree is open", () => {
+  test("bind waits for a seal", async () => {
+    const store = new TreeStore(account(), crypto, async () => "data-x");
+    expect(await store.bind("")).toBe(Status.MissingSeed);
+    store.close();
   });
 });

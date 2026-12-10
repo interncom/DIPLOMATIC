@@ -185,7 +185,7 @@ test("persists hosts, realms, queues, and messages across reopen", async () => {
     const realm = await again.store.realms.get("");
     expect(realm?.index).toBe(2);
     expect(realm?.prior).toEqual([0]);
-    const got = await again.store.messages.get(key);
+    const got = (await again.store.messages.get([key]))[0];
     expect(got?.body).toEqual(big);
     expect(await again.store.uploads.list("host")).toEqual([key]);
     const queued = [...await again.store.downloads.list()];
@@ -196,7 +196,7 @@ test("persists hosts, realms, queues, and messages across reopen", async () => {
       Status.Success,
     ]);
     expect(existsSync(spill)).toBe(false);
-    expect((await again.store.messages.get(key))?.body).toEqual(small);
+    expect((await again.store.messages.get([key]))[0]?.body).toEqual(small);
     await again.store.wipe();
     expect(await again.store.hosts.get("host")).toBe(undefined);
     expect((await again.store.realms.get(""))?.index).toBe(2);

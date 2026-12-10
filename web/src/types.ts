@@ -6,6 +6,7 @@ import type { IBlobUpdate, IBlobWrite } from "./shared/blobs";
 import type { EncodedMessage } from "./shared/message";
 import type {
   EntityID,
+  EntRlm,
   Hash,
   HostHandle,
   IDeleteParams,
@@ -15,17 +16,16 @@ import type {
   IInsertParams,
   IMessageHead,
   IOp,
+  IStateManager,
   IUpdateParams,
   SerializedContent,
 } from "./shared/types";
 import { ValStat } from "./shared/valstat";
 import { ICrypto } from "./shared/types";
-import {
-  type EntRlm,
-  type IRealm,
-  type IRealmStore,
-  realmLabel,
-} from "./stores/realm";
+import { type IRealm, type IRealmStore, realmLabel } from "./stores/realm";
+
+// StorageEngine names the files. "idb" is object stores. "btree" seals pages.
+export type StorageEngine = "idb" | "btree";
 
 export interface IMsgParts {
   head: IMessageHead;
@@ -194,6 +194,8 @@ export type ReconcileResult = ReconcileReport & {
   missingLocal: number;
   /** Local archive msgs not seen on host. */
   missingHost: number;
+  /** Heads opened on the host. The caller notes these and omits them. */
+  known: Hash[];
 };
 
 // What to index msgs on?
@@ -371,13 +373,14 @@ export async function toStoredMessage(
   hash: Hash,
   data: IStoredMessageData,
   crypto: ICrypto,
-  opts?: { body?: boolean },
+  opts?: { body?: boolean; len?: number },
 ): Promise<IStoredMessage> {
   // Default include body (get/last/list). Pass body: false to skip payload/hsh.
   const includeBody = opts?.body !== false;
   const apld = apldFromStored(data.apld);
   const raw = data.body;
-  const len = raw?.length ?? 0;
+  // len is the stored size when the body was not passed in.
+  const len = raw?.length ?? opts?.len ?? 0;
   let hsh: Uint8Array | undefined;
   if (includeBody && raw && len > 0) {
     hsh = await crypto.blake3(raw);
@@ -403,8 +406,10 @@ export async function toStoredMessage(
 }
 export interface IMessageStore {
   add: (messages: IStorableMessage[]) => Promise<Status[]>;
-  get: (key: Hash) => Promise<IStoredMessage | undefined>;
-  has: (key: Hash) => Promise<boolean>;
+  /** Stored rows for these keys, in order. A missing key is undefined. */
+  get: (keys: readonly Hash[]) => Promise<(IStoredMessage | undefined)[]>;
+  /** Which keys are stored, in the same order. Does not read bodies. */
+  has: (keys: readonly Hash[]) => Promise<boolean[]>;
   del: (keys: Iterable<Hash>) => Promise<void>;
   /**
    * List archive rows. Filter with `apld` (e.g. {@link APLD_ERROR}).
@@ -435,9 +440,10 @@ export interface IStore<Handle extends HostHandle> {
   messages: IMessageStore;
   /**
    * Open the protocol database for `label`.
+   * A sealed store derives page ciphers from `enclave`.
    * A store with one database returns Success.
    */
-  bind(label: string): Promise<Status>;
+  bind(label: string, enclave?: Enclave): Promise<Status>;
   /**
    * Clear protocol tables (hosts, queues, messages). Does not call account.wipe.
    */
@@ -454,6 +460,9 @@ export interface IStateEmitter<T> {
 export interface IClient<Handle extends HostHandle> {
   /** Install session enclave (master seed stays inside enclave). */
   setSeed(enclave: Enclave, opts?: SetSeedOpts): Promise<Status>;
+
+  /** Points apply and refresh at state. Set it once the ent database is open. */
+  attachState(state: IStateManager): void;
 
   link(host: IHostConnectionInfo<Handle>, connect?: boolean): Promise<void>;
   unlink(label: string): Promise<void>;

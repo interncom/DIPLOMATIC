@@ -1,15 +1,11 @@
+// IndexedDB protocol store. One object-store database, opened once.
+
 import { Status } from "../../shared/consts";
 import { ICrypto } from "../../shared/types";
 import { err, ok, type ValStat } from "../../shared/valstat";
-import {
-  IAccountStore,
-  IDownloadQueue,
-  IHostStore,
-  IMessageStore,
-  IStore,
-  IUploadQueue,
-} from "../../types";
-import type { IRealmStore } from "../realm";
+import { IAccountStore, IStore } from "../../types";
+import { dummyTables, installTables, type Tables } from "../dummy";
+import { persistBestEffort } from "../persist";
 import { IDBAccountStore } from "./account";
 import { IDBDownloadQueue } from "./dnlds";
 import { IDBHostStore } from "./hosts";
@@ -17,6 +13,7 @@ import { openDataDB, openMetaDB } from "./migrate";
 import { IDBMessageStore } from "./msgs";
 import { IDBRealmStore } from "./realms";
 import { IDBUploadQueue } from "./uplds";
+
 export const ACCOUNTS_TABLE = "accounts";
 export const HOSTS_TABLE = "hosts";
 /** Host-realm cursors. Key is host, realm label, realm index. */
@@ -34,15 +31,7 @@ export const MESSAGES_APLD_INDEX = "apld";
 export const MESSAGES_RLM_INDEX = "rlm";
 export const REALMS_TABLE = "realms";
 
-type Tables = {
-  realms: IRealmStore;
-  hosts: IHostStore<URL>;
-  uploads: IUploadQueue;
-  downloads: IDownloadQueue;
-  messages: IMessageStore;
-};
-
-// Protocol stores for one open data database.
+// openTables is the protocol stores on one IndexedDB database.
 function openTables(db: IDBDatabase, crypto: ICrypto): Tables {
   return {
     realms: new IDBRealmStore(db),
@@ -53,101 +42,13 @@ function openTables(db: IDBDatabase, crypto: ICrypto): Tables {
   };
 }
 
-// Protocol stores before a data database is open. Reads are empty.
-function idleTables(): Tables {
-  return {
-    realms: {
-      async list() {
-        return [];
-      },
-      async get() {
-        return undefined;
-      },
-      async put() {
-        return Status.NotFound;
-      },
-      async wipe() {},
-    },
-    hosts: {
-      async add() {
-        return false;
-      },
-      async get() {
-        return undefined;
-      },
-      async del() {},
-      async set() {
-        return Status.NotFound;
-      },
-      async list() {
-        return [];
-      },
-      async wipe() {},
-      async touch() {},
-      async recordSeqs() {},
-      async hasSeqs() {
-        return false;
-      },
-    },
-    uploads: {
-      async enq() {},
-      async deq() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async wipe() {},
-    },
-    downloads: {
-      async enq() {},
-      async deq() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async wipe() {},
-    },
-    messages: {
-      async add(rows) {
-        return rows.map(() => Status.DatabaseError);
-      },
-      async get() {
-        return undefined;
-      },
-      async has() {
-        return false;
-      },
-      async del() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async listKeys() {
-        return [];
-      },
-      async last() {
-        return undefined;
-      },
-      async markApplied() {},
-      async markFailed() {},
-      async wipe() {},
-    },
-  };
-}
-
 export class IDBStore implements IStore<URL> {
   account: IAccountStore;
-  realms: IRealmStore;
-  hosts: IHostStore<URL>;
-  uploads: IUploadQueue;
-  downloads: IDownloadQueue;
-  messages: IMessageStore;
+  realms: Tables["realms"];
+  hosts: Tables["hosts"];
+  uploads: Tables["uploads"];
+  downloads: Tables["downloads"];
+  messages: Tables["messages"];
   #db: IDBDatabase | undefined;
   #crypto: ICrypto;
   #lookup: ((label: string) => Promise<string | undefined>) | undefined;
@@ -161,58 +62,36 @@ export class IDBStore implements IStore<URL> {
     this.account = account;
     this.#crypto = crypto;
     this.#lookup = lookup;
-    const idle = idleTables();
-    this.realms = idle.realms;
-    this.hosts = idle.hosts;
-    this.uploads = idle.uploads;
-    this.downloads = idle.downloads;
-    this.messages = idle.messages;
-    if (db !== undefined) this.#mount(db);
+    const dummy = dummyTables();
+    this.realms = dummy.realms;
+    this.hosts = dummy.hosts;
+    this.uploads = dummy.uploads;
+    this.downloads = dummy.downloads;
+    this.messages = dummy.messages;
+    if (db !== undefined) this.#openDb(db);
   }
 
-  // Points the protocol stores at `db` and closes the previous connection.
-  #mount(db: IDBDatabase) {
-    const prev = this.#db;
+  // openDb installs this store's one database.
+  #openDb(db: IDBDatabase) {
     this.#db = db;
     db.onversionchange = () => {
       if (this.#db !== db) return;
-      this.#drop();
+      this.close();
     };
-    this.#use(openTables(db, this.#crypto));
-    if (prev !== undefined && prev !== db) prev.close();
+    installTables(this, openTables(db, this.#crypto));
   }
 
-  // Closes the open data database and serves empty protocol stores.
-  #drop() {
-    const db = this.#db;
-    this.#db = undefined;
-    this.#use(idleTables());
-    if (db !== undefined) db.close();
-  }
-
-  // Installs one set of protocol stores.
-  #use(tables: Tables) {
-    this.realms = tables.realms;
-    this.hosts = tables.hosts;
-    this.uploads = tables.uploads;
-    this.downloads = tables.downloads;
-    this.messages = tables.messages;
-  }
-
-  // Opens this account's protocol database. A worker store is already open.
+  // bind opens this account's database once. A later call keeps that database.
   async bind(label: string): Promise<Status> {
-    if (this.#lookup === undefined) {
-      return this.#db === undefined ? Status.NotFound : Status.Success;
-    }
+    if (this.#db !== undefined) return Status.Success;
+    if (this.#lookup === undefined) return Status.NotFound;
     const data = await this.#lookup(label);
     if (data === undefined) return Status.NotFound;
-    if (this.#db !== undefined && this.#db.name === data) return Status.Success;
-    const db = await openDataDB(data);
-    this.#mount(db);
+    this.#openDb(await openDataDB(data));
     return Status.Success;
   }
 
-  // Data and ents names the worker should open. Does not open ents here.
+  // prepareWorker returns the data and ents names the worker should open.
   async prepareWorker(
     label: string,
   ): Promise<ValStat<{ data: string; ents: string }>> {
@@ -225,8 +104,12 @@ export class IDBStore implements IStore<URL> {
     return ok({ data, ents });
   }
 
+  // close releases the database and serves empty protocol stores.
   close() {
-    this.#drop();
+    const db = this.#db;
+    this.#db = undefined;
+    installTables(this, dummyTables());
+    if (db !== undefined) db.close();
   }
 
   /**
@@ -241,7 +124,7 @@ export class IDBStore implements IStore<URL> {
   }
 }
 
-// Opens the catalog and, when the default account already has one, its data.
+// openIDBStore opens the object-store catalog and, when present, its data.
 export async function openIDBStore(crypto: ICrypto) {
   await persistBestEffort();
   const meta = await openMetaDB();
@@ -257,33 +140,20 @@ export async function openIDBStore(crypto: ICrypto) {
   return store;
 }
 
-// Worker protocol database. The catalog stays on the main thread.
-export async function openBoundStore(
+// openBoundIDB opens one data database. The catalog stays on the main thread.
+export async function openBoundIDB(
   crypto: ICrypto,
   data: string,
 ): Promise<IDBStore> {
   const db = await openDataDB(data);
-  const account: IAccountStore = {
+  return new IDBStore(emptyAccount(), crypto, undefined, db);
+}
+
+function emptyAccount(): IAccountStore {
+  return {
     async save() {
       return err(Status.InvalidParam);
     },
     async wipe() {},
   };
-  return new IDBStore(account, crypto, undefined, db);
-}
-
-async function persistBestEffort() {
-  // persist() can be slow or unavailable in workers; never block worker ready.
-  if (typeof navigator !== "undefined" && navigator.storage?.persist) {
-    try {
-      await Promise.race([
-        navigator.storage.persist(),
-        new Promise<boolean>((resolve) => {
-          setTimeout(() => resolve(false), 2_000);
-        }),
-      ]);
-    } catch {
-      // Non-fatal: durable storage request is best-effort.
-    }
-  }
 }

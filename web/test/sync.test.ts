@@ -5,9 +5,7 @@ import { MockClock } from "../src/shared/clock";
 import { CallbackNotifier } from "../src/shared/lpc/pusher";
 import { DiplomaticLPCServer, LPCTransport } from "../src/shared/lpc/server";
 import { EncodedMessage } from "../src/shared/message";
-import memStorage, {
-  createMemoryStorage,
-} from "../src/shared/storage/memory";
+import memStorage, { createMemoryStorage } from "../src/shared/storage/memory";
 import { Enclave } from "../src/shared/crypto/enclave";
 import type {
   HostHandle,
@@ -18,6 +16,7 @@ import type {
 } from "../src/shared/types";
 import { MemoryStore } from "../src/stores/memory/store";
 import { Status } from "../src/shared/consts";
+import { APLD_PENDING } from "../src/types";
 import { err } from "../src/shared/valstat";
 
 const hostClock = new MockClock(new Date(0));
@@ -200,7 +199,8 @@ describe("multi-host", () => {
     const getBodies = storage.getBodies.bind(storage);
     return {
       down() {
-        storage.listHeads = () => Promise.resolve(err(Status.CommunicationError));
+        storage.listHeads = () =>
+          Promise.resolve(err(Status.CommunicationError));
         storage.setBags = () => Promise.resolve(err(Status.CommunicationError));
         storage.getBodies = () =>
           Promise.resolve(err(Status.CommunicationError));
@@ -341,6 +341,48 @@ describe("multi-host", () => {
     expect(msgs[0]?.body).toEqual(new Uint8Array([7]));
   });
 
+  test("one sync copies each host's messages onto the others", async () => {
+    const seed = await libsodiumCrypto.gen256BitSecureRandomSeed();
+    const { store1, store2, info1, info2, open } = await setup(seed);
+
+    // [1] lives only on h1. [2] lives only on h2.
+    const { client: a } = await open();
+    await a.link(info1, false);
+    await a.connect(false);
+    await a.insertRaw(new Uint8Array([1]));
+    expect(await a.sync()).toBe(Status.Success);
+
+    const { client: b } = await open();
+    await b.link(info2, false);
+    await b.connect(false);
+    await b.insertRaw(new Uint8Array([2]));
+    expect(await b.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(1);
+    expect(numBags(store2)).toBe(1);
+
+    // h1 is first. Its push runs before h2 is pulled.
+    const { client: c } = await open();
+    await c.link(info1, false);
+    await c.link(info2, false);
+    await c.connect(false);
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(2);
+
+    // A second pass must not seal another bag of the same message.
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(2);
+
+    const { store: storeD, client: d } = await open();
+    await d.link(info1, false);
+    await d.connect(false);
+    expect(await d.sync()).toBe(Status.Success);
+    const bodies = (await storeD.messages.list()).map((m) => m.body);
+    bodies.sort((x, y) => (x?.[0] ?? 0) - (y?.[0] ?? 0));
+    expect(bodies).toEqual([new Uint8Array([1]), new Uint8Array([2])]);
+  });
+
   test("linking a host peeks before queueing the archive", async () => {
     const seed = await libsodiumCrypto.gen256BitSecureRandomSeed();
     const { store2, info1, info2, open } = await setup(seed);
@@ -405,6 +447,54 @@ describe("multi-host", () => {
     expect(await a.sync()).toBe(Status.Success);
     expect(numBags(store2)).toBe(2);
     expect(await storeA.uploads.list("h2")).toEqual([]);
+  });
+
+  test("linking a host does not push pending msgs it already has", async () => {
+    const seed = await libsodiumCrypto.gen256BitSecureRandomSeed();
+    const { store1, store2, info1, info2, open } = await setup(seed);
+    const { store: storeA, client: a } = await open();
+    await a.link(info1, false);
+    await a.connect(false);
+    await a.insertRaw(new Uint8Array([3]));
+    expect(await a.sync()).toBe(Status.Success);
+
+    // Copy only [3] onto h2. [4] stays local to h1.
+    const { client: c } = await open();
+    await c.link(info1, false);
+    await c.link(info2, false);
+    await c.connect(false);
+    expect(await c.sync()).toBe(Status.Success);
+    expect(numBags(store2)).toBe(1);
+
+    await a.insertRaw(new Uint8Array([4]));
+    expect(await a.sync()).toBe(Status.Success);
+    expect(numBags(store1)).toBe(2);
+    expect(numBags(store2)).toBe(1);
+
+    // Pending archive, as the page leaves for the worker. No scheduled sync.
+    const { store: storeB, client: b } = await open(() => {});
+    const pending = [];
+    for (const row of await storeA.messages.list()) {
+      pending.push({
+        key: row.hash,
+        data: {
+          eid: row.head.eid,
+          body: row.body,
+          apld: APLD_PENDING,
+        },
+      });
+    }
+    await storeB.messages.add(pending);
+    expect(await storeB.messages.count(APLD_PENDING)).toBe(2);
+
+    await b.link(info2);
+    // Reconcile itself queues only the head h2 lacks.
+    expect(await storeB.uploads.list("h2")).toHaveLength(1);
+
+    expect(await b.sync()).toBe(Status.Success);
+    // Drain must not reseal [3]. h2 gains only [4].
+    expect(numBags(store2)).toBe(2);
+    expect(await storeB.uploads.list("h2")).toEqual([]);
   });
 
   test("a notif for a local message drops that host's upload", async () => {

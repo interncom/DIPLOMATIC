@@ -1,17 +1,17 @@
 // A stand-in seal proves every at-rest page passes through PageSeal.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { putU32, readU32 } from "../../shared/blockpile/btree/bytes.ts";
+import { putU32, readU32 } from "../../shared/storage/btree/bytes.ts";
 import {
   type PageSeal,
   plainSeal,
-} from "../../shared/blockpile/btree/pageseal.ts";
+} from "../../shared/storage/btree/pageseal.ts";
 import {
   pageBytes,
   type PageIO,
   pageMagic,
   Pager,
-} from "../../shared/blockpile/btree/pager.ts";
+} from "../../shared/storage/btree/pager.ts";
 import { Status } from "../../shared/consts.ts";
 import { err, ok, type ValStat } from "../../shared/valstat.ts";
 

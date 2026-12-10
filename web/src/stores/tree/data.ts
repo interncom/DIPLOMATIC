@@ -1,28 +1,28 @@
 // Protocol tables for one account. Each pager is an object store in data-<acct>-tree.
 
 import { bytesEqual } from "../../shared/binary";
-import { fileGenOff } from "../../shared/blockpile/btree/btreefile";
+import { fileGenOff } from "../../shared/storage/btree/btreefile";
 import { Decoder } from "../../shared/codec";
 import { eidCodec, makeEID } from "../../shared/codecs/eid";
 import type { IKDM } from "../../shared/codecs/kdm";
-import { Dnlds } from "../../shared/blockpile/dbs/dnlds";
-import type { DnRow } from "../../shared/blockpile/dbs/dnrow";
-import { Hosts } from "../../shared/blockpile/dbs/hosts";
-import type { HostRow } from "../../shared/blockpile/dbs/hostrow";
-import { msgGenOff } from "../../shared/blockpile/dbs/msgs";
-import { Msgs } from "../../shared/blockpile/dbs/msgs";
+import { Dnlds } from "../../shared/storage/dbs/dnlds";
+import type { DnRow } from "../../shared/storage/dbs/dnrow";
+import { Hosts } from "../../shared/storage/dbs/hosts";
+import type { HostRow } from "../../shared/storage/dbs/hostrow";
+import { msgGenOff } from "../../shared/storage/dbs/msgs";
+import { Msgs } from "../../shared/storage/dbs/msgs";
 import {
   apldApplied,
   apldError,
   type MsgHit,
   type MsgRow,
-} from "../../shared/blockpile/dbs/msgrow";
-import type { PageSeal } from "../../shared/blockpile/btree/pageseal";
-import { Realms } from "../../shared/blockpile/dbs/realms";
-import type { RealmRow } from "../../shared/blockpile/dbs/realmrow";
-import { Seqs } from "../../shared/blockpile/dbs/seqs";
-import type { SeqRow } from "../../shared/blockpile/dbs/tabkey";
-import { Uplds } from "../../shared/blockpile/dbs/uplds";
+} from "../../shared/storage/dbs/msgrow";
+import type { PageSeal } from "../../shared/storage/btree/pageseal";
+import { Realms } from "../../shared/storage/dbs/realms";
+import type { RealmRow } from "../../shared/storage/dbs/realmrow";
+import { Seqs } from "../../shared/storage/dbs/seqs";
+import type { SeqRow } from "../../shared/storage/dbs/tabkey";
+import { Uplds } from "../../shared/storage/dbs/uplds";
 import { hashBytes, Status } from "../../shared/consts";
 import { nullKDM } from "../../shared/crypto/derivation";
 import type {

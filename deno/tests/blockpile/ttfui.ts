@@ -2,9 +2,9 @@
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { Decoder } from "../../../shared/codec.ts";
-import { Ent } from "../../../shared/blockpile/dbs/ent.ts";
-import { plainSeal } from "../../../shared/blockpile/btree/pageseal.ts";
-import { Ents } from "../../../shared/blockpile/dbs/ents.ts";
+import { Ent } from "../../../shared/storage/dbs/ent.ts";
+import { plainSeal } from "../../../shared/storage/btree/pageseal.ts";
+import { Ents } from "../../../shared/storage/dbs/ents.ts";
 import { eidCodec, makeEID } from "../../../shared/codecs/eid.ts";
 import { Status } from "../../../shared/consts.ts";
 import { EntityID } from "../../../shared/types.ts";

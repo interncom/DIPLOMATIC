@@ -2,8 +2,8 @@
 
 `Ents` stores each ent as one `entRowCodec` record in a paged B+ tree, plus an
 eid index and type and tag order indexes. The four trees share one `Pager` file
-(`shared/blockpile/btree/pager.ts`, `btree/btree.ts`, `btree/btreenode.ts`). The
-ent store is `shared/blockpile/dbs/ents.ts`. A point read and a top-N read both
+(`shared/storage/btree/pager.ts`, `btree/btree.ts`, `btree/btreenode.ts`). The
+ent store is `shared/storage/dbs/ents.ts`. A point read and a top-N read both
 return the whole ent, so the row value is the record and the order indexes store
 no ent bytes.
 

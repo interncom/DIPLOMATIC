@@ -2,8 +2,8 @@
 
 import { randomBytes } from "@noble/ciphers/webcrypto";
 import { xsalsa20poly1305 } from "@noble/ciphers/salsa";
-import { overflowMax } from "../blockpile/btree/overflow.ts";
-import { pageBytes } from "../blockpile/btree/pager.ts";
+import { overflowMax } from "../storage/btree/overflow.ts";
+import { pageBytes } from "../storage/btree/pager.ts";
 import { Status } from "../consts.ts";
 import { err, ok, type ValStat } from "../valstat.ts";
 

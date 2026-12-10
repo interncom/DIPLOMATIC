@@ -1,10 +1,10 @@
 // A message walk waits for a page when it needs it and drops that page when it moves on.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { Msgs } from "../../shared/blockpile/dbs/msgs.ts";
-import { type MsgRow } from "../../shared/blockpile/dbs/msgrow.ts";
-import { pageBytes, type PageIO } from "../../shared/blockpile/btree/pager.ts";
-import { plainSeal } from "../../shared/blockpile/btree/pageseal.ts";
+import { Msgs } from "../../shared/storage/dbs/msgs.ts";
+import { type MsgRow } from "../../shared/storage/dbs/msgrow.ts";
+import { pageBytes, type PageIO } from "../../shared/storage/btree/pager.ts";
+import { plainSeal } from "../../shared/storage/btree/pageseal.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, type ValStat } from "../../shared/valstat.ts";
 

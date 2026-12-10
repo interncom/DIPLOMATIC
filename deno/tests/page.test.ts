@@ -2,21 +2,21 @@
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { bytesEqual } from "../../shared/binary.ts";
-import { Btree } from "../../shared/blockpile/btree/btree.ts";
-import { Ents } from "../../shared/blockpile/dbs/ents.ts";
+import { Btree } from "../../shared/storage/btree/btree.ts";
+import { Ents } from "../../shared/storage/dbs/ents.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
-import { readU32 } from "../../shared/blockpile/btree/bytes.ts";
+import { readU32 } from "../../shared/storage/btree/bytes.ts";
 import {
   type PageSeal,
   plainSeal,
-} from "../../shared/blockpile/btree/pageseal.ts";
+} from "../../shared/storage/btree/pageseal.ts";
 import {
   pageBytes,
   type PageIO,
   pageMagic,
   Pager,
-} from "../../shared/blockpile/btree/pager.ts";
-import { spillPut, spillTake } from "../../shared/blockpile/btree/spill.ts";
+} from "../../shared/storage/btree/pager.ts";
+import { spillPut, spillTake } from "../../shared/storage/btree/spill.ts";
 import { Status } from "../../shared/consts.ts";
 import { Enclave } from "../../shared/crypto/enclave.ts";
 import { pagePlain } from "../../shared/crypto/page.ts";

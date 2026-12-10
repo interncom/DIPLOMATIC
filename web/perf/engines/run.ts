@@ -7,7 +7,7 @@ import { bytesEqual } from "../../src/shared/binary";
 import {
   type PageSeal,
   plainSeal,
-} from "../../src/shared/blockpile/btree/pageseal";
+} from "../../src/shared/storage/btree/pageseal";
 import { makeEID } from "../../src/shared/codecs/eid";
 import { openPage, pagePlain, sealPage } from "../../src/shared/crypto/page";
 import { hashBytes, Status } from "../../src/shared/consts";

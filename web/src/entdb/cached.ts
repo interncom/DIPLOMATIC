@@ -71,7 +71,7 @@ import { treeEntsName } from "../stores/idb/names";
 import { treeEntsFor } from "../stores/tree/acct";
 import { EntDBMemory } from "./memory";
 import { openEntIDB } from "./idb";
-import type { PageSeal } from "../shared/blockpile/btree/pageseal";
+import type { PageSeal } from "../shared/storage/btree/pageseal";
 import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
 

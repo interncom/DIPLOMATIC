@@ -3,8 +3,8 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { bytesEqual } from "../../shared/binary.ts";
 import { makeEID } from "../../shared/codecs/eid.ts";
-import { readU16, readU32 } from "../../shared/blockpile/btree/bytes.ts";
-import { Btree } from "../../shared/blockpile/btree/btree.ts";
+import { readU16, readU32 } from "../../shared/storage/btree/bytes.ts";
+import { Btree } from "../../shared/storage/btree/btree.ts";
 import {
   childAt,
   cmp,
@@ -15,14 +15,10 @@ import {
   prevOf,
   sideOf,
   valAt,
-} from "../../shared/blockpile/btree/btreenode.ts";
-import {
-  pageBytes,
-  PageIO,
-  Pager,
-} from "../../shared/blockpile/btree/pager.ts";
-import { plainSeal } from "../../shared/blockpile/btree/pageseal.ts";
-import { Ents, metaGenOff } from "../../shared/blockpile/dbs/ents.ts";
+} from "../../shared/storage/btree/btreenode.ts";
+import { pageBytes, PageIO, Pager } from "../../shared/storage/btree/pager.ts";
+import { plainSeal } from "../../shared/storage/btree/pageseal.ts";
+import { Ents, metaGenOff } from "../../shared/storage/dbs/ents.ts";
 import { Status } from "../../shared/consts.ts";
 import { EntityID } from "../../shared/types.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";

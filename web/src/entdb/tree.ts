@@ -1,16 +1,16 @@
 // TreeEntDB is IEntDB over an Ents. A walk reads the pages it needs.
 
 import { bytesEqual } from "../shared/binary";
-import { readU32 } from "../shared/blockpile/btree/bytes.ts";
-import { type Ent } from "../shared/blockpile/dbs/ent.ts";
+import { readU32 } from "../shared/storage/btree/bytes.ts";
+import { type Ent } from "../shared/storage/dbs/ent.ts";
 import {
   pageBytes,
   pageHead,
   type PageIO,
   pageMagic,
-} from "../shared/blockpile/btree/pager.ts";
-import type { PageSeal } from "../shared/blockpile/btree/pageseal.ts";
-import { Ents, metaGenOff } from "../shared/blockpile/dbs/ents.ts";
+} from "../shared/storage/btree/pager.ts";
+import type { PageSeal } from "../shared/storage/btree/pageseal.ts";
+import { Ents, metaGenOff } from "../shared/storage/dbs/ents.ts";
 import { type IEntRecord } from "../shared/codecs/ent.ts";
 import { checksumEntRevs } from "../shared/checksum";
 import { Status } from "../shared/consts";

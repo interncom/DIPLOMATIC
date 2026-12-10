@@ -6,8 +6,8 @@ import {
   type AcctRow,
   type Ring,
   type RingEntry,
-} from "../../shared/blockpile/dbs/accounts";
-import { plainSeal } from "../../shared/blockpile/btree/pageseal";
+} from "../../shared/storage/dbs/accounts";
+import { plainSeal } from "../../shared/storage/btree/pageseal";
 import { Status } from "../../shared/consts";
 import crypto from "../../crypto";
 import { asChildKey, Purpose } from "../../shared/crypto/derivation";

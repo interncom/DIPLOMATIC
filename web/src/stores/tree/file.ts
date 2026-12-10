@@ -1,13 +1,13 @@
 // A pager image kept in one IndexedDB object store.
 
-import { readU32 } from "../../shared/blockpile/btree/bytes";
+import { readU32 } from "../../shared/storage/btree/bytes";
 import {
   pageBytes,
   pageHead,
   type PageIO,
   pageMagic,
-} from "../../shared/blockpile/btree/pager";
-import type { PageSeal } from "../../shared/blockpile/btree/pageseal";
+} from "../../shared/storage/btree/pager";
+import type { PageSeal } from "../../shared/storage/btree/pageseal";
 import { Status } from "../../shared/consts";
 import { err, ok, type ValStat } from "../../shared/valstat";
 

@@ -9,7 +9,7 @@ import {
   readBE,
   readU16,
   readU32,
-} from "../../shared/blockpile/btree/bytes.ts";
+} from "../../shared/storage/btree/bytes.ts";
 
 Deno.test("little-endian and big-endian integers round-trip", () => {
   const buf = new Uint8Array(16);

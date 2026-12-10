@@ -1,27 +1,27 @@
 // Protocol tables and the account catalog round-trip through a pager.
 
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { Accounts, type AcctRow } from "../../shared/blockpile/dbs/accounts.ts";
-import { type PageIO } from "../../shared/blockpile/btree/pager.ts";
+import { Accounts, type AcctRow } from "../../shared/storage/dbs/accounts.ts";
+import { type PageIO } from "../../shared/storage/btree/pager.ts";
 import {
   type PageSeal,
   plainSeal,
-} from "../../shared/blockpile/btree/pageseal.ts";
-import { Dnlds } from "../../shared/blockpile/dbs/dnlds.ts";
-import { type DnRow } from "../../shared/blockpile/dbs/dnrow.ts";
-import { Hosts } from "../../shared/blockpile/dbs/hosts.ts";
-import { type HostRow } from "../../shared/blockpile/dbs/hostrow.ts";
-import { Msgs } from "../../shared/blockpile/dbs/msgs.ts";
+} from "../../shared/storage/btree/pageseal.ts";
+import { Dnlds } from "../../shared/storage/dbs/dnlds.ts";
+import { type DnRow } from "../../shared/storage/dbs/dnrow.ts";
+import { Hosts } from "../../shared/storage/dbs/hosts.ts";
+import { type HostRow } from "../../shared/storage/dbs/hostrow.ts";
+import { Msgs } from "../../shared/storage/dbs/msgs.ts";
 import {
   apldApplied,
   apldError,
   apldPending,
   type MsgRow,
-} from "../../shared/blockpile/dbs/msgrow.ts";
-import { Realms } from "../../shared/blockpile/dbs/realms.ts";
-import { Seqs } from "../../shared/blockpile/dbs/seqs.ts";
-import { Uplds } from "../../shared/blockpile/dbs/uplds.ts";
-import { Ents } from "../../shared/blockpile/dbs/ents.ts";
+} from "../../shared/storage/dbs/msgrow.ts";
+import { Realms } from "../../shared/storage/dbs/realms.ts";
+import { Seqs } from "../../shared/storage/dbs/seqs.ts";
+import { Uplds } from "../../shared/storage/dbs/uplds.ts";
+import { Ents } from "../../shared/storage/dbs/ents.ts";
 import { hashBytes, Status } from "../../shared/consts.ts";
 import { err, ok, ValStat } from "../../shared/valstat.ts";
 

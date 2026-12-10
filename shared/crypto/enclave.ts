@@ -43,7 +43,7 @@ import type { BundleHost } from "../codecs/bundleHost.ts";
 import type { IKDM } from "../codecs/kdm.ts";
 import type { MasterSeed, SealedMasterKey } from "../seed.ts";
 import type { ValStat } from "../valstat.ts";
-import type { PageSeal } from "../blockpile/btree/pageseal.ts";
+import type { PageSeal } from "../storage/btree/pageseal.ts";
 import type { PDK } from "./derivation.ts";
 import type { DHKEReq, DHKEResp } from "./pairing.ts";
 import type {

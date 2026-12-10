@@ -6,6 +6,7 @@ import { EncodedMessage } from "../src/shared/message";
 import type { IHostConnectionInfo, IStateManager } from "../src/shared/types";
 import { spawnDiplomaticSyncWorker } from "../src/shared/worker/spawn";
 import { MemoryStore } from "../src/stores/memory/store";
+import { APLD_PENDING } from "../src/types";
 import { WorkerClient } from "../src/worker/client";
 
 vi.mock("../src/shared/worker/spawn", async (importOriginal) => {
@@ -20,11 +21,10 @@ vi.mock("../src/shared/worker/spawn", async (importOriginal) => {
 });
 
 /**
- * Worker that answers RPC but never posts unsolicited xferState.
- * Models offline: sync may be requested, but queue updates only come from
- * main-thread local apply — which is the path under test.
+ * Worker that acks RPC and, on drain, queues pending heads then posts xferState.
+ * Models offline: no network sync. The drain still publishes the upload count.
  */
-function mockWorkerRpcOnly(): Worker {
+function mockWorkerRpcOnly(store: MemoryStore<URL>): Worker {
   const w: {
     postMessage: (data: unknown) => void;
     terminate: ReturnType<typeof vi.fn>;
@@ -56,7 +56,7 @@ function mockWorkerRpcOnly(): Worker {
           return;
         }
         if (op === "getXferState") {
-          // Stale worker snapshot (offline / events dropped): still 0.
+          // Poll stays stale. The count arrives on the drain xferState event.
           handler({
             data: {
               kind: "reply",
@@ -66,6 +66,10 @@ function mockWorkerRpcOnly(): Worker {
                 numUploads: 0,
                 numDownloads: 0,
                 progress: { phase: "idle" } } } } as MessageEvent<unknown>);
+          return;
+        }
+        if (op === "drain") {
+          void drainPending(id);
           return;
         }
         // link / setSeed / sync / etc. — ack without posting xferState
@@ -80,6 +84,32 @@ function mockWorkerRpcOnly(): Worker {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
     dispatchEvent: () => true };
+
+  // drainPending queues pending heads, then posts xferState, as the worker drain does.
+  async function drainPending(id: number) {
+    const handler = w.onmessage;
+    if (!handler) return;
+
+    // Queue each pending head on every linked host.
+    const pending = await store.messages.list({ apld: APLD_PENDING });
+    const hashes = pending.map((row) => row.hash);
+    for (const host of await store.hosts.list()) {
+      await store.uploads.enq(host.label, hashes);
+    }
+    const numUploads = await store.uploads.count();
+
+    // Publish the count. A disconnected worker posts this without a sync.
+    handler({
+      data: {
+        kind: "xferState",
+        state: {
+          numUploads,
+          numDownloads: 0,
+          progress: { phase: "idle" } } } } as MessageEvent<unknown>);
+    handler({
+      data: { kind: "reply", id, ok: true, result: Status.Success } } as MessageEvent<unknown>);
+  }
+
   return w as unknown as Worker;
 }
 
@@ -114,7 +144,7 @@ describe("WorkerClient xferState", () => {
     vi.restoreAllMocks();
   });
 
-  test("local offline write updates numUploads without worker xfer events", async () => {
+  test("local offline write updates numUploads from the worker drain", async () => {
     const store = new MemoryStore<URL>(libsodiumCrypto);
     const state: IStateManager = {
       async apply(msgs) {
@@ -128,7 +158,7 @@ describe("WorkerClient xferState", () => {
       on() {},
       off() {} };
 
-    const mock = mockWorkerRpcOnly();
+    const mock = mockWorkerRpcOnly(store);
     // Production setSeed uses Enclave.spawnSyncWorker (spawn+seed). Stub the
     // spawn helper so we keep the mock RPC worker without a real blob bundle.
     vi.mocked(spawnDiplomaticSyncWorker).mockReturnValue(mock);
@@ -158,21 +188,19 @@ describe("WorkerClient xferState", () => {
       const [, st] = await client.insertRaw(body);
       expect(st).toBe(Status.Success);
 
-      // Shared store has the upload immediately after local apply.
-      expect(await store.uploads.count()).toBe(1);
-
-      // Façade must surface it even though the worker never posted xferState
-      // (the offline / failed-peek case that previously left Sync UI at 0).
+      // Main leaves the msg pending. The worker drain queues it and posts xferState.
+      // getXferState stays 0, so the façade count is that event, not a poll.
       await waitFor(async () => {
         const xfer = await client.xferState.get();
-        return xfer.numUploads === 1;
+        return (await store.uploads.count()) === 1 &&
+          xfer.numUploads === 1 &&
+          heard > 0;
       });
-      expect(heard).toBeGreaterThan(0);
 
       const after = await client.xferState.get();
       expect(after.numUploads).toBe(1);
       expect(after.numDownloads).toBe(0);
-      // Local enqueue must not clobber worker progress channel defaults.
+      // The drain event carries counts only. Progress stays idle.
       expect(after.progress).toEqual({ phase: "idle" });
 
       unlisten();

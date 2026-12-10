@@ -93,6 +93,7 @@ import type { IRealm } from "./stores/realm";
 import { IDBAccountStore } from "./stores/idb/account";
 import { IDBStore, openIDBStore } from "./stores/idb/store";
 import { MemoryStore } from "./stores/memory/store";
+import { type BrowserStore, openStore } from "./stores/open";
 import { SingletonStateManager } from "./shared/singleton";
 import type {
   ApldState,
@@ -244,6 +245,7 @@ export {
   openDiplomaticClient,
   openEntDB,
   openIDBStore,
+  openStore,
   openTreeEntDB,
   type PageSeal,
   PasskeySeedStore,
@@ -276,6 +278,7 @@ export type {
   Applier,
   BagManager,
   BindPrior,
+  BrowserStore,
   BundleHost,
   CachedEntDBOptions,
   ChildKey,

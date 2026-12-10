@@ -32,7 +32,6 @@ import type {
 } from "../shared/types";
 import { err, ok, type ValStat } from "../shared/valstat";
 import { postToDiplomaticWorker } from "../shared/worker/spawn";
-import { IDBStore } from "../stores/idb/store";
 import { dipLog } from "../verbose";
 import type {
   ApldState,
@@ -47,6 +46,7 @@ import type {
   ReconcileOpts,
   ReconcileReport,
   SetSeedOpts,
+  StorageEngine,
   WipeOpts,
 } from "../types";
 import {
@@ -100,9 +100,23 @@ export type WorkerClientOptions = {
    * Use `0` in tests for immediate handoff (no timers).
    */
   syncDebounceMs?: number;
+  /** Storage mechanism. Default is `"btree"`. */
+  storage?: StorageEngine;
 };
 
 const logPrefix = "[DIPLOMATIC]";
+
+type NamedStore = IStore<URL> & {
+  prepareWorker(
+    label: string,
+  ): Promise<ValStat<{ data: string; ents: string }>>;
+};
+
+// namedStore is a protocol store that can name the worker's databases.
+function namedStore(store: IStore<URL>): store is NamedStore {
+  if (!("prepareWorker" in store)) return false;
+  return typeof store.prepareWorker === "function";
+}
 
 export class WorkerClient implements IClient<URL> {
   /** Set only by setSeed → Enclave.spawnSyncWorker. */
@@ -154,6 +168,7 @@ export class WorkerClient implements IClient<URL> {
     clock: IClock,
     syncDebounceMs: number,
     readyTimeoutMs: number,
+    private storage: StorageEngine,
   ) {
     this.state = state;
     this.store = store;
@@ -281,7 +296,14 @@ export class WorkerClient implements IClient<URL> {
     const clock = opts.clock ?? new Clock();
     const debounce = opts.syncDebounceMs ?? defaultSyncDebounceMs;
     const timeoutMs = opts.readyTimeoutMs ?? 15_000;
-    const client = new WorkerClient(state, store, clock, debounce, timeoutMs);
+    const client = new WorkerClient(
+      state,
+      store,
+      clock,
+      debounce,
+      timeoutMs,
+      opts.storage ?? "btree",
+    );
     await client.hydrateStateFromStore(store);
     return client;
   }
@@ -575,8 +597,9 @@ export class WorkerClient implements IClient<URL> {
     const label = this.local.selected()?.label ?? "";
     // spawnSyncWorker cannot name the databases. Bind is a follow-up post.
     let bound: { data: string; ents: string } | undefined;
-    if (this.store instanceof IDBStore) {
-      const [got, nst] = await this.store.prepareWorker(label);
+    if (namedStore(this.store)) {
+      const prep = this.store;
+      const [got, nst] = await prep.prepareWorker(label);
       if (nst !== Status.Success) return nst;
       bound = got;
     }
@@ -614,6 +637,7 @@ export class WorkerClient implements IClient<URL> {
             label,
             data: bound.data,
             ents: bound.ents,
+            storage: this.storage,
           });
         }
       } catch (e) {

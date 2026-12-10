@@ -24,6 +24,9 @@ import { ValStat } from "./shared/valstat";
 import { ICrypto } from "./shared/types";
 import { type IRealm, type IRealmStore, realmLabel } from "./stores/realm";
 
+// StorageEngine names the files. "idb" is object stores. "btree" seals pages.
+export type StorageEngine = "idb" | "btree";
+
 export interface IMsgParts {
   head: IMessageHead;
   body?: EncodedMessage;
@@ -437,7 +440,7 @@ export interface IStore<Handle extends HostHandle> {
   messages: IMessageStore;
   /**
    * Open the protocol database for `label`.
-   * An IDB store derives page ciphers from `enclave`.
+   * A sealed store derives page ciphers from `enclave`.
    * A store with one database returns Success.
    */
   bind(label: string, enclave?: Enclave): Promise<Status>;

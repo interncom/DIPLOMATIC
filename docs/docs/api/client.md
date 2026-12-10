@@ -9,13 +9,15 @@ import {
   openDiplomaticClient,
 } from "@interncom/diplomatic";
 
-const entDB = await openEntDB(); // cache + optimistic UI notify (default)
-// const entDB = await openEntDB({ optimistic: false }); // notify after durable
-// const entDB = await openEntDB({ cache: false }); // durable IDB only
-// const entDB = await openEntDB({ verbose: true }); // [dip] apply/list/persist timings
+const [entDB, st] = await openEntDB({ seal }); // sealed pages (default); st is the status
+// const [entDB, st] = await openEntDB({ seal, optimistic: false }); // notify after durable
+// const [entDB, st] = await openEntDB({ seal, cache: false }); // durable pages only
+// const [entDB, st] = await openEntDB({ seal, verbose: true }); // [dip] timings
+// const [entDB, st] = await openEntDB({ storage: "idb" }); // object stores
 const state = entStateManager(entDB);
 // worker: true → library spawns embedded sync Worker (only supported path)
 const { client, dispose } = await openDiplomaticClient({ state, worker: true });
+// openDiplomaticClient({ state, storage: "idb" }) — object-store catalog and protocol store
 // openDiplomaticClient({ state, worker: true, verbose: true }) — same traces
 // useClient({ worker: true, verbose: true }) — same
 ```

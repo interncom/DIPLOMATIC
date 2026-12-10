@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { openEntDB } from "../entdb/cached";
+import { openEntDB, type OpenEntDBOptions } from "../entdb/cached";
 import { entStateManager } from "../entdb/entdb";
 import { openDiplomaticClient } from "../openClient";
 import { Clock, IClock } from "../shared/clock";
@@ -12,6 +12,7 @@ import type {
   IDiplomaticClientState,
   IDiplomaticClientXferState,
   IStore,
+  StorageEngine,
 } from "../types";
 
 export function useClientState(
@@ -121,6 +122,11 @@ type UseClientBase = {
    * {@link openDiplomaticClient}.
    */
   verbose?: boolean;
+  /**
+   * Storage files for ents, the catalog, and the protocol store.
+   * Default is `"btree"`. Nothing is copied.
+   */
+  storage?: StorageEngine;
 };
 
 /**
@@ -154,6 +160,7 @@ export type UseClientOptions = UseClientWorkerOptions | UseClientMainOptions;
 export function useClient(opts: UseClientOptions = {}) {
   const clock = opts.clock ?? new Clock();
   const { seed, host, readyTimeoutMs, optimistic, verbose } = opts;
+  const storage = opts.storage ?? "btree";
   const useWorker = opts.worker === true;
   const store = "store" in opts ? opts.store : undefined;
 
@@ -175,16 +182,38 @@ export function useClient(opts: UseClientOptions = {}) {
       let entDB: IEntDB | undefined;
       let entMgr: IStateManager = nullStateManager;
       if (seed !== undefined) {
-        const [seal, pst] = await seed.pageSeal("ents");
-        if (pst !== Status.Success || seal === undefined) {
-          throw new Error(`pageSeal ${Status[pst]}`);
+        const entOpts = { optimistic, verbose, persist: !useWorker };
+
+        // "idb" takes no seal. The default ("btree") derives one.
+        let entOpen: OpenEntDBOptions;
+        if (storage === "idb") {
+          entOpen = { ...entOpts, storage: "idb" };
+        } else {
+          const [seal, pst] = await seed.pageSeal("ents");
+          if (pst !== Status.Success) {
+            if (!cancelled) {
+              setDiplomaticState({
+                stateMgr: nullStateManager,
+                error: new Error(`pageSeal ${Status[pst]}`),
+              });
+            }
+            return;
+          }
+          entOpen = { ...entOpts, storage: "btree", seal };
         }
-        entDB = await openEntDB({
-          seal,
-          optimistic,
-          verbose,
-          persist: !useWorker,
-        });
+        const [opened, est] = await openEntDB(entOpen);
+        if (est !== Status.Success) {
+          if (!cancelled) {
+            setDiplomaticState({
+              stateMgr: nullStateManager,
+              error: new Error(
+                `[DIPLOMATIC] ents open failed (${Status[est]})`,
+              ),
+            });
+          }
+          return;
+        }
+        entDB = opened;
         if (cancelled) return;
         entMgr = entStateManager(entDB);
       }
@@ -197,6 +226,7 @@ export function useClient(opts: UseClientOptions = {}) {
           worker: true,
           readyTimeoutMs,
           verbose,
+          storage,
         })
         : await openDiplomaticClient({
           state: entMgr,
@@ -204,6 +234,7 @@ export function useClient(opts: UseClientOptions = {}) {
           store,
           readyTimeoutMs,
           verbose,
+          storage,
         });
       if (cancelled) {
         opened.dispose();
@@ -263,6 +294,7 @@ export function useClient(opts: UseClientOptions = {}) {
     readyTimeoutMs,
     optimistic,
     verbose,
+    storage,
   ]);
 
   return diplomaticState;

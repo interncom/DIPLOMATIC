@@ -1,37 +1,18 @@
+// IndexedDB protocol store. One object-store database, opened once.
+
 import { Status } from "../../shared/consts";
-import type { Enclave } from "../../shared/crypto/enclave";
 import { ICrypto } from "../../shared/types";
 import { err, ok, type ValStat } from "../../shared/valstat";
-import {
-  IAccountStore,
-  IDownloadQueue,
-  IHostStore,
-  IMessageStore,
-  IStore,
-  IUploadQueue,
-} from "../../types";
-import type { IRealmStore } from "../realm";
-import { openTreeAccount } from "../tree/acct";
-import { DataTree, openDataTree, type PagerSeals } from "../tree/data";
+import { IAccountStore, IStore } from "../../types";
+import { dummyTables, installTables, type Tables } from "../dummy";
+import { persistBestEffort } from "../persist";
 import { IDBAccountStore } from "./account";
-import { treeDataName } from "./names";
-
-// protocolSeals derives one cipher per protocol pager. The catalog is separate.
-async function protocolSeals(enclave: Enclave): Promise<ValStat<PagerSeals>> {
-  const [msgs, mst] = await enclave.pageSeal("msgs");
-  if (mst !== Status.Success) return err(mst);
-  const [hosts, hst] = await enclave.pageSeal("hosts");
-  if (hst !== Status.Success) return err(hst);
-  const [seqs, qst] = await enclave.pageSeal("seqs");
-  if (qst !== Status.Success) return err(qst);
-  const [uplds, ust] = await enclave.pageSeal("uplds");
-  if (ust !== Status.Success) return err(ust);
-  const [dnlds, dst] = await enclave.pageSeal("dnlds");
-  if (dst !== Status.Success) return err(dst);
-  const [realms, rst] = await enclave.pageSeal("realms");
-  if (rst !== Status.Success) return err(rst);
-  return ok({ msgs, hosts, seqs, uplds, dnlds, realms });
-}
+import { IDBDownloadQueue } from "./dnlds";
+import { IDBHostStore } from "./hosts";
+import { openDataDB, openMetaDB } from "./migrate";
+import { IDBMessageStore } from "./msgs";
+import { IDBRealmStore } from "./realms";
+import { IDBUploadQueue } from "./uplds";
 
 export const ACCOUNTS_TABLE = "accounts";
 export const HOSTS_TABLE = "hosts";
@@ -50,121 +31,25 @@ export const MESSAGES_APLD_INDEX = "apld";
 export const MESSAGES_RLM_INDEX = "rlm";
 export const REALMS_TABLE = "realms";
 
-type Tables = {
-  realms: IRealmStore;
-  hosts: IHostStore<URL>;
-  uploads: IUploadQueue;
-  downloads: IDownloadQueue;
-  messages: IMessageStore;
-};
-
-// treeTables is the protocol stores on one data-tree.
-function treeTables(tree: DataTree): Tables {
+// openTables is the protocol stores on one IndexedDB database.
+function openTables(db: IDBDatabase, crypto: ICrypto): Tables {
   return {
-    realms: tree.realms,
-    hosts: tree.hosts,
-    uploads: tree.uploads,
-    downloads: tree.downloads,
-    messages: tree.messages,
-  };
-}
-
-// Protocol stores before a data database is open. Reads are empty.
-function idleTables(): Tables {
-  return {
-    realms: {
-      async list() {
-        return [];
-      },
-      async get() {
-        return undefined;
-      },
-      async put() {
-        return Status.NotFound;
-      },
-      async wipe() {},
-    },
-    hosts: {
-      async add() {
-        return false;
-      },
-      async get() {
-        return undefined;
-      },
-      async del() {},
-      async set() {
-        return Status.NotFound;
-      },
-      async list() {
-        return [];
-      },
-      async wipe() {},
-      async touch() {},
-      async recordSeqs() {},
-      async hasSeqs() {
-        return false;
-      },
-    },
-    uploads: {
-      async enq() {},
-      async deq() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async wipe() {},
-    },
-    downloads: {
-      async enq() {},
-      async deq() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async wipe() {},
-    },
-    messages: {
-      async add(rows) {
-        return rows.map(() => Status.DatabaseError);
-      },
-      async get(keys) {
-        return keys.map(() => undefined);
-      },
-      async has(keys) {
-        return keys.map(() => false);
-      },
-      async del() {},
-      async list() {
-        return [];
-      },
-      async count() {
-        return 0;
-      },
-      async listKeys() {
-        return [];
-      },
-      async last() {
-        return undefined;
-      },
-      async markApplied() {},
-      async markFailed() {},
-      async wipe() {},
-    },
+    realms: new IDBRealmStore(db),
+    hosts: new IDBHostStore(db),
+    uploads: new IDBUploadQueue(db),
+    downloads: new IDBDownloadQueue(db),
+    messages: new IDBMessageStore(db, crypto),
   };
 }
 
 export class IDBStore implements IStore<URL> {
   account: IAccountStore;
-  realms: IRealmStore;
-  hosts: IHostStore<URL>;
-  uploads: IUploadQueue;
-  downloads: IDownloadQueue;
-  messages: IMessageStore;
-  #tree: DataTree | undefined;
+  realms: Tables["realms"];
+  hosts: Tables["hosts"];
+  uploads: Tables["uploads"];
+  downloads: Tables["downloads"];
+  messages: Tables["messages"];
+  #db: IDBDatabase | undefined;
   #crypto: ICrypto;
   #lookup: ((label: string) => Promise<string | undefined>) | undefined;
 
@@ -172,70 +57,41 @@ export class IDBStore implements IStore<URL> {
     account: IAccountStore,
     crypto: ICrypto,
     lookup?: (label: string) => Promise<string | undefined>,
-    tree?: DataTree,
+    db?: IDBDatabase,
   ) {
     this.account = account;
     this.#crypto = crypto;
     this.#lookup = lookup;
-    const idle = idleTables();
-    this.realms = idle.realms;
-    this.hosts = idle.hosts;
-    this.uploads = idle.uploads;
-    this.downloads = idle.downloads;
-    this.messages = idle.messages;
-    if (tree !== undefined) this.#mount(tree);
+    const dummy = dummyTables();
+    this.realms = dummy.realms;
+    this.hosts = dummy.hosts;
+    this.uploads = dummy.uploads;
+    this.downloads = dummy.downloads;
+    this.messages = dummy.messages;
+    if (db !== undefined) this.#openDb(db);
   }
 
-  // Points the protocol stores at `tree` and closes the previous connection.
-  #mount(tree: DataTree) {
-    const prev = this.#tree;
-    this.#tree = tree;
-    tree.noteVersion(() => {
-      if (this.#tree !== tree) return;
-      this.#drop();
-    });
-    this.#use(treeTables(tree));
-    if (prev !== undefined && prev !== tree) prev.close();
+  // openDb installs this store's one database.
+  #openDb(db: IDBDatabase) {
+    this.#db = db;
+    db.onversionchange = () => {
+      if (this.#db !== db) return;
+      this.close();
+    };
+    installTables(this, openTables(db, this.#crypto));
   }
 
-  // Closes the open data tree and serves empty protocol stores.
-  #drop() {
-    const tree = this.#tree;
-    this.#tree = undefined;
-    this.#use(idleTables());
-    if (tree !== undefined) tree.close();
-  }
-
-  // Installs one set of protocol stores.
-  #use(tables: Tables) {
-    this.realms = tables.realms;
-    this.hosts = tables.hosts;
-    this.uploads = tables.uploads;
-    this.downloads = tables.downloads;
-    this.messages = tables.messages;
-  }
-
-  // Opens this account's protocol tree. A worker store is already open.
-  async bind(label: string, enclave?: Enclave): Promise<Status> {
-    if (this.#lookup === undefined) {
-      return this.#tree === undefined ? Status.NotFound : Status.Success;
-    }
+  // bind opens this account's database once. A later call keeps that database.
+  async bind(label: string): Promise<Status> {
+    if (this.#db !== undefined) return Status.Success;
+    if (this.#lookup === undefined) return Status.NotFound;
     const data = await this.#lookup(label);
     if (data === undefined) return Status.NotFound;
-    const name = treeDataName(data);
-    if (this.#tree !== undefined && this.#tree.name === name) {
-      return Status.Success;
-    }
-    if (enclave === undefined) return Status.MissingSeed;
-    const [seals, sst] = await protocolSeals(enclave);
-    if (sst !== Status.Success) return sst;
-    const [tree, st] = await openDataTree(name, this.#crypto, seals);
-    if (st !== Status.Success) return st;
-    this.#mount(tree);
+    this.#openDb(await openDataDB(data));
     return Status.Success;
   }
 
-  // Data and ents names the worker should open. Does not open ents here.
+  // prepareWorker returns the data and ents names the worker should open.
   async prepareWorker(
     label: string,
   ): Promise<ValStat<{ data: string; ents: string }>> {
@@ -248,8 +104,12 @@ export class IDBStore implements IStore<URL> {
     return ok({ data, ents });
   }
 
+  // close releases the database and serves empty protocol stores.
   close() {
-    this.#drop();
+    const db = this.#db;
+    this.#db = undefined;
+    installTables(this, dummyTables());
+    if (db !== undefined) db.close();
   }
 
   /**
@@ -264,61 +124,36 @@ export class IDBStore implements IStore<URL> {
   }
 }
 
-// openIDBStore opens the catalog. Protocol trees wait for bind, after the seed.
+// openIDBStore opens the object-store catalog and, when present, its data.
 export async function openIDBStore(crypto: ICrypto) {
   await persistBestEffort();
-  const [account, st] = await openTreeAccount(crypto);
-  if (st !== Status.Success) {
-    throw new Error("[DIPLOMATIC] meta-tree open failed");
-  }
+  const meta = await openMetaDB();
+  const account = new IDBAccountStore(meta, crypto);
   const store = new IDBStore(
     account,
     crypto,
     (label) => account.dataName(label),
   );
   account.setCloser(() => store.close());
+  const home = await account.dataName("");
+  if (home !== undefined) await store.bind("");
   return store;
 }
 
-// openBoundStore opens one protocol tree. The catalog stays on the main thread.
-export async function openBoundStore(
+// openBoundIDB opens one data database. The catalog stays on the main thread.
+export async function openBoundIDB(
   crypto: ICrypto,
   data: string,
-  enclave: Enclave,
 ): Promise<IDBStore> {
-  const [seals, sst] = await protocolSeals(enclave);
-  if (sst !== Status.Success) {
-    throw new Error(`[DIPLOMATIC] data-tree seal failed (${Status[sst]})`);
-  }
-  const [tree, st] = await openDataTree(
-    treeDataName(data),
-    crypto,
-    seals,
-  );
-  if (st !== Status.Success) {
-    throw new Error("[DIPLOMATIC] data-tree open failed");
-  }
-  const account: IAccountStore = {
+  const db = await openDataDB(data);
+  return new IDBStore(emptyAccount(), crypto, undefined, db);
+}
+
+function emptyAccount(): IAccountStore {
+  return {
     async save() {
       return err(Status.InvalidParam);
     },
     async wipe() {},
   };
-  return new IDBStore(account, crypto, undefined, tree);
-}
-
-async function persistBestEffort() {
-  // persist() can be slow or unavailable in workers; never block worker ready.
-  if (typeof navigator !== "undefined" && navigator.storage?.persist) {
-    try {
-      await Promise.race([
-        navigator.storage.persist(),
-        new Promise<boolean>((resolve) => {
-          setTimeout(() => resolve(false), 2_000);
-        }),
-      ]);
-    } catch {
-      // Non-fatal: durable storage request is best-effort.
-    }
-  }
 }

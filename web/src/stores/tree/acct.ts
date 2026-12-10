@@ -9,6 +9,7 @@ import {
 } from "../../shared/blockpile/dbs/accounts";
 import { plainSeal } from "../../shared/blockpile/btree/pageseal";
 import { Status } from "../../shared/consts";
+import crypto from "../../crypto";
 import { asChildKey, Purpose } from "../../shared/crypto/derivation";
 import { asSealedMasterKey } from "../../shared/seed";
 import type { ICrypto } from "../../shared/types";
@@ -33,6 +34,17 @@ export function accountTree(
   crypto: ICrypto,
 ): IDBAccountStore {
   return new IDBAccountStore(undefined, crypto, new TreeAcctIO(db));
+}
+
+// treeEntsFor returns the EntDB name for label from the meta-tree catalog.
+export async function treeEntsFor(label: string): Promise<ValStat<string>> {
+  const [store, st] = await openTreeAccount(crypto);
+  if (st !== Status.Success) return err(st);
+  try {
+    return ok(await store.ensureEnts(label));
+  } finally {
+    store.close();
+  }
 }
 
 // openTreeAccount opens the meta-tree catalog.

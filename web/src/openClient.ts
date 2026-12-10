@@ -12,10 +12,11 @@
 import { SyncClient } from "./client";
 import crypto from "./crypto";
 import { Clock, IClock } from "./shared/clock";
+import { Status } from "./shared/consts";
 import { hostHTTPTransport } from "./shared/http";
 import type { IStateManager } from "./shared/types";
-import { openIDBStore } from "./stores/idb/store";
-import type { IClient, IStore } from "./types";
+import { openStore } from "./stores/open";
+import type { IClient, IStore, StorageEngine } from "./types";
 import { WorkerClient } from "./worker/client";
 import { setVerbose } from "./verbose";
 
@@ -34,6 +35,11 @@ type OpenDiplomaticClientBase = {
    * Use `0` in tests for an immediate upload-queue handoff.
    */
   syncDebounceMs?: number;
+  /**
+   * Storage files for this catalog and protocol store.
+   * Pass the same value to {@link openEntDB}. Default is `"btree"`.
+   */
+  storage?: StorageEngine;
 };
 
 /**
@@ -58,7 +64,7 @@ export type OpenDiplomaticClientWorkerOptions = OpenDiplomaticClientBase & {
 export type OpenDiplomaticClientMainOptions = OpenDiplomaticClientBase & {
   worker?: undefined | false;
   /**
-   * Protocol message store. Default: IndexedDB (`openIDBStore`).
+   * Protocol message store. Default: sealed pages.
    * Pass explicitly for non-IDB backends (e.g. `new MemoryStore(crypto)`).
    * Incompatible with `worker: true`.
    */
@@ -92,6 +98,7 @@ export async function openDiplomaticClient(
     setVerbose(opts.verbose);
   }
   const clock = opts.clock ?? new Clock();
+  const storage = opts.storage ?? "btree";
 
   if (opts.worker === true && customStore(opts) !== undefined) {
     throw new Error(
@@ -105,7 +112,7 @@ export async function openDiplomaticClient(
       `${logPrefix} sync on main thread ` +
         `(no worker — app did not request a worker)`,
     );
-    const store = await resolveStore(opts.store);
+    const store = await resolveStore(opts.store, storage);
     return openMain(clock, opts.state, store);
   }
 
@@ -115,12 +122,13 @@ export async function openDiplomaticClient(
     );
   }
 
-  const store = await resolveStore(undefined);
+  const store = await resolveStore(undefined, storage);
   // No Worker yet — Enclave.spawnSyncWorker runs inside client.setSeed.
   const workerClient = await WorkerClient.open(opts.state, store, {
     readyTimeoutMs: opts.readyTimeoutMs,
     clock,
     syncDebounceMs: opts.syncDebounceMs,
+    storage,
   });
   console.info(
     `${logPrefix} worker-mode client open ` +
@@ -173,6 +181,7 @@ async function openMain(
  */
 async function resolveStore(
   store: IStore<URL> | undefined,
+  storage: StorageEngine,
 ): Promise<IStore<URL>> {
   if (store !== undefined) {
     return store;
@@ -183,5 +192,9 @@ async function resolveStore(
         `(e.g. new MemoryStore(crypto))`,
     );
   }
-  return openIDBStore(crypto);
+  const [opened, st] = await openStore(crypto, storage);
+  if (st !== Status.Success) {
+    throw new Error(`${logPrefix} store open failed (${Status[st]})`);
+  }
+  return opened;
 }

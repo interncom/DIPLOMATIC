@@ -68,7 +68,9 @@ import { err, ok, ValStat } from "../shared/valstat";
 import { applyOp, isLiveEnt, typesChanged } from "./entdb";
 import { entsNameFor } from "../stores/idb/catalog";
 import { treeEntsName } from "../stores/idb/names";
+import { treeEntsFor } from "../stores/tree/acct";
 import { EntDBMemory } from "./memory";
+import { openEntIDB } from "./idb";
 import type { PageSeal } from "../shared/blockpile/btree/pageseal";
 import { openTreeEntDB } from "./tree";
 import { dipLog, setVerbose } from "../verbose";
@@ -93,9 +95,7 @@ function afterPaint(fn: () => void) {
 
 export type EntChangeListener = (types: Set<string>) => void;
 
-export type OpenEntDBOptions = {
-  /** At-rest page seal. The enclave cipher encrypts. plainSeal does not. */
-  seal: PageSeal;
+type OpenEntDBBase = {
   /**
    * In-memory cache over IndexedDB (default true).
    * Set false for durable-only (e.g. sync worker).
@@ -122,11 +122,20 @@ export type OpenEntDBOptions = {
   /** Database name. The worker passes this and does not open the catalog. */
   name?: string;
   /**
-   * Write the page file from this cache. Default false: the worker is the
+   * Write durable ents from this cache. Default false: the worker is the
    * writer. A client with no worker sets this.
    */
   persist?: boolean;
 };
+
+/** Sealed pages, or object stores when `storage` is `"idb"`. */
+export type OpenEntDBOptions =
+  | (OpenEntDBBase & { storage: "idb" })
+  | (OpenEntDBBase & {
+    storage?: "btree";
+    /** At-rest page seal. The enclave cipher encrypts. plainSeal does not. */
+    seal: PageSeal;
+  });
 
 export type CachedEntDBOptions = {
   /** Secondary mem indexes (default true). See {@link OpenEntDBOptions.indexes}. */
@@ -139,35 +148,53 @@ export type CachedEntDBOptions = {
 
 /**
  * Open EntDB for the app (or worker). Single entry point.
- * Durable storage is Ents pages in IndexedDB, named `${ents}-tree`.
+ * Default is sealed pages in `${ents}-tree`. Pass `{ seal }`.
+ * `{ storage: "idb" }` opens the object store. Nothing is copied.
  * Default: cached with mem indexes and optimistic notify.
  * Pass `{ cache: false }` for durable-only (the sync worker).
  * Pass `{ persist: true }` when this thread is the only writer.
  * Pass `{ optimistic: false }` to notify only after the apply promise.
  * Pass `{ verbose: true }` for `[dip]` timings (apply, list, persist).
  */
-export async function openEntDB(opts: OpenEntDBOptions): Promise<IEntDB> {
+export async function openEntDB(
+  opts?: OpenEntDBOptions,
+): Promise<ValStat<IEntDB>> {
   if (opts?.verbose !== undefined) {
     setVerbose(opts.verbose);
   }
-  const name = opts?.name ?? await entsNameFor(opts?.label ?? "");
-  const [durable, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
-  if (st !== Status.Success) {
-    if (st === Status.DecryptionError) {
-      console.warn(
-        "[DIPLOMATIC] ents open failed; wipe the tree databases and resync",
-      );
+
+  // "idb" is the object store. The default opens sealed pages.
+  let durable: IEntDB;
+  if (opts?.storage === "idb") {
+    const name = opts.name ?? await entsNameFor(opts.label ?? "");
+    durable = await openEntIDB(name);
+  } else {
+    if (opts === undefined) return err(Status.InvalidParam);
+    let name = opts.name;
+    if (name === undefined) {
+      const [got, nst] = await treeEntsFor(opts.label ?? "");
+      if (nst !== Status.Success) return err(nst);
+      name = got;
     }
-    throw new Error(`[DIPLOMATIC] Ents open failed (${st})`);
+    const [tree, st] = await openTreeEntDB(treeEntsName(name), opts.seal);
+    if (st !== Status.Success) {
+      if (st === Status.DecryptionError) {
+        console.warn(
+          "[DIPLOMATIC] ents open failed; wipe the tree databases and resync",
+        );
+      }
+      return err(st);
+    }
+    durable = tree;
   }
-  if (opts?.cache === false) {
-    return durable;
-  }
-  return new CachedEntDB(durable, undefined, {
-    indexes: opts?.indexes,
-    optimistic: opts?.optimistic,
-    persist: opts?.persist === true,
-  });
+  if (opts?.cache === false) return ok(durable);
+  return ok(
+    new CachedEntDB(durable, undefined, {
+      indexes: opts?.indexes,
+      optimistic: opts?.optimistic,
+      persist: opts?.persist === true,
+    }),
+  );
 }
 
 export class CachedEntDB implements IEntDB {

@@ -7,6 +7,7 @@ import { Status } from "../src/shared/consts";
 import { nullSubMeta } from "../src/shared/types";
 import { err } from "../src/shared/valstat";
 import { IDBStore } from "../src/stores/idb/store";
+import { TreeStore } from "../src/stores/tree/store";
 import type { IAccountStore } from "../src/types";
 import { APLD_PENDING } from "../src/types";
 
@@ -72,5 +73,13 @@ describe("IDBStore with no data database", () => {
   test("a worker store with no database cannot bind", async () => {
     const store = new IDBStore(account(), crypto);
     expect(await store.bind("")).toBe(Status.NotFound);
+  });
+});
+
+describe("TreeStore before its data-tree is open", () => {
+  test("bind waits for a seal", async () => {
+    const store = new TreeStore(account(), crypto, async () => "data-x");
+    expect(await store.bind("")).toBe(Status.MissingSeed);
+    store.close();
   });
 });

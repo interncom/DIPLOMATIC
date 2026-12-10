@@ -11,7 +11,8 @@ import { Status } from "../shared/consts";
 import { Enclave } from "../shared/crypto/enclave";
 import { hostHTTPTransport } from "../shared/http";
 import { StateManager } from "../state";
-import { IDBStore, openBoundStore } from "../stores/idb/store";
+import { type BrowserStore, openBoundStore } from "../stores/open";
+import type { StorageEngine } from "../types";
 import type { SerializedHost, WorkerCmd, WorkerEvent } from "./protocol";
 
 export type PostFn = (msg: WorkerEvent, transfer?: Transferable[]) => void;
@@ -57,7 +58,7 @@ function keepDirty(
 
 export class WorkerRuntime {
   private client: SyncClient<URL> | undefined;
-  private store: IDBStore | undefined;
+  private store: BrowserStore | undefined;
   private entDB: IEntDB | undefined;
   private boundLabel = "";
   private post: PostFn;
@@ -130,24 +131,54 @@ export class WorkerRuntime {
     label: string;
     data: string;
     ents: string;
+    storage?: StorageEngine;
   }): Promise<void> {
     if (this.client !== undefined) return;
     try {
-      const enclave = this.seeded;
-      if (enclave === undefined) {
-        throw new WorkerStatusError(Status.MissingSeed);
+      // "idb" takes no seal. The default seals its own pages.
+      const storage = cmd.storage ?? "btree";
+      let store: BrowserStore;
+      let entDB: IEntDB;
+      if (storage === "idb") {
+        const [bound, bst] = await openBoundStore(
+          crypto,
+          cmd.data,
+          undefined,
+          "idb",
+        );
+        if (bst !== Status.Success) throw new WorkerStatusError(bst);
+        store = bound;
+        const [opened, est] = await openEntDB({
+          storage: "idb",
+          cache: false,
+          name: cmd.ents,
+        });
+        if (est !== Status.Success) throw new WorkerStatusError(est);
+        entDB = opened;
+      } else {
+        const enclave = this.seeded;
+        if (enclave === undefined) {
+          throw new WorkerStatusError(Status.MissingSeed);
+        }
+        const [seal, sst] = await enclave.pageSeal("ents");
+        if (sst !== Status.Success) throw new WorkerStatusError(sst);
+        const [bound, bst] = await openBoundStore(
+          crypto,
+          cmd.data,
+          enclave,
+          "btree",
+        );
+        if (bst !== Status.Success) throw new WorkerStatusError(bst);
+        store = bound;
+        const [opened, est] = await openEntDB({
+          storage: "btree",
+          cache: false,
+          name: cmd.ents,
+          seal,
+        });
+        if (est !== Status.Success) throw new WorkerStatusError(est);
+        entDB = opened;
       }
-      const [seal, sst] = await enclave.pageSeal("ents");
-      if (sst !== Status.Success) throw new WorkerStatusError(sst);
-      if (seal === undefined) {
-        throw new WorkerStatusError(Status.InternalError);
-      }
-      const store = await openBoundStore(crypto, cmd.data, enclave);
-      const entDB = await openEntDB({
-        cache: false,
-        name: cmd.ents,
-        seal,
-      });
       // One dirty post per drain. Each commit still snapshots its pages.
       let dirty: DirtyNote | undefined;
       const postDirty = (eids: Uint8Array[], pages: number[], gen: number) => {

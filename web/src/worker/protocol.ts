@@ -3,7 +3,7 @@
 
 import type { Status } from "../shared/consts";
 import type { SyncProgressEvent } from "../progress";
-import type { IDiplomaticClientXferState } from "../types";
+import type { IDiplomaticClientXferState, StorageEngine } from "../types";
 
 /** Host identity as plain data (URL → string for structured clone). */
 export interface SerializedHost {
@@ -26,6 +26,8 @@ export type WorkerCmd =
     label: string;
     data: string;
     ents: string;
+    /** Storage files. Default is `"btree"`. */
+    storage?: StorageEngine;
   }
   | {
     id: number;

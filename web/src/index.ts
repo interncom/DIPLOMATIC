@@ -111,6 +111,7 @@ import type {
   ReconcileOpts,
   ReconcileReport,
   SetSeedOpts,
+  StorageEngine,
 } from "./types";
 import {
   APLD_APPLIED,
@@ -329,6 +330,7 @@ export type {
   ReconcileReport,
   SealedMasterKey,
   SetSeedOpts,
+  StorageEngine,
   SyncProgressEvent,
   TagSpec,
   ValStat,
